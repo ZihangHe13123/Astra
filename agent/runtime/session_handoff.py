@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from .browser_session import sanitize_snapshot
+from .handoff_records import HandoffDocument, LEGACY, STAMPED, fingerprint, publish
+from .workspace_artifacts import ignore_runtime_files, is_directory_link
 
 if TYPE_CHECKING:
     from .task_store import TaskStore
@@ -105,6 +107,10 @@ def generate_handoff(
     return "\n".join(sections)
 
 
+def _handoff_stem(session_id: str) -> str:
+    return (re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session_id)).strip("._") or "default")[:120]
+
+
 def save_handoff(
     handoff_text: str,
     *,
@@ -114,15 +120,67 @@ def save_handoff(
     """Persist handoff to disk. Returns the written path."""
     out_dir = Path(base_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    ignore_runtime_files(out_dir)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    safe_session_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(session_id)).strip("._") or "default"
-    filename = f"{safe_session_id[:120]}_{ts}.md"
-    path = out_dir / filename
+    stem = f"{_handoff_stem(session_id)}_{ts}"
+    if out_dir.parts[-2:] == (".astra", "handoffs"):
+        return publish(out_dir, stem, handoff_text)
+    # Explicit exports outside the application's handoff folder are user files.
+    path = out_dir / f"{stem}.md"
     path.write_text(handoff_text, encoding="utf-8")
-    # Also write a "latest" symlink/copy for easy discovery
     latest = out_dir / "latest.md"
     latest.write_text(handoff_text, encoding="utf-8")
     return path
+
+
+def handoff_documents(folder: Path, sessions: set[str], recorded: dict[Path, HandoffDocument]) -> tuple[HandoffDocument, ...]:
+    """Keep receipts authoritative. Infer ownership only for the old naming scheme."""
+    import filecmp
+
+    try:
+        entries = list(folder.iterdir())
+    except FileNotFoundError:
+        return tuple(recorded.values())
+
+    def generated(path: Path) -> bool:
+        with path.open("rb") as stream:
+            header = stream.read(512).replace(b"\r\n", b"\n")
+            stream.seek(max(0, stream.seek(0, 2) - 512))
+            ending = stream.read().replace(b"\r\n", b"\n")
+        footer = _build_resume_instructions(None).encode()
+        return (header.startswith(b"# Session Handoff\n\n- **Generated**: ")
+                and b"\n- **Session**: `" in header
+                and ending.endswith((footer, footer + _TASK_REMINDER.encode() + b"\n")))
+
+    latest = folder / "latest.md"
+    documents = dict(recorded)
+    has_latest = latest in entries and latest not in documents
+    foreign = any(STAMPED.fullmatch(p.name) and p not in documents for p in entries)
+    legacy_latest = has_latest and not foreign and not is_directory_link(latest) and latest.is_file()
+    prepared = {_handoff_stem(s + "-prepared") for s in sessions}
+    owned_latest = False
+    for path in entries:
+        if path in documents:
+            continue
+        match = LEGACY.fullmatch(path.name)
+        if not match:
+            if STAMPED.fullmatch(path.name):
+                documents[path] = HandoffDocument(path, "")
+            continue
+        if is_directory_link(path) or not path.is_file():
+            documents[path] = HandoffDocument(path, "")
+            continue
+        # Old drafts have arbitrary Markdown, but a distinct per-session
+        # '-prepared' stem. An unknown stem or a lookalike is not proof.
+        if match[1] in prepared or generated(path):
+            documents[path] = HandoffDocument(path, fingerprint(path))
+            if legacy_latest and filecmp.cmp(path, latest, shallow=False):
+                owned_latest = True
+        elif match[1].endswith("-prepared") or match[1] in sessions:
+            documents[path] = HandoffDocument(path, "")
+    if has_latest:
+        documents[latest] = HandoffDocument(latest, fingerprint(latest) if owned_latest else "")
+    return tuple(documents.values())
 
 
 def load_latest_handoff(base_dir: str | Path = ".astra/handoffs") -> str | None:
@@ -213,6 +271,9 @@ def _build_conversation_section(messages: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+_TASK_REMINDER = "6. TaskStore is the single source of truth for progress — trust it over this document if they conflict."
+
+
 def _build_resume_instructions(store: "TaskStore | None") -> str:
     """Standard resume instructions for the next session."""
     parts: list[str] = ["## Resume Instructions\n"]
@@ -222,7 +283,7 @@ def _build_resume_instructions(store: "TaskStore | None") -> str:
     parts.append("4. Do NOT re-do completed items.")
     parts.append("5. If blocked items exist, check if the blocker is resolved before proceeding.")
     if store is not None:
-        parts.append("6. TaskStore is the single source of truth for progress — trust it over this document if they conflict.")
+        parts.append(_TASK_REMINDER)
     parts.append("")
     return "\n".join(parts)
 

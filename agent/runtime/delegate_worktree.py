@@ -11,6 +11,7 @@ from typing import Any
 
 from agent.sandbox.native_git import delegate_command as native_git
 
+from .git_readonly import prepare_worktree_git
 from .process_env import hidden_process_creationflags
 
 
@@ -20,8 +21,7 @@ def _git(directory: Path, *args: str, stdin: str | None = None, native: bool = F
 
         return wsl_delegate_git(directory, selected_distro(), args, stdin)
     # Binary pipes: on Windows a text-mode stdin writes "\r\n", which `git update-ref --stdin` rejects.
-    command, env = (native_git(directory) if native else
-                    (["git", "-C", str(directory), "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"], None))
+    command, env = native_git(directory) if native else prepare_worktree_git(directory)
     proc = subprocess.run(
         [*command, *args], env=env,
         input=None if stdin is None else stdin.encode("utf-8"),

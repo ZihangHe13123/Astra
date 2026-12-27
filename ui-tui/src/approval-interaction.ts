@@ -1,4 +1,5 @@
 import type { ToolApprovalRequest } from "./types.js";
+import { approvalEnded } from "@astra/ui-core/backend-protocol";
 import { approvalChoices, type ApprovalChoice } from "@astra/ui-core/approval-choices";
 import { clampToolDetailOffset } from "./tool-results.js";
 
@@ -39,6 +40,11 @@ export class ApprovalQueue {
     return this.pending;
   }
   remove(id: string) { return this.pending = this.pending.filter(item => item.request_id !== id); }
+  endTask(id?: string, before?: number) {
+    const ended = (item: ToolApprovalRequest) => approvalEnded(item, id, before);
+    if (this.pending.some(ended)) this.pending = this.pending.filter(item => !ended(item));
+    return this.pending;
+  }
   clear() { return this.pending = []; }
 
   respond(displayed: ToolApprovalRequest | null | undefined, write: () => boolean): boolean {

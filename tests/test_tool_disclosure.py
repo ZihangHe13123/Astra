@@ -431,7 +431,7 @@ def test_channel_file_tool_only_appears_in_new_channel_conversations(tmp_path, m
     registry.add_core_tools({"channel_send_file"})
     llm = ScriptedLLM([])
     agent = agent_with(registry, llm)
-    for index, channel in enumerate((None, ChannelMessage("weixin", "chat", "sender", "hi"), None)):
+    for index, channel in enumerate((None, ChannelMessage("weixin", "chat", "sender", "hi", local_tools=True), None)):
         token = active_channel_message.set(channel)
         try:
             agent.context.set_session(str(tmp_path / f"session-{index}.json"))

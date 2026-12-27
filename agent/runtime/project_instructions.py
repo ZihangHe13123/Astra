@@ -17,10 +17,27 @@ from .project_trust import ProjectTrust
 _EXCLUDED = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
 
 
-def tool_paths(args: dict) -> set[str]:
-    """Extract bounded local path hints without evaluating shell text."""
-    paths = {value for key in ("path", "file_path", "directory", "root", "workdir", "cwd", "output_path")
+def file_tool_paths(tool_name: str, args: dict) -> set[str]:
+    """File targets shared by the change ledger and both guidance loaders."""
+    paths = {value for key in ("path", "file_path")
              if isinstance(value := args.get(key), str) and value.strip()}
+    if tool_name == "apply_patch":
+        from .tools.file_patch import PatchError, parse_patch
+
+        # Use the same paths the patch tool acted on, including its handling of
+        # path separators. Other tools may carry unrelated text called patch.
+        try:
+            paths.update(op.path for op in parse_patch(str(args.get("patch") or args.get("input") or "")))
+        except PatchError:
+            pass
+    return paths
+
+
+def tool_paths(args: dict, *, tool_name: str = "") -> set[str]:
+    """Extract bounded local path hints without evaluating shell text."""
+    paths = file_tool_paths(tool_name, args)
+    paths.update(value for key in ("directory", "root", "workdir", "cwd", "output_path")
+                 if isinstance(value := args.get(key), str) and value.strip())
     values = args.get("paths")
     if isinstance(values, list):
         paths.update(value for value in values[:128] if isinstance(value, str))
@@ -66,6 +83,7 @@ class ProjectInstructions:
         self._records: dict[str, str] = {}
         self._base_paths: set[str] = set()
         self._seen_dirs: set[str] = set()
+        self._announced_rules: set[Path] = set()
         self._digests: set[str] = set()
         self._source_digests: dict[str, str] = {}
         self._used_bytes = 0
@@ -145,6 +163,7 @@ class ProjectInstructions:
         self._records = {}
         self._base_paths = set()
         self._seen_dirs = set()
+        self._announced_rules = set()
         self._digests = set()
         self._source_digests = {}
         self._used_bytes = 0
@@ -241,8 +260,8 @@ class ProjectInstructions:
             except OSError:
                 continue
 
-    def discover(self, paths: set[str]) -> str:
-        """Freeze regional instructions on first access, without changing the base."""
+    def discover(self, paths: set[str], *, rule_paths: set[str] | None = None) -> str:
+        """Freeze regional instructions and optionally record project-relative rule inputs."""
         if self._trust_override is None:
             self.trusted = ProjectTrust.for_path(self.workdir).trusted
         if not self.trusted:
@@ -259,10 +278,12 @@ class ProjectInstructions:
             path = path if path.is_absolute() else self.workdir / path
             if not self._safe_path(path):
                 continue
-            directory = path if path.is_dir() else path.parent
             try:
+                if ".." in path.parts:
+                    path = path.resolve()
+                directory = path if path.is_dir() else path.parent
                 parts = directory.relative_to(self.root).parts
-            except ValueError:
+            except (OSError, ValueError, RuntimeError):
                 continue
             if any(part in _EXCLUDED for part in parts):
                 continue
@@ -272,14 +293,24 @@ class ProjectInstructions:
                 if (current / ".git").exists():
                     break  # a nested checkout is a different project
                 self._load_directory(current)
+            else:
+                if rule_paths is not None and len(parts) <= 64:
+                    rule_paths.add(path.relative_to(self.root).as_posix())
         return "\n\n".join(self._label(path) + body for path, body in self._records.items() if path not in previous)
 
-    def discover_tool_call(self, arguments: object) -> str:
+    def discover_tool_call(self, arguments: object, *, tool_name: str = "") -> str:
         try:
             args = json.loads(arguments) if isinstance(arguments, str) else arguments
         except (ValueError, TypeError):
             return ""
-        return self.discover(tool_paths(args)) if isinstance(args, dict) else ""
+        if not isinstance(args, dict):
+            return ""
+        # Delegates carry regional guidance on completed tool results. Append
+        # each matching rule once, leaving earlier messages untouched.
+        paths: set[str] = set()
+        hints = self.discover(tool_paths(args, tool_name=tool_name), rule_paths=paths)
+        rules = self.rules_for(paths, once=True)
+        return "\n\n".join(part for part in (hints, rules) if part)
 
     def snapshot(self) -> dict:
         return {"version": 1, "workdir": str(self.workdir), "root": str(self.root),
@@ -288,7 +319,9 @@ class ProjectInstructions:
                             for path, body in self._records.items()],
                 "seen": sorted(self._seen_dirs), "warnings": list(self.warnings[-128:]),
                 "rules": [{"path": rule.path.relative_to(self.root).as_posix(),
-                           "patterns": list(rule.patterns), "body": rule.body} for rule in self.rules]}
+                           "patterns": list(rule.patterns), "body": rule.body,
+                           **({"announced": True} if rule.path in self._announced_rules else {})}
+                          for rule in self.rules]}
 
     @staticmethod
     def _rule_cost(rule: PathRule) -> int:
@@ -330,6 +363,8 @@ class ProjectInstructions:
                     raise ValueError("invalid project rule")
                 restored_rule = PathRule(self.root / path, tuple(patterns), body)
                 self.rules.append(restored_rule)
+                if rule.get("announced") is True:
+                    self._announced_rules.add(restored_rule.path)
                 self._used_bytes += self._rule_cost(restored_rule)
             if self._used_bytes > self.max_bytes:
                 raise ValueError("snapshot exceeds guidance budget")
@@ -343,21 +378,24 @@ class ProjectInstructions:
         except (KeyError, TypeError, ValueError, OSError, RuntimeError):
             return False
 
-    def rules_for(self, paths: set[str]) -> str:
+    def rules_for(self, paths: set[str], *, once: bool = False) -> str:
         if not paths or not self.rules:
             return ""
         normalized: set[str] = set()
-        for path in paths:
-            value = str(path).replace("\\", "/")
-            while value.startswith("./"):
-                value = value[2:]
-            normalized.add(value)
+        for raw in paths:
+            path = Path(str(raw).replace("\\", "/"))
+            if path.is_absolute():
+                if not self._safe_path(path):
+                    continue
+                path = path.relative_to(self.root)
+            if ".." not in path.parts:
+                normalized.add(path.as_posix())
         blocks: list[str] = []
-        seen: set[Path] = set()
+        seen = self._announced_rules if once else set()
         for rule in self.rules:
             if rule.path in seen:
                 continue
-            if any(fnmatch.fnmatch(path, pattern) for path in normalized for pattern in rule.patterns):
+            if any(fnmatch.fnmatchcase(path, pattern) for path in normalized for pattern in rule.patterns):
                 seen.add(rule.path)
                 blocks.append(f"## Path-scoped project rule: {rule.path}\n{rule.body}")
         return "\n\n".join(blocks)

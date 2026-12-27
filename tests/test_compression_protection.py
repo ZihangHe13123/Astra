@@ -130,6 +130,7 @@ def test_oversized_active_turn_gets_two_summaries_without_splitting_tool_pair():
         {"role": "user", "content": "old request"},
         {"role": "assistant", "content": "old answer"},
         {"role": "user", "content": "current request"},
+        {"role": "assistant", "content": "Read the first file."},
         {"role": "assistant", "content": "", "tool_calls": [{
             "id": "active-call",
             "type": "function",

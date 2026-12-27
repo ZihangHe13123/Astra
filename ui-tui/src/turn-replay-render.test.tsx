@@ -7,6 +7,7 @@ import { PassThrough, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import React from "react";
@@ -33,6 +34,10 @@ childProcess.spawn = ((command: string, args: string[]) => {
 childProcess.execFile = (() => { throw new Error("Replay must not run Appshot"); }) as unknown as typeof childProcess.execFile;
 syncBuiltinESMExports();
 process.env.TUI_STARTUP_ANIMATION = "0";
+// The app and the Python backend both log here; remove at exit, after unawaited writes have finished.
+const logDirectory = mkdtempSync(path.join(tmpdir(), "astra-ink-replay-logs-"));
+process.env.AGENT_LOG_DIR = logDirectory;
+process.on("exit", () => rmSync(logDirectory, { recursive: true, force: true }));
 const { default: App } = await import("./app.js");
 class Input extends PassThrough { isTTY = true; setRawMode() {} ref() { return this; } unref() { return this; } }
 class Output extends Writable {

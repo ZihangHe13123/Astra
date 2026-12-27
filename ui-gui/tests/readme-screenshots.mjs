@@ -110,7 +110,7 @@ try {
   await page.getByRole('button', { name: '新对话', exact: false }).click();
   await send('对比一下这三篇论文的方法和结论');
 
-  await page.getByRole('button', { name: '个人对话', exact: true }).click();
+  await page.getByRole('button', { name: 'Lyra', exact: true }).click();
   await page.locator('main.chat-view').waitFor();
   await composer.fill('每天早上 8 点帮我整理 AI 新闻，挑最重要的 5 条，附上来源');
   await page.getByRole('button', { name: '发送', exact: true }).click();

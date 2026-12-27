@@ -138,13 +138,12 @@ def runtime_environment(install: Installation, workspace: Path) -> dict[str, str
     # installation's .env can still take precedence after dotenv is loaded.
     env.setdefault("ASTRA_WORKSPACE", str(workspace.resolve()))
     env.setdefault("AGENT_LOG_DIR", str(install.root / ".logs" if install.kind == "source" else install.data / "logs"))
-    env.setdefault("ASTRA_PROXY_MODE", "off")
     if install.kind == "desktop":
         for key in ("PYTHONHOME", "VIRTUAL_ENV"):
             env.pop(key, None)
         env.update(PYTHONPATH=str(install.root), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
                    AGENT_LOG_DIR=str(install.data / "logs"))
-    if env["ASTRA_PROXY_MODE"].lower() == "off":
+    if env.get("ASTRA_PROXY_MODE", "").strip().lower() in {"", "off"}:
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             env.pop(key, None)
     return env

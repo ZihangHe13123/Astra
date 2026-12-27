@@ -67,7 +67,7 @@ def _strip_self_mention(text: str, self_id: str) -> tuple[str, bool]:
     def replace(match: re.Match[str]) -> str:
         nonlocal mentioned
         if match.group(1) in {self_id, "all"}:
-            mentioned = match.group(1) == self_id
+            mentioned = mentioned or match.group(1) == self_id
             return " "
         return match.group(0)
 

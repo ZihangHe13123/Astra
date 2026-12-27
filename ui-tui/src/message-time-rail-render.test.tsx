@@ -18,6 +18,7 @@ const {
   MessageLine,
   messageRolePrefixWidth,
   messageToLines,
+  streamingUpdateToRenderLines,
 } = await import("./app.js");
 
 class CaptureStream extends Writable {
@@ -243,6 +244,62 @@ for (const line of codePayloadLines) {
   const reset = Math.max(line.lastIndexOf("\x1b[49m"), line.lastIndexOf("\x1b[0m"));
   assert.ok(separator >= 0 && lineBackground > separator, "each code-line lead remains background-free");
   assert.ok(reset > lineBackground, "each code payload resets its background before the line ends");
+}
+
+const literalChunks = [
+  "*.py 和 *", ".ts · agent/__", "init__.py · $5 涨到 $10",
+  "\n``", "``md\n```", "ts\n**literal**\n``", "`\n```", "`\n*after*",
+];
+const literalStream = new StreamingMarkdownCoordinator();
+literalStream.start("assistant", handoffRail);
+const rendered: RenderLine[] = [];
+for (const [i, chunk] of literalChunks.entries()) {
+  const update = literalStream.push("assistant", chunk);
+  const { committed, preview } = streamingUpdateToRenderLines("assistant", update, 72, "work", String(i));
+  rendered.push(...committed.lines);
+  literalStream.advance("assistant", committed.consumedLines);
+  if (i === 2) {
+    const previewFrame = await captureLines("glitchcity", "work", preview.lines, 72);
+    assert.match(previewFrame.plain, /^09:44│LYRA›  \*\.py 和 \*\.ts · agent\/__init__\.py · \$5 涨到 \$10/u);
+  }
+}
+rendered.push(...streamingUpdateToRenderLines("assistant", literalStream.finish("assistant"), 72, "work", "end").committed.lines);
+const streamed = await captureLines("glitchcity", "work", rendered, 72);
+const complete = await capture("glitchcity", "work", "assistant", "09:44", "absolute", literalChunks.join(""), 72);
+assert.equal(streamed.plain, complete.plain);
+for (const frame of [streamed, complete]) {
+  const rows = frame.ansi.trimEnd().split(/\r?\n/);
+  assert.deepEqual(rows.slice(1).map(row => stripAnsi(row).trimEnd()), [
+    "     │       ```ts", "     │       **literal**", "     │       ```", "     │       after",
+  ]);
+  assert.ok(rows.every(row => stringWidth(stripAnsi(row)) <= 72));
+  for (const row of rows.slice(1, -1)) {
+    const begin = row.indexOf(codeBackgroundEscape);
+    assert.ok(begin > row.indexOf("│") && row.indexOf("\x1b[49m") > begin, row);
+  }
+  assert.ok(!rows.at(-1)?.includes(codeBackgroundEscape));
+}
+
+for (const source of [
+  "*.py、*.ts 和 src/**/a.py 或 src/**/b.py", "$5，$10 与 $10 + $5",
+  "src/**/test/*.ts 和 **重点**", "**/x.py 和 **重点**", "**/x.py，**重点**",
+]) {
+  const streamedLiteral = new StreamingMarkdownCoordinator();
+  streamedLiteral.start("assistant", handoffRail);
+  const sequence: RenderLine[] = [];
+  for (const [i, part] of [...source].entries()) {
+    const update = streamedLiteral.push("assistant", part);
+    const { committed } = streamingUpdateToRenderLines("assistant", update, 72, "work", String(i));
+    sequence.push(...committed.lines);
+    streamedLiteral.advance("assistant", committed.consumedLines);
+  }
+  const end = streamedLiteral.finish("assistant");
+  sequence.push(...streamingUpdateToRenderLines("assistant", end, 72, "work", "end").committed.lines);
+  const live = await captureLines("glitchcity", "work", sequence, 72);
+  const whole = await capture("glitchcity", "work", "assistant", "09:44", "absolute", source, 72);
+  assert.equal(live.plain, whole.plain);
+  assert.equal(whole.plain, "09:44│LYRA›  " + source.replace("**重点**", "重点"));
+  assert.ok(stringWidth(live.plain) <= 72);
 }
 
 const tool = await capture("glitchcity", "work", "tool", "23:07", "absolute", "✓ shell 3ms\nremaining\n0");

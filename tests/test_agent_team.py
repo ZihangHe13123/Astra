@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.agent_team import (
     TEAM_INBOX_PAGE_SIZE,
     AgentTeamRuntime,
@@ -187,6 +188,7 @@ def test_recover_interrupted_fences_only_active_agents_and_is_idempotent(
     store.set_agent_status(active["id"], "running")
     store.set_agent_status(finished["id"], "completed")
 
+    simulate_backend_exit(store.path)
     recovered = store.recover_interrupted()
 
     assert recovered == 2  # lead + active helper
@@ -220,6 +222,7 @@ def test_recovery_marks_effective_idle_worker_interrupted(tmp_path: Path):
     assert admitted["keep_alive_state"] == "effective"
     store.set_agent_lifecycle(worker["id"], {"state": "idle", "observed_at": 123, "idle_elapsed_seconds": 10})
 
+    simulate_backend_exit(path)
     recovered = AgentTeamStore(path)
     recovered.recover_interrupted()
     state = recovered.get_agent(worker["id"])

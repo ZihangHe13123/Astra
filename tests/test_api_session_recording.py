@@ -617,3 +617,116 @@ def test_user_message_durability_at_the_first_model_request(api_runtime, monkeyp
         assert len(seen) == 1 and [(m["role"], m["content"]) for m in seen[0]] == [("user", "pending request")]
     else:
         assert seen == [[]] and not list(directory.rglob("*"))
+
+
+def test_final_api_save_conflict_drops_only_the_stale_context(api_runtime):
+    from agent.runtime.session_store import SessionWriteConflict
+
+    agent, _ = api_runtime
+    original = agent.context
+    _run(_events("first", "shared"))
+    cached = api_server._sessions["shared"]
+    # This fake commits only in _agent_events' final save, after the stream.
+    path = session_helpers.api_session_path("shared")
+    with path.with_suffix(".jsonl").open("a") as out:
+        out.write("\n")
+    with pytest.raises(SessionWriteConflict):
+        _run(_events("conflict", "shared"))
+    assert agent.context is original
+    assert "shared" not in api_server._sessions
+    _run(_events("after", "shared"))
+    assert api_server._sessions["shared"] is not cached
+    assert agent.history_sizes == [0, 2, 2]
+
+
+@pytest.mark.parametrize("action", ["delete", "rename", "recreate", "select_version"])
+def test_api_drops_the_cached_history_after_an_external_session_move(api_runtime, monkeypatch, tmp_path, action):
+    from agent.runtime.tools.registry import ToolRegistry
+
+    _, directory = api_runtime
+    monkeypatch.setenv("AGENT_SESSION_DIR", str(directory))
+    monkeypatch.chdir(tmp_path)
+    prompts = []
+
+    class Model:
+        config = SimpleNamespace(model="test", capabilities=frozenset())
+
+        async def chat_stream(self, messages, tools, **kwargs):
+            prompts.append(messages)
+            yield {"type": "chunk", "content": "done"}
+            yield {"type": "done", "content": "done", "usage": None}
+
+    agent = ReActAgent("test", Model(), ToolRegistry(), timing_log_enabled=False)
+    monkeypatch.setattr(api_server, "_agent", agent)
+    _run(_events("old private request", "shared"))
+    _run(_events("untouched", "other"))
+    parked = api_server._sessions["other"]
+    old_file = session_helpers.api_session_path("shared")
+    name = old_file.stem
+    if action == "select_version":
+        from agent.runtime.conversation_branches import ConversationBranches
+        from test_conversation_branches import complete, prepare
+
+        branches = ConversationBranches(old_file)
+        complete(branches, prepare(branches, 1), text="alternate reply")
+    else:
+        if action == "rename":
+            session_helpers.rename_session(name, "moved")
+        else:
+            session_helpers.delete_session(name)
+        assert not SessionStore(old_file).exists
+        if action == "recreate":
+            SessionStore(old_file).save({"messages": [
+                {"role": "user", "content": "other owner input"},
+                {"role": "assistant", "content": "fresh reply"},
+            ]})
+    _run(_events("new request", "shared"))
+    previous = [m["content"] for m in prompts[-1] if m["role"] == "assistant"]
+    expected = {"select_version": ["alternate reply"], "recreate": ["fresh reply"]}.get(action, [])
+    assert previous == expected
+    actual = SessionStore(old_file).load(readonly=True)["messages"]
+    prior_user = {"select_version": ["old private request"], "recreate": ["other owner input"]}.get(action, [])
+    assert [m["content"] for m in actual if m["role"] == "user"] == [*prior_user, "new request"]
+    assert api_server._sessions["other"] is parked
+    if action == "rename":
+        moved = SessionStore(session_helpers.session_path("moved")).load(readonly=True)["messages"]
+        assert [m["content"] for m in moved if m["role"] == "user"] == ["old private request"]
+
+
+@pytest.mark.parametrize("action", ["delete", "rename"])
+def test_an_inflight_api_turn_cannot_recreate_a_removed_session(api_runtime, monkeypatch, tmp_path, action):
+    from agent.runtime.session_store import SessionWriteConflict
+    from agent.runtime.tools.registry import ToolRegistry
+
+    _, directory = api_runtime
+    monkeypatch.setenv("AGENT_SESSION_DIR", str(directory))
+    monkeypatch.chdir(tmp_path)
+    path = session_helpers.api_session_path("active")
+    calls = []
+
+    class Model:
+        config = SimpleNamespace(model="test", capabilities=frozenset())
+
+        async def chat_stream(self, messages, tools, **kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                assert SessionStore(path).exists
+                if action == "delete":
+                    session_helpers.delete_session(path.stem)
+                else:
+                    session_helpers.rename_session(path.stem, "other")
+            yield {"type": "chunk", "content": "once"}
+            yield {"type": "done", "content": "once", "usage": None}
+
+    agent = ReActAgent("test", Model(), ToolRegistry(), timing_log_enabled=False)
+    monkeypatch.setattr(api_server, "_agent", agent)
+    with pytest.raises(SessionWriteConflict):
+        _run(_events("first", "active"))
+    assert not SessionStore(path).exists
+    assert len(calls) == 1 and "active" not in api_server._sessions
+    _run(_events("second", "active"))
+    assert len(calls) == 2 and not any(m["role"] == "assistant" for m in calls[-1])
+    assert [m["content"] for m in SessionStore(path).load(readonly=True)["messages"]] == ["second", "once"]
+    if action == "rename":
+        renamed = SessionStore(session_helpers.session_path("other")).load(readonly=True)
+        assert [m["content"] for m in renamed["messages"]] == ["first"]

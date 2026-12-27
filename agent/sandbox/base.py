@@ -2,12 +2,18 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-
+from contextvars import ContextVar
 
 from .capabilities import LOCAL, SandboxCapabilities
 
 
 OutputCallback = Callable[[str, str], None]
+foreground_time_limit: ContextVar[int | None] = ContextVar("foreground_time_limit", default=None)
+
+
+def execution_timeout(default: int | None) -> int | None:
+    """Read the bound for this execution only, leaving concurrent invocations alone."""
+    return foreground_time_limit.get() or default
 
 
 class Sandbox(ABC):

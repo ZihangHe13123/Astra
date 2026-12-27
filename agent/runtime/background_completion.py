@@ -78,6 +78,19 @@ class BackgroundCompletions:
     def watching(self, process_id: str) -> bool:
         return process_id in self._watched
 
+    def holds_session(self, session: str) -> bool:
+        """Both live runs and undelivered results (even quiet ones) still need their owner."""
+        self.collect(force=True)
+        if session in self._watched.values():
+            return True
+        for process_id, _ in self._notices.get(session, []):
+            try:
+                if not self.processes.get(process_id).terminal_reported:
+                    return True
+            except ValueError:
+                continue
+        return False
+
     def collect(self, *, force: bool = False) -> None:
         """Turn watched runs that have ended into notices; checks at most every POLL_SECONDS."""
         now = self.clock()

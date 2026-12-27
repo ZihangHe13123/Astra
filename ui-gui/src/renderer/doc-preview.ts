@@ -40,11 +40,17 @@ export function dirname(path: string): string {
   return cut > 0 ? path.slice(0, cut) : cut === 0 ? path.slice(0, 1) : "";
 }
 
-/** Resolve a relative image or link target against the document's folder. */
+// React Markdown percent-encodes backslashes in a Windows destination.
+export const isDrivePath = (target: string) => /^[a-z]:(?:[\\/]|%5c)/i.test(target);
+
+/** Decode local file names once, including chat links with no document folder. */
 export function resolveAgainst(base: string | undefined, target: string): string {
-  if (!base || !target || /^(?:[a-z][a-z\d+.-]*:|\/|\\|[A-Za-z]:[\\/]|#)/i.test(target)) return target;
+  if (!target || target.startsWith("#") || !isDrivePath(target) && /^[a-z][a-z\d+.-]*:/i.test(target)) return target;
   let decoded = target;
-  try { decoded = decodeURI(target); } catch { /* keep the raw target */ }
+  // Encoded #, & and + are part of a local file name, not URL syntax.
+  // An encoded slash or drive separator must not change the path structure.
+  try { decoded = decodeURIComponent(target.replace(/%(2f|3a)/gi, "%25$1")); } catch { /* keep the raw target */ }
+  if (!base || /^[\\/]/.test(decoded) || isDrivePath(decoded)) return decoded;
   const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
   return `${base.replace(/[\\/]+$/, "")}${separator}${decoded}`;
 }

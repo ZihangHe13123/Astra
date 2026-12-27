@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PassThrough, Writable } from "node:stream";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import React, { createRef } from "react";
 import { render } from "ink";
 import { InputBar, type AppshotInputHandle } from "./input-bar.js";
 import type { InputSubmission } from "../types.js";
+const images = mkdtempSync(join(tmpdir(), "astra-appshot-images-"));
+const firstPath = join(images, "first.png"), newerPath = join(images, "new.png");
+for (const path of [firstPath, newerPath]) writeFileSync(path, "test");
+test.after(() => rmSync(images, { recursive: true, force: true }));
 const manifest = JSON.parse(
   readFileSync(
     new URL(
@@ -185,22 +191,24 @@ test("damaged placeholder releases; disconnect retains uncertain frozen content;
 test("image and pasted text payloads survive rejection with newer independent placeholders", async () => {
   const h = await setup();
   try {
-    await h.type("/tmp/first.png");
+    await h.type(firstPath);
     await h.type(" first\nsecond");
     h.capture("a");
     await h.type("\r");
     const first = h.sent[0];
-    assert.match(first.text, /\/tmp\/first.png/);
+    assert.ok(first.text.includes(firstPath));
+    assert.deepEqual(first.imagePaths, [firstPath]);
     assert.match(first.text, /first\nsecond/);
-    await h.type("/tmp/new.png");
+    await h.type(newerPath);
     await h.type(" new\nparagraph");
     h.capture("b");
     h.ref.current!.rejectSubmission(first.submissionId!);
     await tick();
     await h.type("\r");
     const second = h.sent[1];
-    assert.match(second.text, /\/tmp\/first.png/);
-    assert.match(second.text, /\/tmp\/new.png/);
+    assert.ok(second.text.includes(firstPath));
+    assert.deepEqual(second.imagePaths, [firstPath, newerPath]);
+    assert.ok(second.text.includes(newerPath));
     assert.match(second.text, /first\nsecond/);
     assert.match(second.text, /new\nparagraph/);
     assert.equal(second.appshots.length, 2);
@@ -287,10 +295,10 @@ for (const kind of ["image", "paste"] as const) {
     const title = kind === "image" ? "[Image #1]" : "[Pasted text #1 · 3 chars · 2 lines]";
     const h = await setup(title);
     try {
-      await h.type(kind === "image" ? "/tmp/first.png" : "a\nb");
+      await h.type(kind === "image" ? firstPath : "a\nb");
       h.capture("a");
       await h.type("\r");
-      await h.type(kind === "image" ? "/tmp/new.png" : "c\nd");
+      await h.type(kind === "image" ? newerPath : "c\nd");
       h.capture("b");
       h.ref.current!.rejectSubmission(h.sent[0].submissionId!);
       await tick();
@@ -300,7 +308,7 @@ for (const kind of ["image", "paste"] as const) {
       assert.deepEqual(h.released, []);
       await h.type("\r");
       assert.equal(h.sent[1].appshots.length, 2);
-      assert.ok(h.sent[1].text.includes(kind === "image" ? "/tmp/new.png" : "c\nd"));
+      assert.ok(h.sent[1].text.includes(kind === "image" ? newerPath : "c\nd"));
     } finally { h.app.unmount(); }
   });
 }
@@ -348,5 +356,23 @@ test("unowned bracket text does not form a local reconnect boundary", async () =
     assert.equal(h.sent.length, 1);
     assert.equal(h.ref.current!.snapshot().pending, prior);
     assert.equal(h.ref.current!.snapshot().draft.text, "/reconnect[ordinary]");
+  } finally { h.app.unmount(); }
+});
+
+test("editing away a pasted image cannot send its path on this or a subsequent submission", async () => {
+  const h = await setup();
+  try {
+    await h.type(firstPath);
+    await h.type("\x7f");
+    assert.equal(h.ref.current!.snapshot().draft.text, "");
+    await h.type("  保留  空格和 [Image #1] 字样");
+    await h.type("\r");
+    assert.deepEqual(h.sent[0], { text: "  保留  空格和 [Image #1] 字样", appshots: [] });
+    await h.type(newerPath);
+    await h.type("\r");
+    assert.deepEqual(h.sent[1], { text: newerPath, appshots: [], imagePaths: [newerPath] });
+    await h.type("  再问一次  ");
+    await h.type("\r");
+    assert.deepEqual(h.sent[2], { text: "  再问一次  ", appshots: [] });
   } finally { h.app.unmount(); }
 });

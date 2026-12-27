@@ -317,9 +317,13 @@ def test_project_stops_preserve_scope_and_epoch(home, archive):
         assert not db.execute("SELECT * FROM assistance_stops").fetchall()
 
 
-@pytest.mark.parametrize(("sender", "group", "allowed"), [("owner", False, True), ("someone", False, False),
-                                                             ("owner", True, False)])
-def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
+@pytest.mark.parametrize(("sender", "group", "local_tools", "allowed"), [
+    ("owner", False, True, True),
+    ("someone", False, False, False),
+    ("someone", False, True, False),
+    ("owner", True, True, False),
+])
+def test_weixin_uses_the_backend_owner_boundary(home, sender, group, local_tools, allowed):
     from agent.channels.base import ChannelMessage
     from agent.channels.router import AgentChannelRouter
     from agent.cli import backend
@@ -327,15 +331,16 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
     from agent.runtime.auto_authorization import AutoDenials
     from agent.runtime.context import AgentContext
     from test_backend_peer_branches import backend_functions
+    from test_followup_storage import window_modes
 
     now = time.time()
     start(home, now)
     registry, asked = registry_for(home)
     recorder = PersonalMessages(home.jobs.home)
     ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(),
-              channel_host=True, personal_thread=True, personal_messages=recorder,
+              channel_host=True, personal_thread=True, personal_messages=recorder, **window_modes(),
               channel_manager_holder={"manager": SimpleNamespace(weixin=lambda: SimpleNamespace(owner=lambda: "owner"))})
-    backend_functions(ns, ["remember_human_message", "remember_weixin_message"])
+    backend_functions(ns, ["_window_turn_place", "remember_human_message", "remember_weixin_message"])
     results = []
 
     class Agent:
@@ -345,7 +350,12 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
 
         async def reply_stream(self, msg):
             reply = await registry.execute("jobs", {"action": "list"}, call_id="list")
-            items = json.loads(reply["output"])["assistance"]
+            if local_tools:
+                assert not reply["error"]
+                items = json.loads(reply["output"])["assistance"]
+            else:
+                assert reply["code"] == "caller_scope_denied" and reply["not_executed"] is True
+                items = []
             results.append(bool(items))
             if items:
                 await registry.execute("jobs", {"action": "pause", "job_id": items[0]["id"]}, call_id="pause")
@@ -355,7 +365,8 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
         router = AgentChannelRouter(Agent(), asyncio.Lock(), home.jobs.home / "sessions",
                                     on_weixin_message=ns["remember_weixin_message"])
         try:
-            await router.handle(ChannelMessage("weixin", "chat", sender, "请暂停这次后台任务", is_group=group))
+            await router.handle(ChannelMessage("weixin", "chat", sender, "请暂停这次后台任务",
+                                               is_group=group, local_tools=local_tools))
             await recorder.drain()
         finally:
             router.release_contexts()
@@ -371,8 +382,15 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
     ("personal", "1", "1", True), ("personal", "0", "1", False),
     ("personal", "1", "0", False), ("project", "1", "1", False),
 ])
-def test_backend_jobs_in_same_turn_as_recording(home, tmp_path, provider, monkeypatch, session, host, personal, allowed):
+@pytest.mark.parametrize("worker_budget", [False, True], ids=["interactive", "worker"])
+def test_backend_jobs_in_same_turn_as_recording(
+    home, tmp_path, provider, monkeypatch, session, host, personal, allowed, worker_budget,
+):
     import os
+    from pathlib import Path
+
+    import yaml
+
     from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
     from test_persistent_jobs_worker import Handler
 
@@ -393,20 +411,32 @@ def test_backend_jobs_in_same_turn_as_recording(home, tmp_path, provider, monkey
     monkeypatch.setattr(Handler, "do_POST", chat)
     env = {k: os.environ[k] for k in ("AGENT_SETTINGS_PATH", "AGENT_MODELS_FILE", "ASTRA_ENV_FILE",
                                      "AGENT_USER_MODELS_FILE", "ASTRA_HOME")}
+    if not worker_budget:
+        # The interactive backend offers a larger tool list than the isolated job worker.
+        # Keep the selected model and the grants that are bound to it.
+        models = Path(env["AGENT_MODELS_FILE"])
+        catalog = yaml.safe_load(models.read_text(encoding="utf-8"))
+        catalog["models"]["fixture"]["context_limit"] = 131_072
+        models.write_text(yaml.safe_dump(catalog), encoding="utf-8")
     env.update(ASTRA_CHANNEL_HOST=host, ASTRA_PERSONAL_THREAD=personal, ASTRA_CHANNEL_CONFIG=str(tmp_path / "no.json"))
     provider.reply = "收到"
-    proc, _, _, wait = _start_question_protocol_backend(tmp_path, provider.server_port, session, env_overrides=env)
+    proc, _, seen, wait = _start_question_protocol_backend(tmp_path, provider.server_port, session, env_overrides=env)
     try:
         proc.stdin.write(json.dumps({"type": "message", "text": "请暂停这次后台任务"}) + "\n")
         proc.stdin.flush()
         wait(lambda event: event.get("type") == "done")
     finally:
         _stop_protocol_backend(proc)
-    assert len(provider.requests) >= 2
-    assert (identity in json.dumps(provider.requests[1]["body"]["messages"])) == allowed
+    if worker_budget:
+        assert len(provider.requests) == 1
+        assert any(e["type"] == "error" and "prompt token budget" in e["message"] for e in seen)
+    else:
+        assert len(provider.requests) >= 2
+        assert (identity in json.dumps(provider.requests[1]["body"]["messages"])) == allowed
     assert bool(home.messages(1)) == allowed
     with home.jobs.connect() as db:
-        assert db.execute("SELECT state FROM assistance").fetchone()[0] == ("silent" if allowed else "waiting")
+        expected = "silent" if allowed and not worker_budget else "waiting"
+        assert db.execute("SELECT state FROM assistance").fetchone()[0] == expected
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -554,7 +584,7 @@ def test_another_event_cannot_delay_a_matching_topic(home, provider, text, offer
     script = Script({"help": dict(goal="Harness 和 RSI", step="整理文献", evidence=[source])})
     if offered:
         assert run_plan(home, script, now=now)["assistance"] == "ready"
-        provider.reply = json.dumps(dict(action="suggest", summary="文献已整理", material="先从综述开始阅读，再核对实验条件。"))
+        provider.reply = json.dumps(dict(action="suggest", missing=[], summary="文献已整理", material="先从综述开始阅读，再核对实验条件。"))
         run = claim(home, now)
         assert worker(home, run)["detail"] == "suggest"
         [before] = suggestions.listing(home.jobs.home)

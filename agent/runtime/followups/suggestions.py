@@ -10,9 +10,10 @@ from datetime import datetime, time as day_time, timedelta
 from pathlib import Path
 
 from agent.cli import followup_preferences as prefs
+from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.jobs.store import JobStore
 from . import goals, suggestion_archive
-from .assistance import _limited, authorized, silence
+from .assistance import _limited, authorized, ending, silence
 from .opportunities import digest
 from .timing import local_zone
 
@@ -37,15 +38,26 @@ def offer(db, item, run_id: str, now: float, reason: str):
     _event(db, now, "offered" if reason == "suggest" else "limited")
 
 
-def maintain(jobs, db, now, epoch):
-    cache = {"epoch": epoch}
-    db.execute("DELETE FROM assistance_goals WHERE expires<=? OR epoch!=?", (now, epoch))
+def offer_again(db, item, now) -> bool:
+    """Put a promoted suggestion that was not sent back in the list."""
+    if not item["run_id"] or not db.execute("SELECT 1 FROM assistance_suggestions WHERE run_id=?",
+                                            (item["run_id"],)).fetchone():
+        return False
+    db.execute("UPDATE assistance SET state='suggested',reason='' WHERE id=?", (item["id"],))
+    _goal(db, item, "offered", now)
+    return True
+
+
+def maintain(jobs, db, now, permit):
+    cache = {"permit": permit}
+    db.execute("DELETE FROM assistance_goals WHERE expires<=?", (now,))
+    goals.adopt(db, permit)
     db.execute("""DELETE FROM assistance_goals WHERE json_extract(evidence,'$.project.epoch') IS NOT NULL
                   AND json_extract(evidence,'$.project.epoch')!=?""", (prefs.project_epoch(),))
     for item in db.execute("""SELECT * FROM assistance WHERE state IN ('snoozed','suggested')
                               AND expires>?""", (now,)).fetchall():
-        if item["epoch"] != epoch or not authorized(jobs, db, item, now, strict=False, cache=cache):
-            silence(db, item["id"], "stale")
+        if not authorized(jobs, db, item, now, strict=False, cache=cache):
+            silence(db, item["id"], ending(item, now, permit) or "stale")
             # A new project revision can invalidate a draft without completing the user's goal.
             _goal(db, item, "stale", now)
         elif item["state"] == "snoozed" and item["due"] <= now:
@@ -197,9 +209,10 @@ def promote(db, match, ref, batch, now):
     db.execute("UPDATE assistance SET state='prepared',through=?,evidence=?,reason='promoted' WHERE run_id=?",
                (batch["through"], json.dumps(ref), run_id))
     db.execute("UPDATE assistance_suggestions SET promoted_at=? WHERE run_id=?", (now, run_id))
+    release = quiet_until(quiet_hours(batch["jobs"].home), now)
     for target in ("thread", "desktop"):
-        db.execute("""INSERT INTO pushes(run_id,target,state,next_try,updated_at)
-                      VALUES (?,?,'pending',?,?)""", (run_id, target, now, now))
+        db.execute("""INSERT INTO pushes(run_id,target,state,next_try,updated_at,quiet_end)
+                      VALUES (?,?,'pending',?,?,?)""", (run_id, target, now, now, release))
     goals.save(db, ref, item["goal"], item["step"], batch["epoch"], now, item=item["id"])
     _event(db, now, "promoted")
     return "promoted"

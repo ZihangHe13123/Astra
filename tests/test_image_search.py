@@ -108,7 +108,6 @@ def test_exa_request_uses_existing_credentials_and_image_extras(monkeypatch, tmp
     assert posted[0][0] == "https://exa.example/search"
     assert posted[0][1]["json"]["contents"] == {"extras": {"imageLinks": 3}}
     assert posted[0][1]["headers"]["x-api-key"] == "test-only-key"
-    assert "web" in registry.select_groups("找图，日式庭院参考图")
     assert registry.get("search_images").parallel_safe
     assert registry.get("search_web").parallel_safe
     assert registry.get("web_extract").parallel_safe

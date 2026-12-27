@@ -2041,8 +2041,8 @@ def test_timed_out_takeover_end_closes_transport_before_retrieving_late_exceptio
         cleanup = asyncio.create_task(manager.end_takeover(takeover_ref))
         await end_entered.wait()
         try:
-            await asyncio.sleep(0.03)
-            assert transport_closed.is_set()
+            # Closing the transport is what lets the late exception out, so it has to come first.
+            await asyncio.wait_for(transport_closed.wait(), 10)
         finally:
             transport_closed.set()
             with pytest.raises(ComputerSessionError, match="takeover_cleanup_failed"):
@@ -2731,6 +2731,7 @@ class ArtifactBackend(FakeBackend):
     async def snapshot(self, target, scope, artifact):
         self.snapshot_calls.append((target, scope))
         self.artifacts.append(artifact)
+        _write_helper_artifact(artifact, _SMART_SNAPSHOT_PNG)
         return ComputerSnapshot("snap-artifact", {"image_artifact": artifact.filename})
 
 
@@ -3903,6 +3904,261 @@ def test_session_cache_is_private_and_refuses_symlinked_root(fake_backend, tmp_p
         ComputerSessionManager(fake_backend, cache_root=link)
 
 
+class PlainCaptureBackend(AppStateBackend):
+    async def snapshot(self, target, scope, artifact, **kwargs):
+        self.snapshot_calls.append((target, scope))
+        _write_helper_artifact(artifact, _SMART_SNAPSHOT_PNG)
+        return ComputerSnapshot(f"plain-{len(self.snapshot_calls)}", {
+            "image_artifact": artifact.filename,
+            "pixel_size": {"width": 1, "height": 1},
+        })
+
+
+def test_repeated_plain_snapshots_keep_only_the_current_image_and_allow_rebinding(tmp_path):
+    async def scenario():
+        backend = PlainCaptureBackend()
+        manager = ComputerSessionManager(backend, cache_root=tmp_path)
+        await manager.apps()
+        await manager.get_app_state("app-x", "win-y")
+        images = []
+        peak = 0
+        for index in range(150):
+            snapshot = await manager.snapshot("display" if index % 2 else "target_window")
+            image = snapshot.payload["image_artifact"]
+            images.append(image)
+            assert manager.read_verified_png_artifact(image)[1] == _SMART_SNAPSHOT_PNG
+            if not index % 2:
+                actions = [{"type": "wait", "duration_ms": 0}]
+                mode = ComputerInteractionMode.BACKGROUND
+                plan = await manager.plan_actions(snapshot.snapshot_id, actions, interaction_mode=mode)
+                await manager.act(snapshot.snapshot_id, actions, interaction_mode=mode, plan_ref=plan.plan_ref)
+            peak = max(peak, len(os.listdir(manager.session_dir)))
+        assert len(backend.act_calls) == 75
+        await manager.apps()
+        fresh = await manager.get_app_state("app-x", "win-y")
+        assert fresh.image_path.read_bytes() == _SMART_SNAPSHOT_PNG
+        assert not set(images).intersection(os.listdir(manager.session_dir))
+        assert peak == 2  # Only the current screenshot and the session lease.
+        await manager.close()
+        assert not manager.session_dir.exists()
+        reopened = ComputerSessionManager(PlainCaptureBackend(), cache_root=tmp_path)
+        await reopened.close()
+
+    run(scenario())
+
+
+@requires_posix_authority
+@pytest.mark.parametrize("kind", ["permissions", "symlink", "hardlink", "empty", "oversize"])
+def test_unsafe_plain_capture_never_becomes_an_action_reference(tmp_path, kind):
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(_SMART_SNAPSHOT_PNG)
+    outside.chmod(0o600)
+
+    class UnsafeCapture(PlainCaptureBackend):
+        async def snapshot(self, target, scope, artifact, **kwargs):
+            snapshot = await super().snapshot(target, scope, artifact, **kwargs)
+            image = artifact.directory_path / artifact.filename
+            if kind == "permissions":
+                image.chmod(0o644)
+            elif kind == "symlink":
+                image.unlink()
+                image.symlink_to(outside)
+            elif kind == "hardlink":
+                image.unlink()
+                os.link(outside, image)
+            else:
+                with image.open("wb") as stream:
+                    if kind == "oversize":
+                        stream.truncate(64 * 1024 * 1024 + 1)
+            return snapshot
+
+    manager = ComputerSessionManager(UnsafeCapture(), cache_root=tmp_path / "cache")
+    run(manager.select("app-x", "win-y"))
+    try:
+        with pytest.raises(ComputerSessionError, match="unsafe_artifact"):
+            run(manager.snapshot())
+        with pytest.raises(ComputerSessionError, match="unsafe_cache"):
+            run(manager.plan_actions(
+                "plain-1", [{"type": "wait", "duration_ms": 0}],
+                interaction_mode=ComputerInteractionMode.BACKGROUND,
+            ))
+        assert len(list(manager.session_dir.glob("*.png"))) == 1
+        assert outside.read_bytes() == _SMART_SNAPSHOT_PNG
+    finally:
+        for image in manager.session_dir.glob("*.png"):
+            image.unlink()
+        run(manager.close())
+
+
+def test_plain_capture_replacement_is_not_unlinked_at_next_snapshot(tmp_path):
+    backend = PlainCaptureBackend()
+    manager = ComputerSessionManager(backend, cache_root=tmp_path)
+    run(manager.select("app-x", "win-y"))
+    current = run(manager.snapshot())
+    path = manager.session_dir / current.payload["image_artifact"]
+    backup = path.rename(tmp_path / "moved-original.png")
+    path.write_bytes(_SMART_SNAPSHOT_PNG)
+    path.chmod(0o600)
+    with pytest.raises(ComputerSessionError, match="authority"):
+        run(manager.snapshot())
+    assert len(backend.snapshot_calls) == 1
+    assert path.read_bytes() == backup.read_bytes()
+    path.unlink()
+    backup.rename(path)
+    run(manager.close())
+
+
+@pytest.mark.parametrize("failure", [None, ComputerSessionError("snapshot_failed"), asyncio.CancelledError()])
+def test_refresh_retains_only_the_prior_image_for_verification_and_never_its_input_refs(tmp_path, failure):
+    async def scenario():
+        backend = PlainCaptureBackend()
+        manager = ComputerSessionManager(backend, cache_root=tmp_path)
+        await manager.select("app-x", "win-y")
+        first = await manager.snapshot()
+        filename = first.payload["image_artifact"]
+        _, _, identity, digest = manager.read_verified_png_artifact(filename)
+        binding = manager.snapshot_target_binding
+        if failure is not None:
+            async def fail(*args, **kwargs):
+                raise failure
+
+            backend.snapshot = fail
+            with pytest.raises(type(failure)):
+                await manager.snapshot(expected_target_binding=binding, fallback_snapshot=first)
+        else:
+            await manager.snapshot(expected_target_binding=binding, fallback_snapshot=first)
+        assert manager.read_verified_png_artifact(
+            filename, expected_identity=identity, expected_sha256=digest,
+        )[1] == _SMART_SNAPSHOT_PNG
+        with pytest.raises(ComputerSessionError, match="stale_snapshot"):
+            await manager.plan_actions(
+                first.snapshot_id, [{"type": "wait", "duration_ms": 0}],
+                interaction_mode=ComputerInteractionMode.BACKGROUND,
+            )
+        await manager.apps()
+        assert os.listdir(manager.session_dir) == [ComputerSessionManager._LEASE_NAME]
+        await manager.close()
+
+    run(scenario())
+
+
+def test_plain_snapshot_changed_after_preflight_is_not_deleted(tmp_path, monkeypatch):
+    manager = ComputerSessionManager(PlainCaptureBackend(), cache_root=tmp_path)
+    run(manager.select("app-x", "win-y"))
+    snapshot = run(manager.snapshot())
+    path = manager.session_dir / snapshot.payload["image_artifact"]
+    backup = tmp_path / "original"
+    remove = manager._remove_owned_regular_artifact
+
+    def swap_then_remove(name):
+        path.rename(backup)
+        path.write_bytes(_SMART_SNAPSHOT_PNG)
+        path.chmod(0o600)
+        remove(name)
+
+    monkeypatch.setattr(manager, "_remove_owned_regular_artifact", swap_then_remove)
+    with pytest.raises(ComputerSessionError, match="unsafe_cache"):
+        run(manager.apps())
+    assert path.is_file() and not os.path.samefile(path, backup)
+    path.unlink()
+    backup.rename(path)
+    run(manager.close())
+
+
+def _old_snapshot_directory(root, token, *, lease=True, count=200):
+    folder = root / (token * 32)
+    folder.mkdir(mode=0o700)
+    if lease:
+        marker = folder / ComputerSessionManager._LEASE_NAME
+        marker.write_bytes(b"")
+        marker.chmod(0o600)
+    for index in range(count):
+        image = folder / f"snapshot-{index:032x}.png"
+        image.write_bytes(_SMART_SNAPSHOT_PNG)
+        image.chmod(0o600)
+    if not lease:
+        old = folder.stat().st_mtime - (25 * 60 * 60)
+        os.utime(folder, (old, old))
+    return folder
+
+
+@pytest.mark.parametrize(("lease", "count"), [(True, 200), (False, 200), (True, 700)])
+def test_startup_reclaims_large_snapshot_directories(tmp_path, lease, count):
+    old = _old_snapshot_directory(tmp_path, "1", lease=lease, count=count)
+    manager = ComputerSessionManager(PlainCaptureBackend(), cache_root=tmp_path)
+    assert not old.exists()
+    run(manager.close())
+
+
+def test_terminal_cleanup_handles_large_private_snapshot_directories(tmp_path):
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    for index in range(200):
+        manager.write_artifact(f"snapshot-{index:032x}.png", _SMART_SNAPSHOT_PNG)
+    # Publication stays bounded even when cleanup can retire a large old inventory.
+    with pytest.raises(ComputerSessionError, match="unbounded"):
+        manager._snapshot_artifact_inventory()
+    run(manager.close())
+    assert not manager.session_dir.exists()
+
+
+@pytest.mark.parametrize("hazard", ["symlink", "hardlink", "directory", "unexpected", "mode", "size"])
+def test_unsafe_old_cache_blocks_no_new_session_and_is_preserved_intact(tmp_path, caplog, hazard):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    bad = _old_snapshot_directory(cache, "2")
+    good = _old_snapshot_directory(cache, "3")
+    outside = tmp_path / "not-an-artifact"
+    outside.write_bytes(b"not ours")
+    outside.chmod(0o600)
+    extra = bad / ("snapshot-" + "f" * 32 + ".png")
+    if hazard == "symlink":
+        extra.symlink_to(outside)
+    elif hazard == "hardlink":
+        os.link(outside, extra)
+    elif hazard == "directory":
+        extra.mkdir()
+    elif hazard == "unexpected":
+        (bad / "private.txt").write_bytes(b"unrecognized")
+    elif hazard == "mode":
+        extra.write_bytes(b"not private")
+        extra.chmod(0o644)
+    else:
+        extra.write_bytes(b"")
+        extra.chmod(0o600)
+    before = {p.name: p.lstat().st_ino for p in bad.iterdir()}
+
+    manager = ComputerSessionManager(PlainCaptureBackend(), cache_root=cache)
+    assert run(manager.status()) == {"supported": True}
+    run(manager.close())
+    assert not good.exists()
+    assert {p.name: p.lstat().st_ino for p in bad.iterdir()} == before
+    assert outside.read_bytes() == b"not ours"
+    assert "unsafe_cache" in caplog.text
+    assert str(bad) not in caplog.text
+
+
+def test_stale_directory_moved_during_inventory_is_not_cleared(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    old = _old_snapshot_directory(cache, "1", count=4)
+    moved = tmp_path / "moved"
+    original = os.stat
+
+    def move_on_classification(path, *args, dir_fd=None, **kwargs):
+        if dir_fd is not None and str(path).endswith(".png") and not moved.exists():
+            old.rename(moved)
+            old.mkdir(mode=0o700)
+        return original(path, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr("agent.runtime.computer_backend.os.stat", move_on_classification)
+    manager = ComputerSessionManager(FakeBackend(), cache_root=cache)
+    assert "identity changed" in caplog.text
+    assert not list(old.iterdir())
+    assert len(list(moved.glob("snapshot-*.png"))) == 4
+    assert (moved / manager._LEASE_NAME).exists()
+    run(manager.close())
+
+
 def test_startup_cleanup_preserves_a_live_peer_session(fake_backend, tmp_path):
     first = ComputerSessionManager(fake_backend, cache_root=tmp_path)
     artifact_name = "snapshot-0123456789abcdef0123456789abcdef.png"
@@ -4007,7 +4263,7 @@ def test_startup_cleanup_uses_directory_lease_even_if_file_lease_is_unlocked(tmp
 
 
 @pytest.mark.parametrize("residual", [".rollback-deadbeef.quarantine", ".snapshot-deadbeef.tmp"])
-def test_startup_cleanup_preserves_uncertain_smart_snapshot_residual(tmp_path, residual):
+def test_startup_cleanup_preserves_uncertain_smart_snapshot_residual(tmp_path, residual, caplog):
     stale = tmp_path / ("8" * 32)
     stale.mkdir(mode=0o700)
     lease = stale / ComputerSessionManager._LEASE_NAME
@@ -4017,10 +4273,10 @@ def test_startup_cleanup_preserves_uncertain_smart_snapshot_residual(tmp_path, r
     uncertain.write_bytes(b"uncertain")
     uncertain.chmod(0o600)
 
-    with pytest.raises(ComputerSessionError, match="residual|unsafe_cache"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "uncertain residual" in caplog.text
     assert uncertain.read_bytes() == b"uncertain"
+    run(manager.close())
 
 
 @requires_posix_authority
@@ -4057,18 +4313,18 @@ def test_startup_cleanup_removes_a_sigkill_orphan(tmp_path):
     run(survivor.close())
 
 
-def test_startup_cleanup_fails_closed_on_unsafe_stale_lease(tmp_path):
+def test_startup_cleanup_skips_an_unsafe_stale_lease(tmp_path, caplog):
     stale = tmp_path / ("a" * 32)
     stale.mkdir(mode=0o700)
     outside = tmp_path / "outside"
     outside.write_bytes(b"outside")
     (stale / ".lease").symlink_to(outside)
 
-    with pytest.raises(ComputerSessionError, match="unsafe_cache"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "stale session lease is unsafe" in caplog.text
     assert (stale / ".lease").is_symlink()
     assert outside.read_bytes() == b"outside"
+    run(manager.close())
 
 
 def test_startup_cleanup_only_removes_old_legacy_session_with_exact_snapshot_png(tmp_path):
@@ -4102,6 +4358,7 @@ def test_startup_cleanup_preserves_old_legacy_uncertain_residual_without_partial
     tmp_path,
     monkeypatch,
     uncertain_name,
+    caplog,
 ):
     stale = tmp_path / ("6" * 32)
     stale.mkdir(mode=0o700)
@@ -4122,15 +4379,15 @@ def test_startup_cleanup_preserves_old_legacy_uncertain_residual_without_partial
 
     monkeypatch.setattr("agent.runtime.computer_backend.os.unlink", observe_unlink)
 
-    with pytest.raises(ComputerSessionError, match="legacy|residual|unsafe_cache"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "uncertain residual" in caplog.text
     assert unlink_calls == []
     assert legacy.read_bytes() == b"legacy"
     assert uncertain.read_bytes() == b"uncertain"
+    run(manager.close())
 
 
-def test_startup_cleanup_rejects_nonregular_artifact_without_partial_deletion(tmp_path):
+def test_startup_cleanup_rejects_nonregular_artifact_without_partial_deletion(tmp_path, caplog):
     stale = tmp_path / ("d" * 32)
     stale.mkdir(mode=0o700)
     lease = stale / ComputerSessionManager._LEASE_NAME
@@ -4141,16 +4398,17 @@ def test_startup_cleanup_rejects_nonregular_artifact_without_partial_deletion(tm
     good.chmod(0o600)
     (stale / "unexpected-directory").mkdir()
 
-    with pytest.raises(ComputerSessionError, match="unsafe_cache"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "unsafe_cache" in caplog.text
     assert good.read_bytes() == b"keep"
     assert (stale / "unexpected-directory").is_dir()
+    run(manager.close())
 
 
-def test_startup_cleanup_rejects_unbounded_inventory_without_partial_deletion(
+def test_startup_cleanup_validates_past_the_live_limit_before_the_first_unlink(
     tmp_path,
     monkeypatch,
+    caplog,
 ):
     stale = tmp_path / ("7" * 32)
     stale.mkdir(mode=0o700)
@@ -4161,6 +4419,7 @@ def test_startup_cleanup_rejects_unbounded_inventory_without_partial_deletion(
         artifact = stale / f"snapshot-{index:032x}.png"
         artifact.write_bytes(b"owned")
         artifact.chmod(0o600)
+    (stale / "unknown.tmp").write_bytes(b"unconfirmed")
 
     unlink_calls: list[str] = []
     real_unlink = os.unlink
@@ -4171,11 +4430,11 @@ def test_startup_cleanup_rejects_unbounded_inventory_without_partial_deletion(
 
     monkeypatch.setattr("agent.runtime.computer_backend.os.unlink", observe_unlink)
 
-    with pytest.raises(ComputerSessionError, match="unbounded"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "uncertain residual" in caplog.text
     assert unlink_calls == []
-    assert len(list(stale.iterdir())) == 129
+    assert len(list(stale.iterdir())) == 130
+    run(manager.close())
 
 
 @pytest.mark.parametrize(
@@ -4231,7 +4490,7 @@ def test_bounded_inventory_stops_incrementally_and_closes_iterator(
     assert iterator.closed is True
 
 
-def test_startup_cleanup_fails_closed_on_wrong_owner_metadata(tmp_path, monkeypatch):
+def test_startup_cleanup_skips_wrong_owner_metadata(tmp_path, monkeypatch, caplog):
     name = "e" * 32
     stale = tmp_path / name
     stale.mkdir(mode=0o700)
@@ -4253,13 +4512,13 @@ def test_startup_cleanup_fails_closed_on_wrong_owner_metadata(tmp_path, monkeypa
 
     monkeypatch.setattr("agent.runtime.computer_backend.os.stat", wrong_owner)
 
-    with pytest.raises(ComputerSessionError, match="unsafe_cache"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "stale session directory is unsafe" in caplog.text
     assert stale.is_dir()
+    run(manager.close())
 
 
-def test_startup_cleanup_preserves_replacement_on_identity_race(tmp_path, monkeypatch):
+def test_startup_cleanup_preserves_replacement_on_identity_race(tmp_path, monkeypatch, caplog):
     name = "f" * 32
     stale = tmp_path / name
     stale.mkdir(mode=0o700)
@@ -4280,12 +4539,12 @@ def test_startup_cleanup_preserves_replacement_on_identity_race(tmp_path, monkey
 
     monkeypatch.setattr("agent.runtime.computer_backend.os.open", swap_directory_then_open)
 
-    with pytest.raises(ComputerSessionError, match="identity"):
-        ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
-
+    manager = ComputerSessionManager(FakeBackend(), cache_root=tmp_path)
+    assert "identity changed" in caplog.text
     assert swapped is True
     assert (tmp_path / name).is_dir()
     assert (tmp_path / "moved-stale" / ComputerSessionManager._LEASE_NAME).is_file()
+    run(manager.close())
 
 
 def test_close_deletes_original_session_after_cache_root_is_renamed_and_replaced(fake_backend, tmp_path):

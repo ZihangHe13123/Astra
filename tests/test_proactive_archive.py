@@ -186,7 +186,7 @@ def test_snapshot_rollback_and_explicit_delete_are_atomic(home, provider):
     now = time.time()
     propose(home, now)
     run = claim(home, now)
-    provider.reply = json.dumps(dict(action="suggest", summary=SUMMARY, material=MATERIAL))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary=SUMMARY, material=MATERIAL))
     with home.jobs.transaction() as db:
         db.execute("""CREATE TRIGGER no_copy BEFORE INSERT ON assistance_archive
                       BEGIN SELECT RAISE(ABORT, 'copy failed'); END""")

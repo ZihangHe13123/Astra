@@ -21,9 +21,9 @@ _current: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("followu
 
 
 def personal_turn_place(original: bool, session: str, *, channel_host: bool, personal_thread: bool,
-                        in_channel: bool) -> str:
-    """The same first-party boundary for recording a message and acting in its turn."""
-    if original and channel_host and personal_thread and not in_channel and session == "personal":
+                        in_channel: bool, isolated: bool) -> str:
+    """An isolated conversation can also be named personal."""
+    if original and channel_host and personal_thread and not in_channel and not isolated and session == "personal":
         return "personal"
     return ""
 

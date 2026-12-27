@@ -253,12 +253,12 @@ def test_context_index_finds_a_backfilled_memory_on_the_evidence_date(tmp_path):
     cutoff = datetime.now().astimezone()
     workspace = WorkspaceIdentity("repo-a", "", "repo-a")
 
-    dated = reader.recommend(plan_query(f"{evidence:%Y-%m-%d} B2 车位", cutoff), workspace, frozenset())
-    today = reader.recommend(plan_query("今天 B2 车位", cutoff), workspace, frozenset())
+    on_the_day, today = plan_query(f"{evidence:%Y-%m-%d} B2 车位", cutoff), plan_query("今天 B2 车位", cutoff)
+    dated = reader.recommend(on_the_day, workspace, frozenset())
 
-    assert not dated.error_category and not today.error_category
+    assert not dated.error_category
     assert [item.identity for item in dated.relevance] == [record.record_id]
-    assert not today.relevance
+    assert on_the_day.contains(dated.relevance[0].timestamp) and not today.contains(dated.relevance[0].timestamp)
 
 
 @pytest.mark.parametrize(("options", "disable", "timeout", "effort"), [
@@ -522,6 +522,31 @@ def test_consolidation_reasoning_preference(tmp_path, monkeypatch):
     assert settings.read_bytes() == before
 
 
+def test_background_consolidation_uses_high_effort_even_when_interactive_effort_is_low(tmp_path, monkeypatch):
+    from agent.cli import memory_consolidation_preferences as prefs
+    from agent.cli.mode_preferences import read_reasoning_effort, save_reasoning_effort
+    from agent.runtime import llm
+
+    models = tmp_path / "models.json"
+    profile = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:9/v1"}
+    models.write_text(json.dumps({"version": 1, "providers": {"one": profile}, "models": {"fixture": profile}}))
+    monkeypatch.setenv("AGENT_MODELS_FILE", str(models))
+    monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "empty"))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("ASTRA_ENV_FILE", str(tmp_path / ".env"))
+    prefs.save_consolidation_model("one::fixture")
+    prefs.save_memory_consolidation_reasoning("high")
+    monkeypatch.setattr(llm, "LLMClient", lambda config: config)
+    captured = []
+    for effort in ("max", "low"):
+        save_reasoning_effort(effort)
+        config, _, allowed = prefs.consolidation_client()
+        assert config is not None and allowed() == ""
+        captured.append(config.reasoning_effort)
+        assert read_reasoning_effort() == effort
+    assert captured == ["high", "high"]
+
+
 def test_scheduler_uses_off_if_reasoning_cannot_be_read(tmp_path):
     store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
     calls = []
@@ -569,6 +594,60 @@ def test_the_mode_is_saved_and_an_older_on_off_setting_still_reads(tmp_path, mon
     execute_memory_command(store, ["consolidation", "on"], session_id="s", consolidation=scheduler)
     assert scheduler.mode == "review" == load_memory_consolidation_mode()
     assert execute_memory_command(store, ["consolidation", "always"], session_id="s", consolidation=scheduler)[1]
+
+
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("expiration", [None, "keep", "clear", "later"])
+def test_consolidation_revision_distinguishes_inherited_and_changed_expiry(tmp_path, monkeypatch, auto, expiration):
+    from agent.ui import memory_page
+
+    now = datetime.now(timezone.utc)
+    end = (now + timedelta(days=4)).date().isoformat()
+    extended = (now + timedelta(days=12)).date().isoformat()
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    original, _ = store.remember(kind="user_fact", summary="车位在 B1", valid_until=end,
+                                 last_confirmed_at=(now - timedelta(days=1)).isoformat())
+    revision = {"action": "revise", "memory_id": original.record_id[:8],
+                "content": "车位在 B2", "evidence": [ids["u2"]]}
+    if expiration is not None:
+        revision["valid_until"] = extended if expiration == "later" else expiration
+    model = ScriptedModel({"proposals": [revision]})
+    if auto:
+        _run_auto(store, archive, model)
+    else:
+        _run(store, archive, model)
+    [saved] = json.loads(model.requests[0][-1]["content"])["saved_memories"]
+    assert saved["valid_until"] == end
+    waiting = store.record_store.proposals()
+    if auto and expiration is not None:
+        assert not waiting
+    else:
+        [proposal] = waiting
+        assert store.resolve_record(original.record_id, active_only=True)
+        monkeypatch.setattr(memory_page, "_store", lambda: store)
+        [card] = memory_page.memory_overview()["proposals"]
+        assert end in card["expiry_note"] and end in memory_proposals.format_proposals(waiting)
+        if expiration == "later":
+            assert extended in card["expiry_note"]
+        if expiration == "clear":
+            assert "取消" in card["expiry_note"]
+        decision = memory_proposals.accept_proposal_result(store, proposal, archive=archive)
+        assert decision.outcome == "applied"
+    [revised] = [r for r in store.record_store.list_records() if r.supersedes_id == original.record_id]
+    assert revised.valid_until == {"clear": "", "later": extended}.get(expiration, end)
+
+
+@pytest.mark.parametrize("invalid", ["", None, "forever", "2000-01-01", "2099-02-30"])
+def test_malformed_expiry_cannot_become_an_automatic_permanent_revision(tmp_path, invalid):
+    now = datetime.now(timezone.utc)
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    old, _ = store.remember(kind="user_fact", summary="车位在 B1", valid_until=(now + timedelta(days=4)).isoformat(),
+                            last_confirmed_at=(now - timedelta(days=1)).isoformat())
+    model = ScriptedModel({"proposals": [{"action": "revise", "memory_id": old.record_id[:8],
+                                         "content": "车位在 B2", "evidence": [ids["u2"]], "valid_until": invalid}]})
+    _run_auto(store, archive, model)
+    assert store.resolve_record(old.record_id, active_only=True).valid_until == old.valid_until
+    assert not store.record_store.proposals()
 
 
 def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path, monkeypatch):
@@ -1194,16 +1273,42 @@ def test_accept_conflict_becomes_a_pending_revision(tmp_path, decision):
         assert out == "Dismissed P1." and repo.list_records() == [old]
 
 
+def test_an_accepted_case_sensitive_option_still_needs_confirmation_to_replace_another(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="Report option", content="Use -S", standing="notes")
+    item = _queue(store, action="remember", summary="Report option", content="Use -s", standing="critical")
+    assert memory_proposals.accept_proposal(store, item) == _conflict_notice(item["id"], old, "Use -s")
+    reopened = MemoryStore(store.path)
+    assert reopened.record_store.list_records() == [old]
+    [revision] = reopened.record_store.proposals()
+    assert (revision["action"], revision["memory_id"], revision["content"]) == ("revise", old.record_id, "Use -s")
+
+
 @pytest.mark.parametrize("standing", [None, "notes"])
 def test_accept_existing_body_reports_actual_summary_and_applies_group(tmp_path, standing):
     store = MemoryStore(tmp_path / "memory.db")
     old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
-    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+    item = _queue(store, action="remember", content="用  Yarn", summary="包管理器",
                   **({"standing": standing} if standing else {}))
     assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{old.record_id[:8]}: 当前工具"
     repo = MemoryStore(store.path).record_store
     [current] = repo.list_records()
     assert current.record_id == old.record_id and current.metadata.get("standing") == standing
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
+
+
+@pytest.mark.parametrize("standing", [None, "notes"])
+def test_accept_keeps_different_case_under_another_title_separate(tmp_path, standing):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
+    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+                  **({"standing": standing} if standing else {}))
+    reply = memory_proposals.accept_proposal(store, item)
+    repo = MemoryStore(store.path).record_store
+    assert repo.get(old.record_id) == old
+    [new] = [r for r in repo.list_records() if r.record_id != old.record_id]
+    assert new.content == "用 yarn" and new.metadata.get("standing") == standing
+    assert reply == f"Saved #{new.record_id[:8]}: 包管理器"
     assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
 
 
@@ -1254,6 +1359,25 @@ def test_accept_conflict_is_reported_as_waiting_in_auto_mode(tmp_path):
     assert item["action"] == "revise" and item["memory_id"] == current.record_id
     assert notices[0] == {"type": "memory_notice", "event": "proposed", "count": 1, "summary": "包管理器"}
     assert notices[1]["pending"] == 1 and notices[1]["proposals"][0]["action"] == "revise"
+
+
+def test_auto_cannot_decide_a_new_revision_using_the_original_remember(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    other = MemoryStore(store.path)
+    saved, _ = store.remember(kind="preference", summary="Flags", content="keep -S")
+    original = _queue(store, action="remember", summary="Flags", content="use -s")
+    assert memory_proposals.accept_proposal_result(other, original).outcome == "pending_revision"
+    [waiting] = other.record_store.proposals()
+    scheduler = ConsolidationScheduler(store, tmp_path / "sessions.db", lambda: (None, ""),
+                                       mode="auto", notify=lambda event: None)
+    earlier = {k: original[k] for k in ("id", "action", "kind", "scope", "summary", "content")}
+    scheduler._apply([earlier], datetime.now(timezone.utc))
+    assert store.record_store.list_records() == [saved]
+    assert store.record_store.proposals() == [waiting]
+    assert memory_proposals.accept_proposal_result(store, original, automatic=True).outcome == "stale"
+    assert other.record_store.proposals() == [waiting]
+    assert memory_proposals.accept_proposal_result(other, waiting).outcome == "applied"
+    assert [row.content for row in store.record_store.list_records(status="active")] == ["use -s"]
 
 
 def test_accept_all_reports_saved_existing_and_conflicting_rows(tmp_path):

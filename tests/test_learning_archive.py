@@ -258,7 +258,8 @@ def test_one_archive_failure_does_not_mask_the_other(archive, monkeypatch):
 @pytest.mark.parametrize("kwargs", [
     {"record_id": "learning:lr_x", "query": "query"},
     {"record_id": "learning:lr_x", "source_type": "astra"},
-    {"session_id": "s"}, {"around_message_id": 4},
+    {"session_id": "s"}, {"around_message_id": 4, "query": "query"},
+    {"around_message_id": 4, "source_type": "learning"},
     {"session_id": "s", "around_message_id": 4, "source_type": "learning"},
     {"source_type": "invented"},
 ])

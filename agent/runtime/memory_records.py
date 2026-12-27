@@ -629,12 +629,14 @@ class MemoryRecordRepository:
                     self._save_standing_change(db, record_id, updated)
             return replace(record, metadata=updated)
 
-    def list_records(self, *, status: str = "", limit: int | None = 1000, include_pages: bool = False) -> list[MemoryRecord]:
+    def list_records(self, *, status: str = "", limit: int | None = 1000, include_pages: bool = False,
+                     valid_at: float | None = None, workspace_key: str | None = None) -> list[MemoryRecord]:
         """List records without invoking FTS ranking.
 
         Core Block assembly needs a complete, deterministic view rather than a
         query-ranked recall result capped at the normal prompt recall limit.
-        Pass None for a complete scan.
+        Pass limit=None for a complete scan. A workspace sees global and matching project records.
+        Use valid_at to exclude expired records even before maintenance has updated their status.
         """
         clean_status = str(status).strip().lower()
         if clean_status and clean_status not in MEMORY_STATUSES:
@@ -644,6 +646,15 @@ class MemoryRecordRepository:
         if clean_status:
             sql += " AND status=?"
             params.append(clean_status)
+        if workspace_key is not None:
+            # A corrupt legacy row cannot prove its scope and must not break selection of other records.
+            sql += """ AND CASE WHEN json_valid(metadata_json) THEN
+                        json_extract(metadata_json, '$.scope') IS NOT 'project'
+                        OR (? != '' AND json_extract(metadata_json, '$.workspace_key') = ?) END"""
+            params.extend((workspace_key, workspace_key))
+        if valid_at is not None:
+            sql += " AND memory_holds(valid_until, ?)"
+            params.append(valid_at)
         sql += " ORDER BY created_at, id"
         if limit is not None:
             sql += " LIMIT ?"
@@ -762,6 +773,7 @@ class MemoryRecordRepository:
         valid_from: str | None = None,
         last_confirmed_at: str | None = None,
         previous_valid_until: str | None = None,
+        valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float | None = None,
         tags: Iterable[str] | None = None,
@@ -770,6 +782,7 @@ class MemoryRecordRepository:
         include_pages: bool = False,
         _db: sqlite3.Connection | None = None,
     ) -> MemoryRecord:
+        """End the old version and inherit its expiry unless explicitly changed ("" clears it)."""
         replacement_id = uuid.uuid4().hex
         now = _now()
         with self._write_connection(_db, immediate=True) as db:
@@ -790,9 +803,10 @@ class MemoryRecordRepository:
                     id, kind, content, source_session_id, source_message_id,
                     created_at, last_confirmed_at, valid_from, valid_until,
                     confidence, salience, status, supersedes_id, tags_json, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', ?, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)""",
                 (replacement_id, old.kind, str(content), str(source_session_id), str(source_message_id),
                  now, self._timestamp(last_confirmed_at, default=now), self._timestamp(valid_from, default=now),
+                 old.valid_until if valid_until is None else self._timestamp(valid_until),
                  self._score(confidence, "confidence"),
                  old.salience if salience is None else self._score(salience, "salience"), old.record_id,
                  json.dumps(self._tags(old.tags if tags is None else tags), ensure_ascii=False),
@@ -844,11 +858,15 @@ class MemoryRecordRepository:
             rows = db.execute(
                 "SELECT * FROM memory_proposals WHERE status = ? ORDER BY id", (status,)
             ).fetchall()
-        return [{
+        return [self._proposal(row) for row in rows]
+
+    @staticmethod
+    def _proposal(row: sqlite3.Row) -> dict[str, Any]:
+        return {
             "id": int(row["id"]), "created_at": str(row["created_at"]), "status": str(row["status"]),
             "model": str(row["model"]), **json.loads(row["payload_json"]),
             "evidence": json.loads(row["evidence_json"]),
-        } for row in rows]
+        }
 
     @staticmethod
     def _review_counts(db: sqlite3.Connection, day: date, source: str, counts: dict[str, int]) -> None:
@@ -862,10 +880,14 @@ class MemoryRecordRepository:
         with self._lock, self._connection() as db:
             self._review_counts(db, day, source, counts)
 
+    def pending_proposal(self, proposal_id: int) -> dict[str, Any] | None:
+        with self._lock, self._connection() as db:
+            row = db.execute("SELECT * FROM memory_proposals WHERE id=? AND status='pending'",
+                             (proposal_id,)).fetchone()
+        return self._proposal(row) if row is not None else None
+
     def proposal_pending(self, proposal_id: int) -> bool:
-        with self._connection() as db:
-            return db.execute("SELECT 1 FROM memory_proposals WHERE id=? AND status='pending'",
-                              (proposal_id,)).fetchone() is not None
+        return self.pending_proposal(proposal_id) is not None
 
     def update_pending_proposal(self, proposal_id: int, payload: dict[str, Any]) -> None:
         """Retain the recorded evidence, model and decision state."""

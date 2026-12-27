@@ -21,7 +21,7 @@ from .imap_client import (
     MailUnsafeLoginError,
 )
 from .mime import MailProtocolError, sanitize_filename
-from .models import FolderSyncResult, MailConfig, SyncReport
+from .models import FETCH_REFUSED, FolderSyncResult, MailConfig, SyncReport
 from .store import MailStore
 
 
@@ -85,16 +85,35 @@ class MailService:
                         floor = self._history_floor(folder, snapshot.uidvalidity, known, missing)
                         wanted = [uid for uid in missing if uid > floor]
                         limit = self.config.sync_limit
-                        batch = set(wanted[-limit:] if newest_first else wanted[:limit])
+                        queue = self.store.fetch_retries(self._account(), folder, snapshot.uidvalidity)
+                        retries = [uid for uid in queue if uid in snapshot.uids]
+                        # Split the batch between new mail and repairs. With only one
+                        # slot, alternate durably. Interactive reads still get the newest page.
+                        reserve = 0 if newest_first else min(len(retries), limit // 2)
+                        deferred = None
+                        if not newest_first and limit == 1 and retries and wanted:
+                            if queue[retries[0]]:
+                                reserve = 1
+                            else:
+                                deferred = retries[0]
+                        fresh = limit - reserve
+                        batch = set(wanted[-fresh:] if newest_first else wanted[:fresh])
+                        batch.update(retries[:limit - len(batch)])
                         messages = client.fetch_messages(folder, snapshot, batch)
                         if len(messages) != len(batch) or {item.uid for item in messages} != batch:
                             raise MailProtocolError("IMAP FETCH did not return the requested message numbers")
                         newest_uid = max(snapshot.uids, default=0)
                         complete_through_uid = newest_uid
-                        if len(wanted) > limit:
-                            first_gap = wanted[0] if newest_first else wanted[limit]
+                        if len(wanted) > fresh:
+                            first_gap = wanted[0] if newest_first else wanted[fresh]
                             complete_through_uid = first_gap - 1
-                        synced_at = self.clock()
+                        # Persist gaps even when the whole requested batch was
+                        # refused. Otherwise a single bad UID can starve later
+                        # mail forever when the synchronization limit is one.
+                        refused = bool(messages) and all(FETCH_REFUSED in m.warnings for m in messages)
+                        synced_at = None if refused else self.clock()
+                        error_code = "protocol_error" if refused else ""
+                        error_message = "The mail server refused all requested messages" if refused else ""
                         fetched, updated_flags, remote_removed = self.store.apply_folder_sync(
                             self._account(),
                             folder,
@@ -104,20 +123,24 @@ class MailService:
                             snapshot.flags,
                             synced_at,
                             history_floor=floor,
+                            deferred_retry=deferred,
+                            error_code=error_code,
+                            error_message=error_message,
                         )
                         results.append(
                             FolderSyncResult(
                                 folder=folder,
-                                status="ok",
+                                status="failed" if refused else "ok",
                                 fetched=fetched,
                                 updated_flags=updated_flags,
                                 remote_removed=remote_removed,
                                 synced_at=synced_at,
-                                error_code="",
-                                error_message="",
+                                error_code=error_code,
+                                error_message=error_message,
                                 uidvalidity=snapshot.uidvalidity,
                                 newest_uid=newest_uid,
                                 complete_through_uid=complete_through_uid,
+                                fetches_refused=refused,
                             )
                         )
                     except Exception as error:  # noqa: BLE001 - service boundary sanitizes client failures
@@ -225,12 +248,13 @@ class MailService:
         except sqlite3.Error as error:
             raise self._mail_error(error) from None
 
-    def after(self, folder: str, uid: int, *, uidvalidity: int, limit: int = 100) -> list[dict[str, object]]:
-        """Cached messages of one folder generation numbered above `uid`, oldest first."""
+    def after(self, folder: str, uid: int, *, uidvalidity: int, limit: int = 100,
+              revisit: Sequence[int] = ()) -> list[dict[str, object]]:
+        """Cached messages above `uid` plus specific earlier gaps in this generation."""
         self._require_cache()
         try:
             return self.store.after(self._account(), resolve_folder(folder, self.config.sent_folder), uidvalidity, uid,
-                                    limit=limit)
+                                    limit=limit, revisit=revisit)
         except sqlite3.Error as error:
             raise self._mail_error(error) from None
 
@@ -403,9 +427,13 @@ class MailService:
             if folder is not None:
                 state = self.store.folder_state(self._account(), folder)
                 usable = state is not None and state.last_success is not None
+                partial = state is not None and state.uidvalidity > 0
             else:
                 states = self.store.folder_states(self._account())
                 usable = any(state["last_success"] is not None for state in states)
+                partial = any(state["uidvalidity"] for state in states)
+            if not usable and partial:
+                usable = self.store.has_partial_headers(self._account(), folder)
         except sqlite3.Error as error:
             raise self._mail_error(error) from None
         if not usable:

@@ -8,13 +8,18 @@ Complements test_compression_protection.py for long coding sessions:
 """
 
 import asyncio
+import base64
+import copy
+import json
 
 import pytest
 
 from agent.core.msg import Msg, ContentBlock
 from agent.runtime.context_compressor import ContextCompressor
+from agent.runtime.llm import LLMConfig, LLMResponseError, OpenAICompatibleProvider
 from agent.runtime.react import ReActAgent
-from agent.runtime.tools.registry import ToolRegistry
+from agent.runtime.token_estimator import estimate_messages_tokens, estimate_value_tokens
+from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
 
 def run(coro):
@@ -65,6 +70,32 @@ class TestNonForcedFailureKeepsHistory:
         second = run(compressor.compress(messages, max_prompt_tokens=10_000, force=True))
         # Forced path clears the failure cooldown and still frees space.
         assert len(second) < len(messages)
+
+    def test_rejected_fallback_leaves_the_prior_request_and_publication_state_intact(self):
+        hooks = ToolRegistry().hooks
+        published, previews = [], []
+        hooks.on_post_compact(published.append)
+        compressor = ContextCompressor(ExplodingLLM(), hooks=hooks)
+        messages = [*_history(),
+                    {"role": "assistant", "tool_calls": [
+                        {"id": "call", "function": {"name": "read", "arguments": "x" * 2000}},
+                    ]},
+                    {"role": "tool", "tool_call_id": "call", "content": "receipt"}]
+        original = copy.deepcopy(messages)
+
+        def reject(proposal):
+            previews.append(proposal)
+            return False
+
+        result = run(compressor.compress(messages, 10_000, force=True, fallback_fits=reject))
+        assert len(previews) == 1 and "Summary unavailable" in str(previews[0])
+        assert result is messages and messages == original
+        assert not published and compressor.compression_count == 0
+        assert compressor._previous_summary is None
+        # An explicit manual compression keeps its own fallback semantics.
+        accepted = run(compressor.compress(messages, 10_000, force=True))
+        assert accepted is not messages and "Summary unavailable" in str(accepted)
+        assert len(published) == compressor.compression_count == 1
 
 
 class TestOverflowClassification:
@@ -120,6 +151,314 @@ class TestPreparePromptForcedRetry:
             assert prompt  # rebuilt prompt returned for the LLM call
 
         run(scenario())
+
+
+class OfflineSummaryModel:
+    def __init__(self, *, after_tool=False, window=128_000):
+        self.config = LLMConfig(model="test", base_url="http://127.0.0.1:1/v1",
+                                context_limit=window, max_tokens=4096)
+        self.after_tool = after_tool
+        self.prompts = []
+        self.schemas = []
+        self.summaries = 0
+        self.disconnected = False
+
+    def estimate_tokens(self, messages):
+        return estimate_messages_tokens(messages)
+
+    async def chat_limited(self, messages, **kwargs):
+        self.summaries += 1
+        raise ConnectionError("summary offline")
+
+    async def chat_stream(self, messages, tools):
+        self.prompts.append(messages)
+        self.schemas.append(tools)
+        if self.after_tool and len(self.prompts) == 1:
+            yield {"type": "tool_calls", "content": "", "usage": None,
+                   "calls": [{"id": "receipt", "name": "collect", "arguments": "{}"}]}
+        elif self.disconnected:
+            raise LLMResponseError("stream_closed", "offline")
+        else:
+            yield {"type": "done", "content": "received", "usage": None}
+
+
+def long_conversation(tmp_path, model, *, reopen=False, catalog="Collect a receipt", call_limit=None):
+    tools = ToolRegistry(max_inline_chars=200_000)
+    tools.register(ToolDef("collect", catalog, {"type": "object"},
+                           lambda: "receipt-58 " * 12_000, max_inline_chars=200_000,
+                           max_calls_per_turn=call_limit))
+    agent = ReActAgent("agent", model, tools, system_prompt="local", max_iterations=3,
+                       progressive_tools=False, query_profile_enabled=False)
+    ctx = agent.context
+    ctx.set_session(str(tmp_path / "history.json"))
+    ctx.max_prompt_tokens = 64_000
+    if reopen:
+        assert ctx.load(readonly=True)
+        return agent
+    for i in range(26 if model.after_tool else 29):
+        ctx.add_user(f"question-{i} " + "abc def " * 567)
+        ctx.add_assistant(f"answer-{i} " + "ghi jkl " * 567)
+    ctx.save()
+    return agent
+
+
+@pytest.mark.parametrize("after_tool", [False, True])
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_failed_automatic_summary_keeps_history_that_fits_the_window(tmp_path, after_tool, disconnected):
+    model = OfflineSummaryModel(after_tool=after_tool)
+    model.disconnected = disconnected
+    agent = long_conversation(tmp_path, model)
+    earlier = list(agent.context.messages)
+    # A long turn can raise its next threshold after attempting a compaction.
+    trigger = agent._compaction_threshold(within_turn=after_tool)
+
+    async def turn(current, text):
+        return [e async for e in current.reply_stream(Msg(content=[ContentBlock.text(text)]))]
+
+    events = run(turn(agent, "current question"))
+    assert model.summaries > 0
+    assert any(e["type"] == "error" for e in events) is disconnected
+    assert len(model.prompts) == (2 if after_tool else 1)
+    prompt = model.prompts[-1]
+    if after_tool:
+        assert model.estimate_tokens(model.prompts[0]) < agent.context.max_prompt_tokens
+    assert trigger < model.estimate_tokens(prompt) < 128_000 - 8192
+    assert any(earlier[0]["content"] in str(m["content"]) for m in prompt)
+    assert agent.context.messages[:len(earlier)] == earlier
+    agent.end_session("shutdown")
+    model.disconnected = False
+    reopened = long_conversation(tmp_path, model, reopen=True)
+    assert reopened.context.messages == agent.context.messages
+    assert not any(e["type"] == "error" for e in run(turn(reopened, "continue")))
+    assert any(earlier[0]["content"] in str(m["content"]) for m in model.prompts[-1])
+    if after_tool:
+        for request in (prompt, model.prompts[-1]):
+            assert any(m["role"] == "tool" and "receipt-58" in m["content"] for m in request)
+
+
+@pytest.mark.parametrize("after_tool", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_failed_summary_budgets_only_the_next_requests_active_tools(tmp_path, after_tool, filtered):
+    # In a restricted tool set the catalog can be filtered before the first
+    # request, or a one-call tool can disappear after producing its result.
+    model = OfflineSummaryModel(after_tool=after_tool, window=110_000 if after_tool else 85_000)
+    model.disconnected = True
+    agent = long_conversation(tmp_path, model, catalog="工具" * 6500, call_limit=1 if filtered else None)
+    agent.tool_allowlist = {"collect"} if after_tool or not filtered else set()
+    before = list(agent.context.messages)
+
+    async def turn():
+        return [e async for e in agent.reply_stream(Msg(content=[ContentBlock.text("next")]))]
+
+    assert any(e["type"] == "error" for e in run(turn()))
+    assert model.summaries and len(model.prompts) == 1 + int(after_tool)
+    assert bool(model.schemas[-1]) is not filtered
+    if after_tool:
+        assert model.schemas[0] and any(m["role"] == "tool" for m in model.prompts[-1])
+    agent.end_session("shutdown")
+    restored = long_conversation(tmp_path, model, reopen=True)
+    if filtered:
+        assert restored.context.messages[:len(before)] == before
+        assert before[0]["content"] in str(model.prompts[-1])
+    else:
+        # With the same schemas still present, there is no room for the answer.
+        assert "Summary unavailable" in str(restored.context.messages)
+
+
+@pytest.mark.parametrize("system_size, tool_size, question_size, receipt_size", [
+    (5, 16_000, 4, 0),        # Tools alone.
+    (2200, 14_000, 4, 0),     # Tools and system.
+    (1600, 14_000, 1500, 0),  # The current request must survive a compaction.
+    (1600, 14_000, 9000, 0),  # Even the physical window is too small.
+    (5, 12_000, 4, 5000),     # The latest call and its receipt must stay together.
+])
+def test_failed_summary_never_discards_history_for_a_fallback_that_cannot_fit(
+    tmp_path, system_size, tool_size, question_size, receipt_size,
+):
+    model = OfflineSummaryModel(window=24_000, after_tool=bool(receipt_size))
+    model.disconnected = True
+    tools = ToolRegistry()
+    tools.register(ToolDef("collect", "文" * tool_size, {"type": "object"}, lambda: "单" * receipt_size))
+    agent = ReActAgent("agent", model, tools, system_prompt="字" * system_size,
+                       progressive_tools=False, query_profile_enabled=False)
+    ctx = agent.context
+    ctx.max_prompt_tokens = 12_000
+    ctx.set_session(str(tmp_path / "history.json"))
+    for i in range(12):
+        ctx.add_user(f"question-{i}" + "甲" * 16)
+        ctx.add_assistant(f"answer-{i}" + "乙" * 10)
+    ctx.save()
+    before = list(ctx.messages)
+    question = "问" * question_size
+    reports = []
+    ctx.compaction_observer = reports.append
+
+    async def turn():
+        return [e async for e in agent.reply_stream(Msg(content=[ContentBlock.text(question)]))]
+
+    assert any(e["type"] == "error" for e in run(turn()))
+    minimum = system_size + estimate_value_tokens(model.schemas[0]) + receipt_size + question_size
+    assert minimum > agent._window_limit()
+    assert len(model.prompts) == 1
+    assert before[0]["content"] in str(model.prompts[0])
+    if question_size > 4 or receipt_size:
+        assert model.summaries > 0 and reports
+    assert not any(report["status"] == "completed" for report in reports)
+    assert ctx.compressor.compression_count == 0
+    agent.end_session("shutdown")
+    restored = ctx.stage_session(ctx.session_path).messages
+    assert restored[:len(before)] == before
+    assert restored[len(before)]["content"] == question
+    if receipt_size:
+        call = next(m for m in restored if m.get("tool_calls"))
+        receipt = next(m for m in restored if m["role"] == "tool")
+        assert call["tool_calls"][0]["id"] == receipt["tool_call_id"] == "receipt"
+        assert "单" * receipt_size in receipt["content"]
+
+
+@pytest.mark.parametrize("dynamic", [None, "runtime_context_provider", "runtime_turn_context_provider"])
+def test_post_tool_fallback_must_fit_the_fresh_result_and_runtime_state(tmp_path, dynamic):
+    model = OfflineSummaryModel(window=24_000, after_tool=True)
+    receipt = "单" * 5000 + "confirmed-58"
+    tools = ToolRegistry(artifact_dir=tmp_path / "outputs", max_inline_chars=300)
+    tools.register(ToolDef("collect", "文" * (9200 if dynamic else 12_000), {"type": "object"}, lambda: receipt))
+    agent = ReActAgent("agent", model, tools, system_prompt="local",
+                       progressive_tools=False, query_profile_enabled=False)
+    if dynamic:
+        # Restricted modes add current scene state beside the request, outside saved history.
+        agent.tool_allowlist = {"collect"}
+        setattr(agent, dynamic, lambda: "景" * 1900)
+    ctx = agent.context
+    ctx.max_prompt_tokens = 12_000
+    ctx.set_session(str(tmp_path / "history.json"))
+    ctx.add_user("first question")
+    ctx.add_assistant("first answer")
+    ctx.save()
+    before = list(ctx.messages)
+
+    async def turn():
+        return [e async for e in agent.reply_stream(Msg(content=[ContentBlock.text("confirm")]))]
+
+    events = run(turn())
+    assert len(model.prompts) == 1
+    assert any(e["type"] == "error" and "budget" in e["message"] for e in events)
+    assert model.summaries and ctx.compressor.compression_count == 0
+    agent.end_session("shutdown")
+    restored = ctx.stage_session(ctx.session_path).messages
+    assert restored[:len(before)] == before
+    tool = next(m for m in restored if m["role"] == "tool")
+    assert tool["tool_call_id"] == "receipt" and receipt not in tool["content"]
+    assert any(p.read_text(encoding="utf-8") == receipt for p in (tmp_path / "outputs").glob("*.txt"))
+    if dynamic:
+        assert "景" * 1900 in str(model.prompts[0]) and "景" * 1900 not in str(restored)
+
+
+def test_post_tool_fallback_counts_the_image_before_deciding_to_drop_history(tmp_path, monkeypatch):
+    from test_llm import png_url
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "receipt.png").write_bytes(base64.b64decode(png_url().split(",")[1]))
+    model = OfflineSummaryModel(window=24_000, after_tool=True)
+    model.config.capabilities = frozenset({"tools", "vision"})
+    attachment = json.dumps({"type": "image_attachment", "image_paths": ["receipt.png"], "detail": "high"})
+    tools = ToolRegistry()
+    tools.register(ToolDef("collect", "文" * 13_650, {"type": "object"}, lambda: attachment))
+    agent = ReActAgent("agent", model, tools, system_prompt="local",
+                       progressive_tools=False, query_profile_enabled=False)
+    ctx = agent.context
+    ctx.max_prompt_tokens = 12_000
+    ctx.set_session(str(tmp_path / "history.json"))
+    for i in range(12):
+        ctx.add_user(f"Q-{i}" + "字" * 70)
+        ctx.add_assistant(f"A-{i}" + "字" * 70)
+    ctx.save()
+    before = list(ctx.messages)
+
+    async def turn():
+        return [e async for e in agent.reply_stream(Msg(content=[ContentBlock.text("hello")]))]
+
+    events = run(turn())
+    assert estimate_messages_tokens(model.prompts[0]) + estimate_value_tokens(model.schemas[0]) < agent._window_limit()
+    assert len(model.prompts) == 1 and any(e["type"] == "error" and "budget" in e["message"] for e in events)
+    agent.end_session("shutdown")
+    restored = ctx.stage_session(ctx.session_path).messages
+    assert restored[:len(before)] == before
+    assert any(m.get("provenance") == "tool_image" for m in restored)
+    assert "data:image/png" not in str(restored)
+
+
+@pytest.mark.parametrize("count_tools", [True, False])
+@pytest.mark.parametrize("update_system", [True, False])
+def test_usage_with_or_without_tool_accounting_preserves_later_history(tmp_path, count_tools, update_system):
+    class Metered(OpenAICompatibleProvider):
+        def _tokenize_url(self):
+            return None
+
+        async def chat_limited(self, *args, **kwargs):
+            raise ConnectionError("offline")
+
+        async def chat_stream(self, messages, tools):
+            self.last = messages
+            self.cost = estimate_messages_tokens(messages) + estimate_value_tokens(tools)
+            if "disconnect" in str(messages[-1]):
+                raise LLMResponseError("stream_closed", "offline")
+            usage = self.cost if count_tools else estimate_messages_tokens(messages)
+            yield {"type": "done", "content": "ok", "usage": {"prompt_tokens": usage}}
+
+    model = Metered(LLMConfig(model="test", base_url="http://127.0.0.1:1/v1",
+                              context_limit=128_000, max_tokens=4096,
+                              capabilities=frozenset({"system-prompt-in-history", "tools"})))
+    tools = ToolRegistry()
+    tools.register(ToolDef("read_file", "工具" * 6500, {"type": "object"}, lambda: "ok"))
+    agent = ReActAgent("agent", model, tools, system_prompt="字" * 25_000 if update_system else "local",
+                       query_profile_enabled=False)
+    agent.context.set_session(str(tmp_path / "metered.json"))
+    agent.context.max_prompt_tokens = 64_000
+
+    async def turn(text):
+        return [e async for e in agent.reply_stream(Msg(content=[ContentBlock.text(text)]))]
+
+    for i in range(8):
+        if i == 1 and update_system:
+            agent.context.set_system_prompt("local")
+        assert not any(e["type"] == "error" for e in run(turn(f"short question {i}")))
+    if update_system:
+        assert sum(m["role"] == "system" for m in model.last) == 2
+    before = list(agent.context.messages)
+    assert any(e["type"] == "error" for e in run(turn("disconnect " + "文档" * 33_750)))
+    assert 64_000 < model.cost < 128_000 - 8192
+    assert "short question 0" in str(model.last)
+    assert model.estimate_tokens(model.last) == pytest.approx(estimate_messages_tokens(model.last), rel=0.01)
+    agent.end_session("shutdown")
+    assert agent.context.stage_session(agent.context.session_path).messages[:len(before)] == before
+
+
+def test_budgeting_tools_never_pins_a_list_before_the_first_dispatch(tmp_path):
+    model = OfflineSummaryModel(window=85_000)
+    agent = long_conversation(tmp_path, model, catalog="工具" * 6500)
+    applied = []
+
+    def on_compaction(event):
+        if event["status"] == "started":
+            applied.append("tools" in agent.context.guidance_snapshot)
+
+    agent.context.compaction_observer = on_compaction
+    run(agent.reply(Msg(content=[ContentBlock.text("continue")])))
+    assert "Summary unavailable" in str(model.prompts[0])
+    assert applied and not any(applied)
+    assert agent.context.guidance_snapshot["tools"]["schemas"] == model.schemas[0]
+
+
+def test_failed_summary_can_still_free_space_for_the_answer(tmp_path):
+    model = OfflineSummaryModel(window=72_000)
+    agent = long_conversation(tmp_path, model)
+    agent.context.add_user("current question")
+    size = model.estimate_tokens(agent.context.get_prompt())
+    assert 72_000 - 8192 < size < 72_000
+    prompt, estimate = run(agent._prepare_prompt_for_llm("current question", model.estimate_tokens))
+    assert estimate < size
+    assert "Summary unavailable" in str(prompt)
+    assert "current question" in str(prompt)
 
 
 class TestOverflowReactiveRecovery:

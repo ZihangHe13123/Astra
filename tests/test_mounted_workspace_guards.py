@@ -187,6 +187,41 @@ def test_live_entrypoints_normal_protected_bulk_and_whole_workspace(tmp_path, mo
         )
         assert_ok(await registry.execute(tool, normal))
         assert (root / "artifact.txt").read_text() == "local edits" and not cards
+        bulk = args_for(
+            tool,
+            "git reset --hard HEAD",
+            "import subprocess\nsubprocess.run(['git','reset','--hard','HEAD'],check=True)",
+            output="bulk.ipynb",
+        )
+        # The mounted index is read-only, including after manual approval.
+        # Reject an operation that needs its lock before showing a useless card.
+        before = working_tree(root)
+        refused = await registry.execute(tool, bulk)
+        assert refused["code"] == "shell_hardline_denied" and ".git" in refused["error"], refused
+        assert working_tree(root) == before and not cards
+
+        # A reviewed bulk operation on ordinary workspace files still works.
+        scratch = root / "scratch"
+        scratch.mkdir()
+        (scratch / "generated.txt").write_text("fixture")
+        cleanup = args_for(
+            tool,
+            "git clean -fd -- scratch/",
+            "import subprocess\nsubprocess.run(['git','clean','-fd','--','scratch/'],check=True)",
+            output="cleanup.ipynb",
+        )
+        git_before = working_tree(root / ".git")
+        before = working_tree(root)
+        assert (await registry.execute(tool, cleanup))["code"] == "approval_denied"
+        assert working_tree(root) == before
+        assert cards[-1]["kind"] == "mounted_workspace_execution" and cards[-1]["human_only"]
+        answer = "once"
+        assert_ok(await registry.execute(tool, cleanup))
+        assert not (scratch / "generated.txt").exists()
+        assert (root / "keep.txt").read_text() == "local edits"
+        assert working_tree(root / ".git") == git_before
+
+        answer = "deny"
         protected = args_for(
             tool, "printf reviewed > AGENTS.md", "open('AGENTS.md','w').write('reviewed')", output="guard.ipynb"
         )
@@ -203,20 +238,6 @@ def test_live_entrypoints_normal_protected_bulk_and_whole_workspace(tmp_path, mo
             nb = nbformat.read(root / "guard.ipynb", 4)
             assert nb.cells[1].execution_count is None and nb.cells[2].execution_count == 1
             assert nb.cells[2].source == "open('AGENTS.md','w').write('reviewed')"
-        bulk = args_for(
-            tool,
-            "git reset --hard HEAD",
-            "import subprocess\nsubprocess.run(['git','reset','--hard','HEAD'],check=True)",
-            output="bulk.ipynb",
-        )
-        answer = "deny"
-        before = working_tree(root)
-        assert (await registry.execute(tool, bulk))["code"] == "approval_denied"
-        assert working_tree(root) == before
-        assert cards[-1]["kind"] == "mounted_workspace_execution" and cards[-1]["human_only"]
-        answer = "once"
-        assert_ok(await registry.execute(tool, bulk))
-        assert (root / "keep.txt").read_text() == "committed"
         whole = args_for(tool, "rm -r /workspace", "import shutil\nshutil.rmtree('/workspace')", output="refused.ipynb")
         before = working_tree(root)
 
@@ -892,3 +913,54 @@ def test_marked_read_only_requires_egress_approval_with_a_reachable_network(tmp_
             await sandbox.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("metadata", ["directory", "pointer"])
+def test_real_python_guest_accepts_its_own_readonly_git_overlay(tmp_path, image, reuse, metadata):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    if metadata == "directory":
+        (root / ".git").mkdir()
+    else:
+        (root / ".git").write_text("gitdir: fixture\n")
+    backend = DockerSandbox(workdir=str(root), image=image, reuse_container=reuse)
+
+    async def run():
+        try:
+            result = await backend.execute_python(
+                'import os\nprint([bool(os.statvfs(item).f_flag & os.ST_RDONLY) for item in [".", ".git"]])'
+            )
+            assert result["exit_code"] == 0, result
+            assert result["output"].strip() == "[False, True]"
+        finally:
+            await backend.close()
+
+    asyncio.run(run())
+
+
+def test_docker_guest_checks_require_exactly_the_declared_git_overlay(tmp_path):
+    from agent.runtime.mount_guest import _verify_mounts
+    from agent.runtime.mounted_execution import guest_request
+
+    sandbox = DockerSandbox(workdir=str(tmp_path))
+    root = PurePosixPath("/workspace")
+    workspace = (root, ["rw"])
+    overlay = (root / ".git", ["ro"])
+
+    def verify(rows):
+        plan = host_execution.inspect_host("python", "print(1)", host_execution.context_for(sandbox), None)
+        checks = guest_request(plan)
+        _verify_mounts([root], checks["writable"], rows, native=False, readonly_git=checks.get("readonly_git"))
+
+    verify([workspace])
+    with pytest.raises(RuntimeError):
+        verify([workspace, overlay])
+    (tmp_path / ".git").mkdir()
+    verify([workspace, overlay])
+    for rows in (
+        [workspace], [workspace, overlay, overlay], [workspace, (root / ".git", ["rw"])],
+        [workspace, (root / "other", ["ro"])], [workspace, overlay, (root / "nested", ["ro"])],
+    ):
+        with pytest.raises(RuntimeError):
+            verify(rows)

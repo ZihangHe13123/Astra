@@ -487,7 +487,7 @@ def test_agent_holder_tile_selector_fails_clearly_until_agent_is_ready(tmp_path)
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows WSL path translation")
 def test_resolve_image_path_translates_wsl_linux_paths_on_windows(monkeypatch, tmp_path):
     monkeypatch.setattr("agent.runtime.tools.image.sys.platform", "win32")
-    monkeypatch.setenv("AGENT_WSL_DISTRO", "Ubuntu-24.04")
+    monkeypatch.setattr("agent.sandbox.wsl.registered_distributions", lambda: ("Ubuntu-24.04",))
 
     resolved = _resolve_image_path("/home/test/output/sample.png", tmp_path)
 
@@ -520,7 +520,7 @@ def test_materialize_wsl_image_uses_argument_safe_copy(monkeypatch, tmp_path):
         return Result()
 
     monkeypatch.setattr("agent.runtime.tools.image.subprocess.run", fake_run)
-    monkeypatch.setenv("AGENT_WSL_DISTRO", "Ubuntu")
+    monkeypatch.setattr("agent.sandbox.wsl.registered_distributions", lambda: ("Ubuntu",))
 
     result = _materialize_wsl_image("/home/test/a file.png", tmp_path, 100)
 

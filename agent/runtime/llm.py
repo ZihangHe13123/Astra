@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -16,18 +17,21 @@ import urllib.parse
 import urllib.request
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field, replace
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from .deepseek import DEEPSEEK_FLASH, canonical_deepseek_model, is_deepseek_model
-from .harness import default_llm_timeout
+from .harness import default_llm_timeout, is_local_base_url
+from .kimi import is_kimi_endpoint, kimi_effort, kimi_request
 from .minimax import is_minimax_endpoint, minimax_effort, minimax_image_detail
 from .network import active_proxy_for_url
 from .provider_errors import summarize_provider_error
 from .providers import DEFAULT_PROVIDER_REGISTRY, ProviderRegistry
 from .token_estimator import estimate_messages_tokens, messages_to_tokenize_text
+from .tool_failure import COMPLETE_TOOL_REASONS, OUTPUT_LIMIT_REASONS
 from .tool_preparation import with_tool_preparation
-from .usage import report_usage
+from .usage import merge_token_counts, report_usage
 from .tracing import trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -205,25 +209,23 @@ atexit.register(_finish_openai_warmup_before_exit)
 logger = logging.getLogger(__name__)
 
 
-def _transport_request_error_types() -> tuple[type[BaseException], ...]:
-    """Return request-error bases from the installed HTTP compatibility layers."""
+def _transport_error_types(*names: str) -> tuple[type[BaseException], ...]:
+    """Return the requested exception classes from the installed HTTP compatibility layers."""
     found: list[type[BaseException]] = []
     for module_name in ("httpx", "httpx2"):
         try:
             module = importlib.import_module(module_name)
         except ModuleNotFoundError:
             continue
-        candidate = getattr(module, "RequestError", None)
-        if (
-            isinstance(candidate, type)
-            and issubclass(candidate, BaseException)
-            and candidate not in found
-        ):
-            found.append(candidate)
+        for name in names:
+            candidate = getattr(module, name, None)
+            if isinstance(candidate, type) and issubclass(candidate, BaseException) and candidate not in found:
+                found.append(candidate)
     return tuple(found)
 
 
-TRANSPORT_REQUEST_ERRORS = _transport_request_error_types()
+TRANSPORT_REQUEST_ERRORS = _transport_error_types("RequestError")
+_STREAM_CONNECTION_ERRORS = _transport_error_types("NetworkError", "RemoteProtocolError", "TimeoutException")
 
 
 def _accepts_keyword(callable_obj, name: str) -> bool:
@@ -246,44 +248,50 @@ def _accepts_keyword(callable_obj, name: str) -> bool:
     )
 
 
-def _usage_dict(usage) -> dict | None:
-    """Normalize provider usage, including automatic prefix-cache telemetry."""
+def _reasoning_text(message: object) -> str:
+    """Normalize displayable text once. Providers may mirror it in several fields."""
+    for name in ("reasoning_content", "reasoning"):
+        value = getattr(message, name, None)
+        if isinstance(value, str) and value:
+            return value
+    details = getattr(message, "reasoning_details", None)
+    if not isinstance(details, list):
+        return ""
+    parts = []
+    for block in details:
+        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if kind == "reasoning.text":
+            field = "text"
+        elif kind == "reasoning.summary":
+            field = "summary"
+        else:
+            # Encrypted blocks and provider metadata are never display text.
+            continue
+        value = block.get(field) if isinstance(block, dict) else getattr(block, field, None)
+        if isinstance(value, str):
+            parts.append(value)
+    return "".join(parts)
+
+
+def _usage_dict(usage, received: dict[str, int] | None = None) -> dict | None:
+    """Normalize one request, retaining raw counts across sparse cumulative frames."""
     if usage is None:
         return None
-    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-    total_tokens = int(
-        getattr(usage, "total_tokens", 0)
-        or (prompt_tokens + completion_tokens)
-    )
-    details = getattr(usage, "prompt_tokens_details", None)
-    native_hit = getattr(usage, "prompt_cache_hit_tokens", None)
-    detail_hit = getattr(details, "cached_tokens", None) if details is not None else None
-    cache_hit = int(
-        native_hit if native_hit is not None else detail_hit or 0
-    )
-    raw_miss = getattr(usage, "prompt_cache_miss_tokens", None)
-    has_cache_telemetry = raw_miss is not None or native_hit is not None or detail_hit is not None
-    cache_miss = int(
-        raw_miss
-        if raw_miss is not None
-        else (max(0, prompt_tokens - cache_hit) if has_cache_telemetry else 0)
-    )
-    result = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "prompt_cache_hit_tokens": cache_hit,
-        "prompt_cache_miss_tokens": cache_miss,
-    }
-    # Missing provider telemetry is unknown; reported zero remains a real value.
-    for name in ("prompt_tokens", "completion_tokens"):
-        if getattr(usage, name, None) is None:
-            result.pop(name, None)
-    if native_hit is None and detail_hit is None:
-        result.pop("prompt_cache_hit_tokens", None)
-    if raw_miss is None and (native_hit is None and detail_hit is None or getattr(usage, "prompt_tokens", None) is None):
-        result.pop("prompt_cache_miss_tokens", None)
+    if received is None:
+        received = {}
+    fields = {key: getattr(usage, key, None) for key in (
+        "prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    )}
+    if fields["prompt_cache_hit_tokens"] is None:
+        details = getattr(usage, "prompt_tokens_details", None)
+        fields["prompt_cache_hit_tokens"] = getattr(details, "cached_tokens", None)
+    merge_token_counts(received, fields)
+    # Recompute derived counts from this snapshot only. An inferred miss
+    # must not override provider telemetry in a later frame.
+    result = dict(received)
+    result.setdefault("total_tokens", result.get("prompt_tokens", 0) + result.get("completion_tokens", 0))
+    if "prompt_tokens" in result and "prompt_cache_hit_tokens" in result:
+        result.setdefault("prompt_cache_miss_tokens", max(0, result["prompt_tokens"] - result["prompt_cache_hit_tokens"]))
     return result
 
 
@@ -318,9 +326,22 @@ class LLMResponseError(ValueError):
 
     @property
     def public_code(self) -> str:
-        allowed = {"stream_closed", "empty_response", "reasoning_only_response", "response_truncated",
+        allowed = {"stream_closed", "empty_response", "reasoning_only_response", "response_truncated", "retry_after_too_long",
                    "invalid_tool_index", "invalid_tool_arguments", "conflicting_tool_identity", "incomplete_response"}
         return self.code if self.code in allowed else "invalid_response"
+
+
+class RetryAfterTooLong(LLMResponseError):
+    """Do not resend before the provider's requested time."""
+
+    def __init__(self, seconds: float):
+        self.seconds = math.ceil(seconds)
+        super().__init__("retry_after_too_long", self.public_message)
+
+    @property
+    def public_message(self) -> str:
+        wait = f"{self.seconds} 秒" if self.seconds <= 1_000_000_000 else "超过 30 秒"
+        return f"模型服务要求等待 {wait}，超过了自动重试的时限。已停止重试，请稍后再试。"
 
 
 class _RequestCapTimeout(TimeoutError):
@@ -355,6 +376,24 @@ def _retry_backoff_seconds(attempt: int) -> float:
     """Return the deterministic delay after one-based transport attempt."""
 
     return float(min(8, 2 ** max(0, attempt - 1)))
+
+
+def _retry_after_seconds(response: Any, attempt: int) -> float:
+    """Honor numeric and HTTP-date hints within the shared 30s per-wait limit."""
+    raw = getattr(response, "headers", {}).get("retry-after", "").strip()
+    if raw:
+        try:
+            delay = float(raw)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (ValueError, OverflowError, OSError):
+                delay = 0
+        if math.isfinite(delay) and delay > 0:
+            if delay > 30:
+                raise RetryAfterTooLong(delay)
+            return delay
+    return _retry_backoff_seconds(attempt)
 
 
 @dataclass
@@ -746,8 +785,60 @@ class LLMConfig:
     follow_redirects: bool = True
     send_guard: Callable[[], str] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
+    # Original and resolved values belong to this configuration, so a failed
+    # model switch can restore it atomically with its provider.
+    _provider_timeouts: dict[str, tuple[float | None, float | None]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+
     def __post_init__(self) -> None:
         self.model = canonical_deepseek_model(self.model, self.base_url)
+
+    def timeout_inputs(self) -> dict[str, float | None]:
+        """Recover the caller's inputs, preserving subsequent explicit edits."""
+        return {
+            name: original for name, (original, resolved) in self._provider_timeouts.items()
+            if getattr(self, name) == resolved
+        }
+
+    def for_new_provider(self, **overrides: Any) -> "LLMConfig":
+        """Copy a running configuration without turning resolved defaults into explicit settings."""
+        return replace(self, **{**self.timeout_inputs(), **overrides})
+
+    def apply_http_timeouts(self) -> None:
+        """Resolve the shared HTTP adapter policy without losing caller overrides."""
+        def configured(name: str, fallback: float) -> float:
+            value = os.getenv(name)
+            if value is None:
+                return fallback
+            try:
+                return max(0.0, float(value))
+            except ValueError:
+                return fallback
+
+        for key, value in self.timeout_inputs().items():
+            setattr(self, key, value)
+        inputs = {
+            "timeout": self.timeout, "connect_timeout": self.connect_timeout, "idle_timeout": self.idle_timeout,
+            "overall_timeout": self.overall_timeout, "stream_overall_timeout": self.stream_overall_timeout,
+        }
+        legacy = os.getenv("LLM_TIMEOUT")
+        self.timeout = default_llm_timeout(self.base_url, legacy, self.timeout)
+        self.connect_timeout = configured("LLM_CONNECT_TIMEOUT", self.connect_timeout)
+        self.idle_timeout = configured("LLM_IDLE_TIMEOUT", self.idle_timeout)
+        if "LLM_OVERALL_TIMEOUT" in os.environ:
+            self.overall_timeout = configured("LLM_OVERALL_TIMEOUT", self.overall_timeout or 0)
+            self.stream_overall_timeout = self.overall_timeout
+        elif legacy is not None:
+            self.overall_timeout = self.stream_overall_timeout = self.timeout
+        elif self.overall_timeout is None:
+            self.overall_timeout = 0.0 if is_local_base_url(self.base_url) else self.timeout
+            if self.stream_overall_timeout is None:
+                self.stream_overall_timeout = 0.0
+        self._provider_timeouts = {
+            name: (original, getattr(self, name)) for name, original in inputs.items()
+            if getattr(self, name) != original
+        }
 
     def install_send_guard(self, client: Any) -> None:
         """HTTPX runs request hooks after preparation, once for each outgoing request."""
@@ -784,39 +875,13 @@ async def _close_async_stream(stream, grace: float | None = None) -> None:
 
 
 class OpenAICompatibleProvider:
+    # One logical stream can include multiple physical attempts. Its final
+    # usage is aggregated for the conversation, never for the request ledger.
+    reports_usage = True
+
     def __init__(self, config: LLMConfig):
         self.config = config
-        timeout_env = os.getenv("LLM_TIMEOUT")
-        self.config.timeout = default_llm_timeout(config.base_url, timeout_env, self.config.timeout)
-        self.config.connect_timeout = self._timeout_env(
-            "LLM_CONNECT_TIMEOUT",
-            self.config.connect_timeout,
-        )
-        self.config.idle_timeout = self._timeout_env(
-            "LLM_IDLE_TIMEOUT",
-            self.config.idle_timeout,
-        )
-        overall_env = os.getenv("LLM_OVERALL_TIMEOUT")
-        if overall_env is not None:
-            # An explicit deadline covers every request, streamed or not.
-            self.config.overall_timeout = self._timeout_value(
-                overall_env,
-                self.config.overall_timeout or 0,
-            )
-            self.config.stream_overall_timeout = self.config.overall_timeout
-        elif timeout_env is not None:
-            # Explicit legacy LLM_TIMEOUT remains an overall deadline.
-            self.config.overall_timeout = self.config.timeout
-            self.config.stream_overall_timeout = self.config.overall_timeout
-        elif self.config.overall_timeout is None:
-            hostname = (urllib.parse.urlparse(config.base_url).hostname or "").lower()
-            self.config.overall_timeout = (
-                0.0
-                if hostname in {"localhost", "127.0.0.1", "::1"}
-                else self.config.timeout
-            )
-            if self.config.stream_overall_timeout is None:
-                self.config.stream_overall_timeout = 0.0
+        self.config.apply_http_timeouts()
         self._estimate_calibration = 1.0
         self._proxy_url = active_proxy_for_url(config.base_url)
         self._client_instance: Any = None
@@ -916,6 +981,8 @@ class OpenAICompatibleProvider:
             raise ValueError("Connect a provider with /connect and select a model before sending a request.")
         await self._ensure_client_route()
         _ensure_openai_loaded(only_if_imported=True)
+        if is_kimi_endpoint(self.config.base_url):
+            kwargs = kimi_request(kwargs)
         from .deepseek_files import DeepSeekImageFiles, supports_file_reuse
         prepared = kwargs
         used_files: set[str] = set()
@@ -947,18 +1014,6 @@ class OpenAICompatibleProvider:
             except (OSError, sqlite3.Error):
                 pass
             return await self._client.chat.completions.create(**kwargs)
-
-    @staticmethod
-    def _timeout_value(raw: str, fallback: float) -> float:
-        try:
-            return max(0.0, float(raw))
-        except ValueError:
-            return fallback
-
-    @classmethod
-    def _timeout_env(cls, name: str, fallback: float) -> float:
-        raw = os.getenv(name)
-        return fallback if raw is None else cls._timeout_value(raw, fallback)
 
     def _tokenize_url(self) -> str | None:
         override = os.getenv("LLM_TOKENIZE_URL", "").strip()
@@ -1038,18 +1093,17 @@ class OpenAICompatibleProvider:
             attempt = budget.begin_attempt()
             try:
                 return await budget.run(factory, cap=per_attempt_timeout)
-            except BadRequestError:
-                # A deterministic 4xx cannot become valid through backoff.
-                # Callers may still perform one scoped compatibility fallback.
-                raise
             except LLMOverallTimeout:
                 raise
             except retryable as e:
                 # The OpenAI SDK wraps exceptions from HTTPX request hooks as connection errors.
                 if isinstance(e.__cause__, LLMRequestBlocked):
                     raise e.__cause__ from None
-                if attempt >= budget.max_attempts:
-                    summary = summarize_provider_error(e)
+                summary = summarize_provider_error(e)
+                status = summary.status_code
+                # Callers can still perform a scoped compatibility fallback on the original exception.
+                rejected = status is not None and 400 <= status < 500 and status not in {408, 409, 425, 429}
+                if rejected or attempt >= budget.max_attempts:
                     logger.error(
                         "llm request failed error_type=%s category=%s status=%s "
                         "request_id=%s component=request attempt=%s",
@@ -1065,7 +1119,6 @@ class OpenAICompatibleProvider:
                             f"LLM request attempt timed out after {cap:g}s"
                         ) from e
                     raise
-                summary = summarize_provider_error(e)
                 logger.warning(
                     "llm request retry error_type=%s category=%s status=%s "
                     "request_id=%s component=request attempt=%s",
@@ -1075,7 +1128,7 @@ class OpenAICompatibleProvider:
                     summary.request_id,
                     attempt,
                 )
-                await budget.backoff(_retry_backoff_seconds(attempt))
+                await budget.backoff(_retry_after_seconds(getattr(e, "response", None), attempt))
 
     def _completion_kwargs(
         self,
@@ -1151,10 +1204,8 @@ class OpenAICompatibleProvider:
             and is_deepseek_model(self.config.model)
         ):
             kwargs["reasoning_effort"] = self.config.reasoning_effort
-        elif minimax:
-            effort = minimax_effort(self.config.reasoning_effort, self.config.reasoning_levels)
-            if effort is not None:
-                kwargs["reasoning_effort"] = effort
+        elif (effort := self._hosted_effort(self.config.reasoning_effort)) is not None:
+            kwargs["reasoning_effort"] = effort
         self._apply_reasoning_budget(kwargs)
 
         if tools and not (minimax and tool_choice == "none"):
@@ -1162,6 +1213,14 @@ class OpenAICompatibleProvider:
             if not omit_tool_choice and not minimax:
                 kwargs["tool_choice"] = tool_choice or "auto"
         return kwargs
+
+    def _hosted_effort(self, requested: str | None) -> str | None:
+        """The reasoning_effort a MiniMax or Kimi model takes for this setting; None sends none."""
+        if is_minimax_endpoint(self.config.base_url):
+            return minimax_effort(requested, self.config.reasoning_levels)
+        if is_kimi_endpoint(self.config.base_url):
+            return kimi_effort(requested, self.config.reasoning_levels)
+        return None
 
     def _apply_reasoning_budget(self, kwargs: dict) -> None:
         """Reserve room for reasoning AND the answer after per-call overrides.
@@ -1196,9 +1255,10 @@ class OpenAICompatibleProvider:
 
         DeepSeek V4's official OpenAI endpoint supports tools in thinking mode
         but rejects the tool_choice parameter itself. MiniMax also uses the
-        single-tool path because its API does not document tool_choice.
+        single-tool path because its API does not document tool_choice, and
+        Kimi because it refuses a named tool while thinking, which is always on.
         """
-        if is_minimax_endpoint(self.config.base_url):
+        if is_minimax_endpoint(self.config.base_url) or is_kimi_endpoint(self.config.base_url):
             return False
         host = urllib.parse.urlparse(self.config.base_url).hostname or ""
         return not (host.lower() == "api.deepseek.com" and "reasoning" in self.config.capabilities)
@@ -1238,14 +1298,13 @@ class OpenAICompatibleProvider:
         full_reasoning = ""
         tool_calls_buffer: dict[int, dict] = {}
         usage = None
-        last_chunk = None
         finish_reason = ""
         emitted_any = False
         recovered = False
         recovery_usage: dict = {}
 
         async def _consume_stream(timing: _StreamReadTiming):
-            nonlocal emitted_any, full_content, full_reasoning, usage, last_chunk, finish_reason
+            received: dict[str, int] = {}
             idle_timeout = self.config.idle_timeout
 
             async def next_chunk(iterator):
@@ -1264,9 +1323,15 @@ class OpenAICompatibleProvider:
                     raise LLMIdleTimeout(
                         f"LLM stream produced no meaningful progress for {idle_timeout:g}s"
                     ) from exc
+                except connection_errors:
+                    if not finish_reason:
+                        raise
+                    # Only the optional usage trailer is still outstanding.
+                    # The original terminal reason is validated below.
+                    raise StopAsyncIteration from None
 
             async def consume_chunks() -> AsyncGenerator[dict, None]:
-                nonlocal emitted_any, full_content, full_reasoning, usage, last_chunk, finish_reason
+                nonlocal emitted_any, full_content, full_reasoning, usage, finish_reason
                 iterator = stream.__aiter__()
                 while True:
                     try:
@@ -1274,11 +1339,8 @@ class OpenAICompatibleProvider:
                     except StopAsyncIteration:
                         return
 
-                    last_chunk = chunk
-
-                    # — usage（最后一个无 choices 的 chunk）—
-                    if hasattr(chunk, "usage") and chunk.usage:
-                        usage = _usage_dict(chunk.usage)
+                    if getattr(chunk, "usage", None) is not None:
+                        usage = _usage_dict(chunk.usage, received)
 
                     if not chunk.choices:
                         timing.observe("usage" if getattr(chunk, "usage", None) else "empty")
@@ -1291,6 +1353,7 @@ class OpenAICompatibleProvider:
                         timing.observe("terminal_repeat")
                         continue
                     delta = choice.delta
+                    rc = _reasoning_text(delta) if delta else ""
                     # Role-only/empty heartbeat chunks must not keep a stalled
                     # generation alive forever when overall_timeout is disabled.
                     kind = "empty"
@@ -1298,12 +1361,12 @@ class OpenAICompatibleProvider:
                         kind = "finish"
                     elif delta:
                         if any(tc.id or (tc.function and (
-                            tc.function.name or tc.function.arguments
+                            tc.function.name or getattr(tc.function, "arguments", None)
                         )) for tc in (delta.tool_calls or [])):
                             kind = "tool"
                         elif delta.content:
                             kind = "content"
-                        elif getattr(delta, "reasoning_content", None):
+                        elif rc:
                             kind = "reasoning"
                     timing.observe(kind)
                     if choice.finish_reason:
@@ -1311,7 +1374,6 @@ class OpenAICompatibleProvider:
                     if not delta:
                         continue
 
-                    rc = getattr(delta, "reasoning_content", None)
                     if rc:
                         full_reasoning += rc
                         emitted_any = True
@@ -1329,7 +1391,9 @@ class OpenAICompatibleProvider:
                             if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
                                 raise LLMResponseError("invalid_tool_index", "Tool delta has no valid index; no tool was executed.")
                             if idx not in tool_calls_buffer:
-                                tool_calls_buffer[idx] = {"id": "", "name": "", "arguments": ""}
+                                # Omitted or null fragments do not establish that the
+                                # provider explicitly sent an empty argument string.
+                                tool_calls_buffer[idx] = {"id": "", "name": ""}
                             def accept_identity(key: str, incoming: object, index: int = idx) -> None:
                                 if incoming is None or incoming == "":
                                     return
@@ -1341,14 +1405,16 @@ class OpenAICompatibleProvider:
                             accept_identity("id", tc.id)
                             if tc.function:
                                 accept_identity("name", tc.function.name)
-                                if tc.function.arguments:
-                                    if not isinstance(tc.function.arguments, str):
+                                fragment = getattr(tc.function, "arguments", None)
+                                if fragment is not None:
+                                    if not isinstance(fragment, str):
                                         raise LLMResponseError("invalid_tool_arguments", "Tool argument delta must be text; no tool was executed.")
-                                    tool_calls_buffer[idx]["arguments"] += tc.function.arguments
+                                    tool_calls_buffer[idx].setdefault("arguments", "")
+                                    tool_calls_buffer[idx]["arguments"] += fragment
                             yield {"type": "_tool_preparation", "index": idx,
                                    "call_id": tool_calls_buffer[idx]["id"],
                                    "name": tool_calls_buffer[idx]["name"],
-                                   "arguments": tool_calls_buffer[idx]["arguments"]}
+                                   "arguments": tool_calls_buffer[idx].get("arguments", "")}
 
             chunk_events = consume_chunks()
             try:
@@ -1356,9 +1422,17 @@ class OpenAICompatibleProvider:
                     yield event
             finally:
                 await chunk_events.aclose()
-                await _close_async_stream(stream)
+                try:
+                    await _close_async_stream(stream)
+                except connection_errors:
+                    if not finish_reason:
+                        raise
 
         _ensure_openai_loaded(only_if_imported=True)
+        connection_errors = _STREAM_CONNECTION_ERRORS + (
+            ConnectionError, TimeoutError, asyncio.IncompleteReadError,
+            getattr(_OPENAI_MODULE, "APIConnectionError", APITimeoutError),
+        )
         retryable = (
             APIError,
             APITimeoutError,
@@ -1375,6 +1449,10 @@ class OpenAICompatibleProvider:
                     async for event in stream_events:
                         yield event
                 finally:
+                    # A terminal delta and its usage trailer describe one
+                    # request. Count the last snapshot even on failure or close,
+                    # before the next attempt resets the per-stream state.
+                    report_usage(self.config.provider, self.config.model, usage)
                     await stream_events.aclose()
                 if not finish_reason:
                     raise LLMResponseError("stream_closed", "Stream ended without a completion signal. Partial output was retained; no tool was executed.")
@@ -1401,7 +1479,7 @@ class OpenAICompatibleProvider:
                         per_attempt_timeout=self.config.connect_timeout,
                     )
                     full_content = full_reasoning = finish_reason = ""
-                    usage = last_chunk = None
+                    usage = None
                     emitted_any = False
                     continue
                 break
@@ -1428,7 +1506,7 @@ class OpenAICompatibleProvider:
                     )
                     raise
                 logger.warning("llm stream retry attempt=%s", budget.attempts)
-                await budget.backoff(_retry_backoff_seconds(budget.attempts))
+                await budget.backoff(_retry_after_seconds(getattr(exc, "response", None), budget.attempts))
                 stream = await self._with_retry(
                     lambda request=kwargs: self._create_completion(request),
                     budget=budget,
@@ -1438,15 +1516,11 @@ class OpenAICompatibleProvider:
                 full_reasoning = ""
                 tool_calls_buffer.clear()
                 usage = None
-                last_chunk = None
                 finish_reason = ""
                 emitted_any = False
 
         finish = finish_reason
 
-        # 如果没有 usage chunk（某些 API 不返回），用 last_chunk 的 usage 兜底
-        if not usage and last_chunk and hasattr(last_chunk, "usage") and last_chunk.usage:
-            usage = _usage_dict(last_chunk.usage)
         if recovery_usage:
             last_prompt_tokens = (usage or {}).get("prompt_tokens", 0)
             usage = {key: recovery_usage.get(key, 0) + (usage or {}).get(key, 0)
@@ -1454,19 +1528,19 @@ class OpenAICompatibleProvider:
             usage["last_prompt_tokens"] = last_prompt_tokens
 
         if tool_calls_buffer:
-            if finish.lower() not in {"stop", "end_turn", "tool_calls", "function_call", "length", "max_tokens", "max_output_tokens"}:
+            if finish.lower() not in COMPLETE_TOOL_REASONS | OUTPUT_LIMIT_REASONS:
                 raise LLMResponseError("incomplete_response", "Tool batch did not receive a successful completion signal; no tool was executed.")
             yield {"type": "tool_calls", "calls": [tool_calls_buffer[index] for index in sorted(tool_calls_buffer)],
                    "content": full_content, "reasoning_content": full_reasoning,
                    "finish_reason": finish,
                    "tool_call_state": (
                        "incomplete"
-                       if finish.lower() in {"length", "max_tokens", "max_output_tokens"}
+                       if finish.lower() in OUTPUT_LIMIT_REASONS
                        else "complete"
                    ),
                    "usage": usage}
         else:
-            if finish.lower() in {"length", "max_tokens", "max_output_tokens"}:
+            if finish.lower() in OUTPUT_LIMIT_REASONS:
                 raise LLMResponseError("response_truncated", "The output limit was reached. Partial text was retained; request a shorter answer or continue explicitly.")
             if finish.lower() not in {"stop", "end_turn"}:
                 raise LLMResponseError("incomplete_response", "The provider did not report a successful answer; partial output was retained.")
@@ -1517,9 +1591,8 @@ class OpenAICompatibleProvider:
         kwargs = self._completion_kwargs(messages, tools)
         if reasoning_effort is not None and is_deepseek_model(self.config.model):
             kwargs["reasoning_effort"] = reasoning_effort
-        elif is_minimax_endpoint(self.config.base_url) and (disable_thinking or reasoning_effort is not None):
-            requested = "low" if disable_thinking else reasoning_effort
-            effort = minimax_effort(requested, self.config.reasoning_levels)
+        elif disable_thinking or reasoning_effort is not None:
+            effort = self._hosted_effort("low" if disable_thinking else reasoning_effort)
             if effort is not None:
                 kwargs["reasoning_effort"] = effort
         kwargs["max_tokens"] = max(64, int(max_tokens))
@@ -1609,6 +1682,8 @@ class OpenAICompatibleProvider:
             max_retries=max_retries,
             budget=budget,
         )
+        usage = _usage_dict(getattr(response, "usage", None))
+        report_usage(self.config.provider, self.config.model, usage)
         choice = response.choices[0]
         result = {
             "content": choice.message.content or "",
@@ -1617,10 +1692,10 @@ class OpenAICompatibleProvider:
                 for tc in (choice.message.tool_calls or [])
             ],
             "finish_reason": choice.finish_reason or "",
-            "reasoning_content": getattr(choice.message, "reasoning_content", None) or "",
+            "reasoning_content": _reasoning_text(choice.message),
         }
-        if hasattr(response, "usage") and response.usage:
-            result["usage"] = _usage_dict(response.usage)
+        if usage is not None:
+            result["usage"] = usage
         return result
 
     def estimate_tokens(self, messages: list[dict]) -> int:
@@ -1687,8 +1762,7 @@ class LLMClient:
         generation_settings.setdefault("connection_required", False)
         if model != self.config.model or (provider_name and provider_name != self.config.provider):
             generation_settings.setdefault("reasoning_levels", ())
-        next_config = replace(
-            self.config,
+        next_config = self.config.for_new_provider(
             model=model,
             base_url=base_url or self.config.base_url,
             provider=provider_name or self.config.provider,
@@ -1753,7 +1827,7 @@ class LLMClient:
                 try:
                     async for event in stream:
                         if event.get("type") in {"done", "tool_calls"}:
-                            report_usage(self.config.provider, self.config.model, event.get("usage"))
+                            self._report(event)
                         yield event
                 finally:
                     await _close_async_stream(stream)
@@ -1797,7 +1871,9 @@ class LLMClient:
                 return result
 
     def _report(self, result: object) -> None:
-        if isinstance(result, dict):
+        # Custom providers may only expose usage with the final result.
+        # Built-in adapters report per attempt, including unusable answers.
+        if isinstance(result, dict) and getattr(self.provider, "reports_usage", False) is not True:
             report_usage(self.config.provider, self.config.model, result.get("usage"))
 
     async def chat_limited(

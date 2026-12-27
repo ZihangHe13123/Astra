@@ -577,6 +577,8 @@ def invocation(req, *, testing=False, relay_input=None) -> Iterator[tuple[list[s
             fds.append(policy.fileno())
             options += ["--seccomp", str(policy.fileno()), "--remount-ro", "/"]
         env = _environment(work, python, scratch)
+        if req.get("host"):
+            env.update(req.get("host_env") or {})
         for name, val in env.items():
             options += ["--setenv", name, val]
         bootstrap = Path("/usr/bin/python3") if Path("/usr/bin/python3").is_file() else Path(sys.executable).resolve()

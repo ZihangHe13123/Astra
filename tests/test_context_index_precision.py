@@ -72,7 +72,7 @@ def _limit_sql_work(connection, *, instructions=25000):
 
 
 @pytest.mark.parametrize("source", ["session", "memory"])
-@pytest.mark.parametrize("target", ["NUS", "nus", "ＮＵＳ"])
+@pytest.mark.parametrize("target", ["NUS", "ＮＵＳ"])
 def test_named_target_survives_newer_overlapping_gram_noise(tmp_path, source, target):
     useful = "NUS 的课程已确认，讲师是课程负责人。" + "课程背景说明。" * 160
     noise = "虚构人物向课程讲师致意。" + "故事背景说明。" * 160
@@ -81,6 +81,18 @@ def test_named_target_survives_newer_overlapping_gram_noise(tmp_path, source, ta
     ])
     assert not result.error_category
     assert [item.private_text for item in result.relevance] == [useful]
+
+
+@pytest.mark.parametrize("source", ["session", "memory"])
+@pytest.mark.parametrize("word", ["nus", "deadline"])
+def test_an_ordinary_english_word_ranks_but_does_not_exclude(tmp_path, source, word):
+    both = f"{word} 的课程已确认，讲师是课程负责人。" + "课程背景说明。" * 160
+    translated = "课程讲师已换人，截止日期不变。"
+    result = _read_source(tmp_path, source, f"{word} 课程讲师是谁", [
+        both, translated, *["虚构人物向课程讲师致意。" + str(i) for i in range(5)],
+    ])
+    found = [item.private_text for item in result.relevance]
+    assert found[0] == both and translated in found
 
 
 @pytest.mark.parametrize("source", ["session", "memory"])

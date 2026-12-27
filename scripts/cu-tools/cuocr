@@ -29,6 +29,7 @@ else
   echo "usage: cuocr <x> <y> <w> <h> [--raw] | cuocr <img.png>"; exit 1
 fi
 
+# cuwait --absent 需要检查全部识别结果，显示条数由调用者决定。
 tesseract "$img" - -l chi_sim+eng tsv 2>/dev/null | awk -F'\t' -v x0="$x0" -v y0="$y0" -v raw="$raw" '
   NR > 1 && $12 != "" && $11 > 40 {
     # 列: 1=level 2=page 3=block 4=par 5=line 6=word 7=left 8=top 9=width 10=height 11=conf 12=text
@@ -40,4 +41,4 @@ tesseract "$img" - -l chi_sim+eng tsv 2>/dev/null | awk -F'\t' -v x0="$x0" -v y0
         printf "%s\t%s\t%s,%s,%s,%s\n", text, conf, x, y, w, h
       }
     }
-  }' | head -60
+  }'

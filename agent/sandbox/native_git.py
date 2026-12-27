@@ -3,6 +3,7 @@
 from collections.abc import Callable
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -16,6 +17,9 @@ _ISOLATED_GIT_ENV = {
 }
 
 
+_IDENTITY = r"^(user\.(name|email|useconfigonly)|(author|committer)\.(name|email))$"
+
+
 def git_executable():
     if os.name == "nt":
         for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
@@ -27,6 +31,49 @@ def git_executable():
         raise FileNotFoundError("No system Git installation is available.")
     installed = Path("/Library/Developer/CommandLineTools/usr/bin/git")
     return str(installed) if sys.platform == "darwin" and installed.is_file() else "/usr/bin/git"
+
+
+def identity_environment(work: Path, scratch: Path) -> dict[str, str]:
+    """Provide only global identity settings. A target repository keeps its own precedence."""
+    where = ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SystemRoot")
+    try:
+        git = git_executable()
+        if sys.platform == "darwin" and git == "/usr/bin/git" and not any((p / ".git").exists() for p in (work, *work.parents)):
+            return {}  # without developer tools this name opens the installer
+        listed = subprocess.run(
+            [git, "-C", str(work), "config", "--global", "--includes", "--null", "--get-regexp", _IDENTITY],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env={**{k: os.environ[k] for k in where if k in os.environ}, "PATH": "/usr/bin:/bin"},
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if listed.returncode or not listed.stdout.endswith(b"\0"):
+        return {}
+    values: dict[str, str | None] = {}
+    for item in os.fsdecode(listed.stdout).split("\0")[:-1]:
+        name, given, value = item.partition("\n")
+        if not re.fullmatch(_IDENTITY, name):
+            return {}
+        values[name] = value if given else None  # the last one wins, as in Git
+    if not values:
+        return {}
+    lines = []
+    for name, value in values.items():
+        section, key = name.split(".")
+        quoted = ""  # preserve a bare user.useConfigOnly
+        if value is not None:
+            escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+            quoted = f' = "{escaped}"'
+        lines.append(f"[{section}]\n\t{key}{quoted}\n")
+    path = scratch / "git-identity"
+    try:
+        with path.open("xb") as config:
+            config.write(os.fsencode("".join(lines)))
+    except OSError:
+        return {}
+    return {"GIT_CONFIG_GLOBAL": str(path)}
 
 
 def local_git_command(directory: Path):

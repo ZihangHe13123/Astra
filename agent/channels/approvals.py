@@ -339,6 +339,8 @@ class ChatApprovalOutcome:
     # The host releases the next WeChat presentation after the pending request
     # has finished its persistence/cancellation path, even if voting closed earlier.
     finished: asyncio.Future[None] | None = None
+    # An independent worker has no foreground task end to dismiss its local approval card.
+    worker_card: bool = False
 
     @property
     def unanswered(self) -> bool:

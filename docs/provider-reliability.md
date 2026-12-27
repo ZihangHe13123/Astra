@@ -81,7 +81,8 @@ configuration does not increase the server's maximum. Neither setting is sent
 as an API generation parameter.
 
 Without a limit of its own, a model's history is compacted at half its window;
-GPT models and the Codex provider wait until the window less the output reserve.
+GPT models and the Codex provider wait until the window less the output reserve
+and a sixteenth of the window, the room to ask for the summary.
 A Claude Code model is compacted at 150,000 tokens when half its window is more.
 The `claude` CLI is started again for every request and takes the earlier turns
 one by one before it asks, so a long conversation is slow to its first event
@@ -95,8 +96,10 @@ does not rewrite it each time (live 2026-11-13: one turn reached 150k three time
 in five minutes and read 249k tokens uncached for it).
 
 The CLI can neither switch thinking off nor bound its output. A request that
-asks for no thinking, such as a compaction summary, runs at the CLI's lowest
-effort, `low`, instead of the conversation's.
+asks for no thinking, such as a compaction summary written from a transcript,
+runs at the CLI's lowest effort, `low`, instead of the conversation's. A summary
+that repeats the last request keeps the conversation's effort, because another
+one could lose the cache.
 
 The CLI reads a request again in full from the first message that changed, so
 nothing but history compaction rewrites an earlier message of a conversation in

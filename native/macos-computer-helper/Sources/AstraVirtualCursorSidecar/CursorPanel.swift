@@ -70,8 +70,7 @@ final class CursorPanel: NSPanel, CursorRendering {
     }
 
     private func setCursorPosition(_ point: CGPoint) {
-        let top = NSScreen.screens.map(\.frame.maxY).max() ?? 0
-        let appKitPoint = CGPoint(x: point.x, y: top - point.y)
+        let appKitPoint = appKitCursorPoint(point)
         setFrameOrigin(CGPoint(
             x: appKitPoint.x - Self.cursorSize.width / 2,
             y: appKitPoint.y - Self.cursorSize.height / 2

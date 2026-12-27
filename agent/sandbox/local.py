@@ -2,6 +2,7 @@
 
 import asyncio
 import codecs
+import io
 import locale
 import os
 import re
@@ -13,8 +14,10 @@ from pathlib import Path
 
 from ..runtime.process_env import hidden_process_creationflags
 from ..runtime.self_protection import HostProcessGuard
+from ..runtime.workspace_artifacts import ignore_runtime_files
 from .windows_job import WindowsJob, asyncio_process_handle
-from .base import OutputCallback, Sandbox
+from .base import OutputCallback, Sandbox, execution_timeout
+from .wsl import NO_WSL, wsl_distribution
 from .wsl_pty import PersistentWslShell
 
 
@@ -23,6 +26,11 @@ from .wsl_pty import PersistentWslShell
 # enough room for real builds/tests on every supported host.
 _DEFAULT_PERSISTENT_BASH_TIMEOUT = 300
 _DEFAULT_PERSISTENT_WSL_TIMEOUT = _DEFAULT_PERSISTENT_BASH_TIMEOUT
+
+# Limit the wait for an ambiguous first code-page fragment. Progress
+# prompts without a newline must reach the caller before the pipe closes.
+_OUTPUT_PROBE_SECONDS = 0.05
+_OUTPUT_BLOCK_BYTES = 4096
 
 # Stopping a run normally closes its pipes at once. A descendant the stop could
 # not reach can keep them open, so the wait for the last bytes is bounded
@@ -36,6 +44,112 @@ WSL_COMMANDS = {
     "grep", "head", "kill", "less", "ls", "mkdir", "mv", "ps", "pwd",
     "rm", "sed", "sh", "tail", "touch", "uname", "which", "xargs",
 }
+
+
+def _legacy_output_encodings() -> tuple[str, ...]:
+    """The host code page can differ from Python's preferred encoding in UTF-8 mode."""
+    names = (locale.getpreferredencoding(False), "mbcs" if sys.platform == "win32" else "")
+    return tuple(name for name in names if name and name.lower().replace("-", "").replace("_", "") != "utf8")
+
+
+def _likely_utf16le(prefix: bytes) -> bool:
+    odd = prefix[1::2]
+    return bool(odd) and odd.count(0) * 10 >= len(odd)
+
+
+def _console_line(line: bytes, fallbacks: tuple[str, ...]) -> str:
+    """A command and its child can write different encodings to one pipe."""
+    for name in ("utf-8", *fallbacks):
+        try:
+            return line.decode(name)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return line.decode("utf-8", errors="replace")
+
+
+class _StreamDecoder:
+    """Probe a bounded prefix per line only on hosts with a legacy code page."""
+
+    def __init__(self, *, diagnostics: bool = True) -> None:
+        self.fallbacks = _legacy_output_encodings()
+        self.decoder = codecs.getincrementaldecoder("utf-8")("strict" if self.fallbacks else "replace")
+        self.pending = b""
+        self.streaming = False
+        self.diagnostics = diagnostics
+
+    def decode(self, chunk: bytes, *, final: bool) -> str:
+        if not self.fallbacks:
+            return self.decoder.decode(chunk, final=final)
+
+        data, self.pending = self.pending + chunk, b""
+        if (not self.streaming and data.isascii() and b"\0" not in data
+                and (not self.diagnostics or data.endswith(b"\n"))):
+            return data.decode("ascii")
+
+        pieces = []
+        start = 0
+        while (end := data.find(b"\n", start)) >= 0:
+            # wsl.exe can write a UTF-16LE diagnostic before a Linux
+            # process emits UTF-8. Keep the trailing zero with its LF.
+            if self.diagnostics and not self.streaming and (
+                data.startswith(b"\xff\xfe", start) or data.endswith(b"\r\0", start, end)
+                or _likely_utf16le(data[start:end])
+            ):
+                end = data.find(b"\n\0", start)
+                if end < 0:
+                    break
+                line = data[start:end + 2].removeprefix(b"\xff\xfe")
+                pieces.append(line.decode("utf-16-le", errors="replace"))
+                start = end + 2
+                continue
+            line = data[start:end + 1]
+            if self.streaming:
+                pieces.append(self._decode_bytes(line, final=True))
+                self.decoder = codecs.getincrementaldecoder("utf-8")()
+                self.streaming = False
+            else:
+                pieces.append(_console_line(line, self.fallbacks))
+            start = end + 1
+
+        tail = data[start:]
+        if tail and not self.streaming and not self.diagnostics:
+            # ASCII stdout is unambiguous. On stderr the same bytes can
+            # be part of a localized WSL diagnostic until the line ends.
+            if tail.isascii():
+                pieces.append(tail.decode("ascii"))
+                tail = b""
+            else:
+                first = next(i for i, byte in enumerate(tail) if byte >= 128)
+                pieces.append(tail[:first].decode("ascii"))
+                tail = tail[first:]
+        if self.streaming or not chunk or final or len(tail) >= _OUTPUT_BLOCK_BYTES:
+            if tail or self.streaming:
+                self.streaming = True
+                pieces.append(self._decode_bytes(tail, final=final))
+        else:
+            # Some GBK characters also form valid UTF-8. Wait for a line
+            # boundary or the progress deadline before choosing a decoder.
+            self.pending = tail
+        return "".join(pieces)
+
+    def _decode_bytes(self, chunk: bytes, *, final: bool) -> str:
+        try:
+            return self.decoder.decode(chunk, final=final)
+        except UnicodeDecodeError as error:
+            # The UTF-8 failure includes any unfinished character from the
+            # previous chunk. Replay those bytes exactly once, without
+            # duplicating text that has already reached the process log.
+            for name in self.fallbacks:
+                try:
+                    candidate = codecs.getincrementaldecoder(name)()
+                    text = candidate.decode(error.object, final=final)
+                except (LookupError, UnicodeDecodeError):
+                    continue
+                candidate.errors = "replace"
+                self.decoder = candidate
+                return text
+            self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            return self.decoder.decode(error.object, final=final)
 
 
 class SandboxError(Exception):
@@ -53,6 +167,12 @@ class _TimeLimitExceeded(asyncio.TimeoutError):
         self.output_still_held = output_still_held
 
 
+class _CancelledWithOpenOutput(asyncio.CancelledError):
+    """The caller stopped the task but at least one inherited pipe remains open."""
+
+    output_still_held = True
+
+
 # Strong references: the event loop keeps only weak ones to running tasks.
 _DISCARDING: set[asyncio.Task] = set()
 
@@ -66,20 +186,19 @@ async def _discard_stream(reader: asyncio.StreamReader) -> None:
         return
 
 
-async def _stop_process_tree(proc: asyncio.subprocess.Process | None) -> None:
+async def _stop_process_tree(proc: asyncio.subprocess.Process | None, *, draining: bool = False) -> None:
     """Kill a run and the processes it started, without waiting for its pipes.
 
     POSIX: the run was started as the leader of its own session, so the process
-    group named by its pid holds only what the run started. The group is
-    signalled only while that leader still exists and leads it: its id cannot
-    then belong to anything else. A descendant that moved to another group or
+    group named by its pid can outlive the leader while its children hold
+    the run's output open. A descendant that moved to another group or
     session is not reached.
     Windows: ``taskkill /T`` walks the tree from the root while it is running.
     For ``wsl.exe`` that tree is the Windows side only.
     Only a process asyncio really spawned is treated this way: the pid of any
     other object does not name a tree this sandbox created.
     """
-    if proc is None or proc.returncode is not None:
+    if proc is None or (proc.returncode is not None and (not draining or sys.platform == "win32")):
         return
     try:
         if not isinstance(proc, asyncio.subprocess.Process):
@@ -96,7 +215,16 @@ async def _stop_process_tree(proc: asyncio.subprocess.Process | None) -> None:
                 await asyncio.wait_for(killer.communicate(), timeout=_TREE_KILL_WAIT_SECONDS)
         else:
             pid = proc.pid
-            if os.getpgid(pid) == pid and pid != os.getpgrp():
+            try:
+                group = os.getpgid(pid)
+            except ProcessLookupError:
+                # A live process group keeps its ID reserved after the leader
+                # exits. Use it only during this run's original pipe drain.
+                owned = draining and any(r is not None and not r.at_eof() for r in (proc.stdout, proc.stderr))
+            else:
+                # If a reaped pid exists again it is no longer our launcher.
+                owned = proc.returncode is None and group == pid
+            if owned and pid > 1 and pid != os.getpgrp():
                 os.killpg(pid, signal.SIGKILL)
     except OSError:
         pass
@@ -227,9 +355,7 @@ class LocalSandbox(Sandbox):
             prefix, suffix = data[:split], data[split:]
             if not suffix:
                 continue
-            even = prefix[0::2]
-            odd = prefix[1::2]
-            if odd.count(0) / max(1, len(odd)) < 0.10:
+            if not _likely_utf16le(prefix):
                 continue
             if prefix.startswith(b"\xff\xfe"):
                 prefix = prefix[2:]
@@ -253,15 +379,9 @@ class LocalSandbox(Sandbox):
             encoding = "utf-16-le" if odd_nuls >= even_nuls else "utf-16-be"
             return data.decode(encoding, errors="replace")
 
-        # Fall back to the active host code page for older Windows commands.
-        preferred = locale.getpreferredencoding(False)
-        for encoding in (preferred, "mbcs" if sys.platform == "win32" else ""):
-            if not encoding or encoding.lower().replace("-", "") == "utf8":
-                continue
-            try:
-                return data.decode(encoding)
-            except (LookupError, UnicodeDecodeError):
-                continue
+        fallbacks = _legacy_output_encodings()
+        if fallbacks:
+            return "".join(_console_line(line, fallbacks) for line in io.BytesIO(data))
         return data.decode("utf-8", errors="replace")
 
     def _decode_limited(self, stdout: bytes, stderr: bytes) -> tuple[str, str]:
@@ -287,6 +407,7 @@ class LocalSandbox(Sandbox):
             return ""
         artifact_dir = self._output_directory()
         artifact_dir.mkdir(parents=True, exist_ok=True)
+        ignore_runtime_files(artifact_dir)
         artifact = artifact_dir / f"process-{uuid.uuid4().hex}.log"
         sections = []
         if stdout:
@@ -308,7 +429,7 @@ class LocalSandbox(Sandbox):
         output, error = self._decode_limited(stdout, stderr)
         if error and not error.endswith("\n"):
             error += "\n"
-        notice = f"[Timeout] Execution exceeded {self.timeout}s"
+        notice = f"[Timeout] Execution exceeded {execution_timeout(self.timeout)}s"
         if getattr(exc, "output_still_held", False):
             notice += "; a process the run started still holds its output and may still be running"
         return {
@@ -346,14 +467,32 @@ class LocalSandbox(Sandbox):
             return b""
         if chunks is None:
             chunks = []
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder = _StreamDecoder(diagnostics=stream == "stderr")
+        probe_deadline = None
         while True:
-            chunk = await reader.read(4096)
+            if on_output is not None and decoder.pending:
+                if probe_deadline is None:
+                    probe_deadline = asyncio.get_running_loop().time() + _OUTPUT_PROBE_SECONDS
+                wait = asyncio.timeout_at(probe_deadline)
+                try:
+                    async with wait:
+                        chunk = await reader.read(_OUTPUT_BLOCK_BYTES)
+                except TimeoutError:
+                    if not wait.expired():
+                        raise
+                    if text := decoder.decode(b"", final=False):
+                        on_output(stream, text)
+                    probe_deadline = None
+                    continue
+            else:
+                chunk = await reader.read(_OUTPUT_BLOCK_BYTES)
             if not chunk:
                 break
             chunks.append(chunk)
             if on_output is not None:
                 text = decoder.decode(chunk, final=False)
+                if not decoder.pending or b"\n" in chunk:
+                    probe_deadline = None
                 if text:
                     on_output(stream, text)
         if on_output is not None:
@@ -378,21 +517,22 @@ class LocalSandbox(Sandbox):
             self._collect_stream(proc.stderr, "stderr", on_output, stderr_chunks)
         )
         try:
-            if input_data is not None and proc.stdin is not None:
-                proc.stdin.write(input_data)
-                await proc.stdin.drain()
-                proc.stdin.close()
-                try:
-                    await proc.stdin.wait_closed()
-                except (AttributeError, BrokenPipeError, ConnectionResetError):
-                    pass
-            if self.timeout is None:
+            async with asyncio.timeout(execution_timeout(self.timeout)):
+                if input_data is not None and proc.stdin is not None:
+                    proc.stdin.write(input_data)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
+                    try:
+                        await proc.stdin.wait_closed()
+                    except (AttributeError, BrokenPipeError, ConnectionResetError):
+                        pass
                 await proc.wait()
-            else:
-                await asyncio.wait_for(proc.wait(), timeout=self.timeout)
-            return await asyncio.gather(stdout_task, stderr_task)
+                # A reaped launcher need not imply EOF. Keep the collectors
+                # alive on timeout so the bounded stop can drain final bytes.
+                await asyncio.wait((stdout_task, stderr_task))
+                return stdout_task.result(), stderr_task.result()
         except asyncio.TimeoutError:
-            await _stop_process_tree(proc)
+            await _stop_process_tree(proc, draining=True)
             closed = await self._settle_stopped(proc, stdout_task, stderr_task)
             raise _TimeLimitExceeded(
                 b"".join(stdout_chunks),
@@ -400,8 +540,9 @@ class LocalSandbox(Sandbox):
                 output_still_held=not closed,
             ) from None
         except asyncio.CancelledError:
-            await _stop_process_tree(proc)
-            await self._settle_stopped(proc, stdout_task, stderr_task)
+            await _stop_process_tree(proc, draining=True)
+            if not await self._settle_stopped(proc, stdout_task, stderr_task):
+                raise _CancelledWithOpenOutput() from None
             raise
 
     @staticmethod
@@ -411,10 +552,8 @@ class LocalSandbox(Sandbox):
     ) -> bool:
         """Wait for a stopped run and its output, but not for a process the stop missed.
 
-        ``proc.wait()`` and the collectors finish only when the pipes close.
-        Stopping the run closes them at once unless something it started was
-        out of reach (it left the run's process group, or the run's own process
-        had already exited) and still holds them. That process is left running;
+        Stopping the run normally closes the pipes unless something it started
+        was out of reach and still holds them. That process is left running;
         its pipes stay drained so it never blocks on a full one, but nothing
         more is kept or forwarded. Returns whether the pipes closed.
         """
@@ -446,6 +585,13 @@ class LocalSandbox(Sandbox):
             return "posix"
         if requested == "posix":
             raise ValueError("Shell environment 'posix' is unavailable on Windows")
+        if requested == "windows":
+            return requested
+        if wsl_distribution() is None:
+            # wsl.exe would only fail, or wait at its installation prompt.
+            if requested == "wsl":
+                raise ValueError(NO_WSL)
+            return "windows"
         if requested != "auto":
             return requested
 
@@ -458,13 +604,17 @@ class LocalSandbox(Sandbox):
         return "wsl" if linux_path or wsl_unc or linux_syntax else "windows"
 
     @staticmethod
+    def _wsl_launcher() -> list[str]:
+        distro = wsl_distribution()
+        if distro is None:
+            raise SandboxError(NO_WSL)
+        return ["wsl.exe", "-d", distro]
+
+    @staticmethod
     def _wsl_args(command: str) -> list[str]:
         import base64
 
-        args = ["wsl.exe"]
-        distro = os.getenv("AGENT_WSL_DISTRO", "").strip()
-        if distro:
-            args.extend(["-d", distro])
+        args = LocalSandbox._wsl_launcher()
         # Pass the command as base64 to avoid Windows argv mangling of
         # newlines/quotes/$ (heredocs, multi-line scripts, variables).
         encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
@@ -476,11 +626,7 @@ class LocalSandbox(Sandbox):
         """Build the host-appropriate PTY command line for persistent Bash."""
         target = platform or sys.platform
         if target == "win32":
-            args = ["wsl.exe"]
-            distro = os.getenv("AGENT_WSL_DISTRO", "").strip()
-            if distro:
-                args.extend(["-d", distro])
-            return args + [
+            return LocalSandbox._wsl_launcher() + [
                 "--",
                 "script",
                 "-qfec",
@@ -515,6 +661,7 @@ class LocalSandbox(Sandbox):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workdir,
+                env=dict(os.environ),
                 **self._limit_kwargs(),
             )
             job = await self._attach_windows_job(proc)
@@ -593,28 +740,36 @@ class LocalSandbox(Sandbox):
         job = None
         try:
             pins.enter_context(checked.pin_native_scripts())
+            # A one-shot command has no input channel. Inheriting the backend's protocol pipe
+            # can consume its next request or block startup behind a pending Windows read.
             if resolved_environment == "wsl" and sys.platform == "win32":
                 proc = await asyncio.create_subprocess_exec(
                     *self._wsl_args(command),
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             elif resolved_environment == "posix":
                 proc = await asyncio.create_subprocess_exec(
                     "/bin/bash", "-o", "pipefail", "-lc", command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             else:
                 proc = await asyncio.create_subprocess_shell(
                     command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             job = await self._attach_windows_job(proc)

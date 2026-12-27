@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Box, Text, useInput, useStdout } from "ink";
+import { Box, useInput, useStdout, Text as InkText } from "ink";
+import { Text, plainTerminalText } from "../terminal-label.js";
 import type { ConnectionRoute, TuiCommand } from "../types.js";
 import { singleLineFieldText } from "../paste-command.js";
 import { graphemeBoundary } from "../grapheme-editing.js";
@@ -173,7 +174,7 @@ export function ConnectionPanel({ routes, pending, error, authorization, width, 
     : stage === "url" ? "API base URL for your workspace / region" : stage === "auth" ? "Choose authentication"
     : stage === "key" ? "API key (saved privately on this installation)" : "Environment variable name";
   return <Box flexDirection="column" borderStyle="round" borderColor={theme.border} paddingX={1}>
-    <Text bold>{marked ? approvalPaintGlyph(marked, false, "h") + " " : ""}{pending ? "Connecting…" : title}</Text>
+    <Text bold><InkText>{marked ? approvalPaintGlyph(marked, false, "h") + " " : ""}</InkText>{pending ? "Connecting…" : title}</Text>
     {baseUrl && stage !== "provider" && stage !== "route" && <Text color={theme.muted}>{baseUrl}</Text>}
     {error && <Text color="red">{error}</Text>}
     {pending ? authorization ? <Box flexDirection="column">
@@ -188,11 +189,11 @@ export function ConnectionPanel({ routes, pending, error, authorization, width, 
         {query && <Text color={theme.muted}>Filter: {query}</Text>}
         {filtered.slice(Math.max(0, selection - 4), Math.max(0, selection - 4) + 7).map(item =>
           item === chosen && selectedRow ? <Box key={item.key} flexDirection="column" flexShrink={0}>
-            {selectedRows ? selectedRows.map((text, i) => <Text key={i} wrap="truncate-end">
-              {approvalDraftRow(marked, i, { text, newLine: i === 0 })}</Text>) : <Text>Selected route cannot be displayed in full.</Text>}
+            {selectedRows ? selectedRows.map((text, i) => <InkText key={i} wrap="truncate-end">
+              {approvalDraftRow(marked, i, { text: plainTerminalText(text), newLine: i === 0 })}</InkText>) : <Text>Selected route cannot be displayed in full.</Text>}
           </Box>
           : <Text key={item.key} inverse={item === chosen}>{item === chosen ? "› " : "  "}{item.label}</Text>)}
       </>}
-    <Text color={theme.muted}>↑/↓ choose · Enter continue · Esc {pending ? "cancel connectio" : "clos"}{approvalPaintGlyph(marked, false, "t", pending ? "n" : "e")}</Text>
+    <Text color={theme.muted}>↑/↓ choose · Enter continue · Esc {pending ? "cancel connectio" : "clos"}<InkText>{approvalPaintGlyph(marked, false, "t", pending ? "n" : "e")}</InkText></Text>
   </Box>;
 }

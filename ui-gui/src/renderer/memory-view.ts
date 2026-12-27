@@ -13,8 +13,9 @@ export type SavedMemory = {
   standing: StandingGroup | ""; standing_shown: boolean;
 };
 export type Proposal = {
-  id: number; action: string; summary: string; content: string; previous: string; memory_id: string; reason: string;
+  id: number; decision: string; action: string; summary: string; content: string; previous: string; memory_id: string; reason: string;
   evidence: { date: string; text: string }[];
+  expiry_note?: string;
   standing?: StandingGroup | "none"; previous_standing?: StandingGroup | "none" | "";
 };
 type StandingUsage = { used: number; limit: number; hidden: number };
@@ -75,6 +76,11 @@ export function proposalLabel(proposal: Proposal) {
 }
 
 export function proposalText(proposal: Proposal): string {
+  if (proposal.action === "revise" && proposal.previous && proposal.content) {
+    const change = `${proposal.previous} → ${proposal.content}`;
+    const text = proposal.summary ? `${proposal.summary}（${change}）` : change;
+    return proposal.expiry_note ? `${text} · ${proposal.expiry_note}` : text;
+  }
   if (proposal.action === "standing" && proposal.standing) {
     const next = proposal.standing === "none" ? "取消" : STANDING_LABELS[proposal.standing];
     return `${proposal.previous} → ${next}`;

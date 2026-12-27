@@ -1,26 +1,32 @@
-"""Real backend protocol: a message sent while the final answer streams gets a turn of its own."""
+"""A message sent while a turn runs: it joins the turn between steps, or gets a turn of its own when it comes too late."""
 
 import asyncio
+import copy
 import json
 import re
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from agent.core.msg import ContentBlock, Msg
+from agent.runtime.context_compressor import ContextCompressor
+from agent.runtime.conversation_branches import _targets
 from agent.runtime.message_source import message_source_ref
 from agent.runtime.react import ReActAgent
 from agent.runtime.session_store import SessionStore
+from agent.runtime.tools.jobs import person_words
+from agent.runtime.tools.memory import outside_content
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from turn_fixture import wait_for_completed_task
 
-STEERING = "[USER STEERING"
-
-
 def _user_texts(messages: list[dict]) -> list[str]:
-    """The user's own messages in a request, leaving out steering and other transient notes."""
+    """The user's own messages in a request, leaving out transient notes."""
     texts = []
     for message in messages:
         if message.get("role") != "user":
@@ -168,14 +174,13 @@ def test_messages_sent_while_the_final_answer_streams_get_their_own_turns(tmp_pa
         send("third question", "third")
         wait(lambda e: e.get("type") == "message_source" and e.get("submission_id") == "third")
         wait(lambda e: e.get("type") == "done")
-        # Each message was asked once, as a saved user message; nothing came back as steering.
+        # Each message was asked once, as a saved user message.
         assert _turn_requests(server) == [
             ["first question"],
             ["first question", "late one"],
             ["first question", "late one", "late two"],
             ["first question", "late one", "late two", "third question"],
         ]
-        assert not any(STEERING in json.dumps(messages) for messages in server.requests)
     finally:
         _stop(server, proc)
 
@@ -204,7 +209,7 @@ def test_stopping_the_reply_drops_the_late_message_and_says_so(tmp_path, monkeyp
         _stop(server, proc)
 
 
-def test_message_sent_during_a_tool_step_still_steers_that_turn(tmp_path, monkeypatch):
+def test_message_sent_during_a_tool_step_joins_that_turn_and_stays_in_the_conversation(tmp_path, monkeypatch):
     server, proc, seen, wait, send, _ = _start(tmp_path, monkeypatch, "mid-run-steering")
     try:
         send("tool question", "tool")
@@ -219,12 +224,36 @@ def test_message_sent_during_a_tool_step_still_steers_that_turn(tmp_path, monkey
         wait(lambda e: e.get("type") == "done")
 
         assert len([e for e in seen if e.get("type") == "task_started"]) == 2
-        steered = [STEERING in json.dumps(messages) and "mid-run note" in json.dumps(messages)
-                   for messages in server.requests]
-        assert steered == [False, True, False]
-        assert _turn_requests(server)[-1] == ["tool question", "third question"]
+        # The model still sees the words it answered when the next turn begins.
+        assert _turn_requests(server) == [
+            ["tool question"],
+            ["tool question", "mid-run note"],
+            ["tool question", "mid-run note", "third question"],
+        ]
+        saved = SessionStore(tmp_path / "sessions" / "mid-run-steering.json").load(readonly=True)["messages"]
+        assert [(m["role"], m.get("provenance", "")) for m in saved] == [
+            ("user", ""), ("assistant", ""), ("tool", ""), ("user", "user_steering"), ("assistant", ""),
+            ("user", ""), ("assistant", "")]
+        assert saved[3]["content"] == "mid-run note"
+        # Conversation search and memory read the archive, which has it in its place too.
+        with closing(sqlite3.connect(tmp_path / "session-recall.db")) as db:
+            archived = db.execute("SELECT role, content FROM messages ORDER BY id").fetchall()
+        assert [text for role, text in archived if role == "user"] == ["tool question", "mid-run note", "third question"]
     finally:
         _stop(server, proc)
+
+    # Reopening the conversation shows it once, where it was sent.
+    again = tmp_path / "again"
+    again.mkdir()
+    reopened, _, _, wait = _start_question_protocol_backend(
+        again, server.server_port, "mid-run-steering", workdir=tmp_path / "workspace",
+        env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_GUI_DISABLE_APPSHOT": "1",
+                       "AGENT_SESSION_DIR": str(tmp_path / "sessions")})
+    try:
+        history = wait(lambda e: e.get("type") == "history")["messages"]
+        assert [m["content"] for m in history if m["role"] == "user"] == ["tool question", "mid-run note", "third question"]
+    finally:
+        _stop_protocol_backend(reopened)
 
 
 def test_steering_reaches_only_the_turn_it_was_sent_into(tmp_path):
@@ -257,11 +286,75 @@ def test_steering_reaches_only_the_turn_it_was_sent_into(tmp_path):
             pass
 
     asyncio.run(turn("work", "turn-a"))
-    assert [STEERING in prompt for prompt in prompts] == [False, True]
-    assert "for this turn" in prompts[1] and "for another turn" not in prompts[1]
+    assert ["for this turn" in prompt for prompt in prompts] == [False, True]
+    assert not any("for another turn" in prompt for prompt in prompts)
     assert agent.take_undelivered_steering("turn-a") == ["too late"]
     assert agent.take_undelivered_steering("turn-a") == []
     assert agent.take_undelivered_steering("turn-b") == ["for another turn"]
     # The next turn starts with no steering left over, and repeats are accepted again.
     assert agent.queue_steering("for this turn", request_id="turn-a")
     assert agent.take_undelivered_steering("turn-a") == ["for this turn"]
+
+
+@pytest.mark.parametrize("mode", ["work", "restricted"])
+def test_steering_is_only_ever_appended_to_what_earlier_requests_sent(tmp_path, mode):
+    """Providers reuse a request's unchanged start, so a message joining a turn must not alter it."""
+    requests: list[list[dict]] = []
+
+    class Model:
+        async def chat_stream(self, messages, tools):
+            requests.append(copy.deepcopy(messages))
+            step = len(requests)
+            if step == 2:
+                assert agent.queue_steering("change the plan", request_id="turn-a")
+            if step < 5:
+                yield {"type": "tool_calls", "content": "",
+                       "calls": [{"id": f"read-{step}", "name": "read_result",
+                                  "arguments": json.dumps({"part": step})}]}
+            else:
+                yield {"type": "done", "content": "Done."}
+
+    async def read(part: int):
+        return f"result {part}"
+
+    registry = ToolRegistry()
+    registry.register(ToolDef("read_result", "Read result", {
+        "type": "object", "properties": {"part": {"type": "integer"}}}, read))
+    agent = ReActAgent("test", Model(), registry, max_iterations=6, timing_log_enabled=False)
+    agent.context.set_session(str(tmp_path / "session.json"))
+    agent.runtime_turn_context_provider = lambda: "Working in the test folder."
+    if mode == "restricted":
+        agent.tool_allowlist = {"read_result"}
+
+    async def turn(text: str, request_id: str):
+        async for _ in agent.reply_stream(Msg(content=[ContentBlock.text(text)], metadata={"request_id": request_id})):
+            pass
+
+    asyncio.run(turn("work", "turn-a"))
+    assert len(requests) == 5
+    if mode == "work":  # Restricted modes attach their state to the newest turn, so a new turn moves it.
+        asyncio.run(turn("next", "turn-b"))
+    for earlier, later in zip(requests, requests[1:]):
+        assert later[:len(earlier)] == earlier
+    assert [any("change the plan" in str(m["content"]) for m in request) for request in requests][:5] == [False, False, True, True, True]
+    told = next(m for m in requests[-1] if "change the plan" in str(m["content"]))
+    assert told["role"] == "user" and "SYSTEM-SUPPLIED" not in told["content"]
+
+
+def test_steering_counts_as_the_persons_words_inside_the_same_turn():
+    call = {"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "check the report"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "r1", "content": "a web page", "_outside_content": "a web page"},
+        {"role": "user", "content": "every day at 8", "provenance": "user_steering"},
+        {"role": "assistant", "content": "will do"},
+    ]
+    assert person_words(messages) == "check the report\nevery day at 8"
+    # One question with one answer: regenerating it starts from the turn's first message.
+    assert _targets(messages) == [(0, 4)]
+    # What the turn read from outside before the message still counts.
+    assert outside_content(messages, ToolRegistry()) == "a web page"
+    summary = ContextCompressor(None)._format_turns_for_summary(messages)
+    assert "[user] every day at 8" in summary
+    assert "every day at 8" in ContextCompressor._extract_active_task_state(messages)

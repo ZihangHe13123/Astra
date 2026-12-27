@@ -14,10 +14,13 @@ from typing import Any
 import httpx
 
 from agent.runtime.deepseek import LEGACY_DEEPSEEK_MODELS, canonical_deepseek_model
+from agent.runtime.kimi import is_kimi_endpoint
 from agent.runtime.minimax import is_minimax_endpoint, is_retired_minimax_model
 
 from . import model_cache
-from .provider_connections import ROUTES, minimax_endpoint_profile, read_connections, record_profile
+from .provider_connections import (
+    ROUTES, kimi_endpoint_profile, minimax_endpoint_profile, read_connections, record_profile,
+)
 
 from .local_omlx import local_omlx_provider_spec
 from .models import (
@@ -378,8 +381,9 @@ def provider_endpoints(*, profiles: Mapping[str, ModelProfile] | None = None) ->
                 catalog_provider=provider_id,
                 provider_label=profile.provider_label,
             )
-        elif is_minimax_endpoint(profile.base_url):
-            generic = minimax_endpoint_profile(
+        elif is_minimax_endpoint(profile.base_url) or is_kimi_endpoint(profile.base_url):
+            describe = kimi_endpoint_profile if is_kimi_endpoint(profile.base_url) else minimax_endpoint_profile
+            generic = describe(
                 profile.base_url,
                 api_key_env=profile.api_key_env,
                 api_key_resolver=profile.api_key_resolver,

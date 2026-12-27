@@ -25,7 +25,7 @@ function RulesForm({rows, change, field}: {rows: DenyRule[]; field?: PermissionR
         {ruleKinds.map(k => <option key={k} value={k}>{kindLabels[k]}</option>)}</select></label>
       <label>匹配值<input value={row.pattern} placeholder={row.kind === "path_prefix" ? "绝对路径或 ~/ 开头的路径" : undefined} onChange={e => edit({pattern:e.target.value})}/></label>
       <label>说明（可选）<input value={row.reason || ""} onChange={e => edit({reason:e.target.value})}/></label>
-      <label className="option"><input type="checkbox" checked={row.enforce_in_yolo !== false} onChange={e => edit({enforce_in_yolo:e.target.checked})}/>也适用于 YOLO</label>
+      <label className="option"><input type="checkbox" checked={row.enforce_in_yolo !== false} onChange={e => edit({enforce_in_yolo:e.target.checked})}/>也适用于完全访问</label>
       <button type="button" onClick={() => change(removeRow(rows, i))}>删除此规则</button>
     </fieldset>;
   })}<button disabled={rows.length >= 256} onClick={() => change([...rows, {id:nextRowId("rule", rows), kind:"tool", pattern:"", enforce_in_yolo:true}])}>新增拒绝规则</button></>;
@@ -54,14 +54,14 @@ function PolicyForm({value, change, scope, call, field}: {value: SmartPolicy; fi
         <button disabled={rows.length >= 32} onClick={() => update([...rows, {id:nextRowId(key === "allow_guidance" ? "allow" : "deny", [...value.allow_guidance, ...value.deny_guidance]), text:""}])}>新增{guidanceLabels[key]}</button>
       </div>;
     })}
-    <small aria-live="polite">脱敏后外发字符（含字段和 ID） {characters ?? "…"} / 2000{characters !== undefined && characters > 2000 && " · 超出上限，请缩短后保存"}</small>
+    <small aria-live="polite">脱敏后发送的字符数（含字段和 ID） {characters ?? "…"} / 2000{characters !== undefined && characters > 2000 && " · 超出上限，请缩短后保存"}</small>
   </>;
 }
 
 function equal(a: EditorValue, b: EditorValue) { return JSON.stringify(a) === JSON.stringify(b); }
 function describe(value: EditorValue): string {
   const lines = Array.isArray(value)
-    ? value.map(r => [r.id, kindLabels[r.kind], r.pattern, r.reason, r.enforce_in_yolo === false ? "仅 manual/auto" : "含 YOLO"].filter(Boolean).join(" · "))
+    ? value.map(r => [r.id, kindLabels[r.kind], r.pattern, r.reason, r.enforce_in_yolo === false ? "仅按需审批和自动审批" : "含完全访问"].filter(Boolean).join(" · "))
     : [value.environment, ...value.allow_guidance.map(r => "允许倾向 · " + r.id + " · " + r.text),
        ...value.deny_guidance.map(r => "收紧要求 · " + r.id + " · " + r.text)].filter(Boolean);
   return lines.map(line => escapeApprovalDisplayText(line)).join("\n") || "空";

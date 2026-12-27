@@ -17,6 +17,7 @@ export type ErrorDisplay = {
 
 const REJECTED: Record<number, Omit<ErrorDisplay, "raw">> = {
   401: { title: "模型账号没有通过验证", advice: "API Key 或登录可能已经失效。到「模型与账号」里检查后再试。", account: true, retry: true },
+  402: { title: "模型账号余额不足", advice: "充值后再试，或者换一个模型。", account: true, models: true, retry: true },
   403: { title: "这个账号用不了当前模型", advice: "账号没有这个模型的权限，或者访问被提供商拒绝。检查账号，或者换一个模型。", account: true, models: true },
   404: { title: "提供商找不到这个模型", advice: "模型可能已经下线，或者名称不对。换一个模型再试。", models: true },
   413: { title: "这次请求太大了", advice: "上下文或附件超过了模型的上限。用 /compress 压缩上下文，或者换一个上下文更大的模型。", models: true },

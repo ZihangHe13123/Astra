@@ -7,7 +7,8 @@ import json
 import math
 import sqlite3
 import sys
-from bisect import bisect_left, insort
+from bisect import bisect_left
+from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -57,7 +58,7 @@ def _timestamp(value: object) -> float | None:
         return None
 
 
-def _read_journal(path: Path) -> tuple[list[_Message], _Stats]:
+def _read_journal(path: Path, *, preview: bool = True) -> tuple[list[_Message], _Stats]:
     stats = _Stats()
     messages: list[_Message] = []
     seen: set[_Message] = set()
@@ -69,7 +70,7 @@ def _read_journal(path: Path) -> tuple[list[_Message], _Stats]:
             assistant.clear()
 
     store = SessionStore(path.with_suffix(".json"), branch_id="main")
-    for line in store.committed_lines():
+    for line in store.committed_lines(preview=preview):
         stats.records += 1
         try:
             event = json.loads(line)
@@ -114,8 +115,51 @@ def _key(role: str, text: str) -> tuple[str, str]:
     return role, "".join(text.split())
 
 
+def _already_archived(messages: list[_Message], prior: dict[tuple[str, str], list[float]]) -> set[int]:
+    """Pair each pre-existing row with at most one occurrence of the same role and text."""
+    groups: dict[tuple[str, str], list[tuple[float, int]]] = {}
+    for index, message in enumerate(messages):
+        key = _key(message.role, message.text)
+        if key in prior:
+            groups.setdefault(key, []).append((message.timestamp, index))
+
+    matched: set[int] = set()
+    for key, occurrences in groups.items():
+        # Exact timestamps include our own earlier imports. Reserve them before
+        # accounting for the clock skew between live archival and journal writes.
+        available = Counter(prior[key])
+        pending = []
+        for stamp, index in occurrences:
+            if available[stamp]:
+                available[stamp] -= 1
+                matched.add(index)
+            else:
+                pending.append((stamp, index))
+
+        # Both inputs are chronological. Reserve the earliest possible match
+        # for each old row so overlapping windows cannot starve a later one.
+        pairs = []
+        cursor = 0
+        for stamp in available.elements():
+            cursor = bisect_left(pending, (stamp - _DUPLICATE_SECONDS, -1), cursor)
+            if cursor == len(pending):
+                break
+            if pending[cursor][0] <= stamp + _DUPLICATE_SECONDS:
+                pairs.append((stamp, cursor))
+                cursor += 1
+        # Choose the nearest occurrence without displacing a reserved match.
+        end = len(pending)
+        for stamp, start in reversed(pairs):
+            pos = bisect_left(pending, (stamp, -1), start, end)
+            if pos == end or (pos > start and stamp - pending[pos - 1][0] <= pending[pos][0] - stamp):
+                pos -= 1
+            matched.add(pending[pos][1])
+            end = pos
+    return matched
+
+
 def _archive_journal(path: Path, db: sqlite3.Connection | None, recall: SessionRecall | None) -> _Stats:
-    messages, stats = _read_journal(path)
+    messages, stats = _read_journal(path, preview=recall is None)
     sid = None
     prior: dict[tuple[str, str], list[float]] = {}
     if db is not None and any(column[1] == "source_session_key" for column in db.execute("PRAGMA table_info(sessions)")):
@@ -127,13 +171,11 @@ def _archive_journal(path: Path, db: sqlite3.Connection | None, recall: SessionR
             ):
                 prior.setdefault(_key(role, text or ""), []).append(timestamp)
 
-    for message in messages:
-        timestamps = prior.setdefault(_key(message.role, message.text), [])
-        index = bisect_left(timestamps, message.timestamp - _DUPLICATE_SECONDS)
-        if index < len(timestamps) and timestamps[index] <= message.timestamp + _DUPLICATE_SECONDS:
+    archived = _already_archived(messages, prior)
+    for index, message in enumerate(messages):
+        if index in archived:
             stats.duplicates += 1
             continue
-        insort(timestamps, message.timestamp)
         if recall is not None:
             if sid is None:
                 sid = recall.get_or_create_session(path.stem, title=path.stem)

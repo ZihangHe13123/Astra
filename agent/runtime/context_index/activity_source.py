@@ -29,7 +29,7 @@ from .models import (
     SourceLocator,
     SourceResult,
 )
-from .sqlite_reader import ReadBudget, observe_stage, open_readonly, set_read_window
+from .sqlite_reader import IN_WINDOW, ReadBudget, observe_stage, open_readonly, set_plan_window
 from .query import QueryPlan, lexical_match_sql
 from .lexical import LexicalQuery, idf_enabled
 from .selection import fuse_candidates
@@ -357,7 +357,7 @@ class ActivityRecommendationReader:
             with open_readonly(self._database_path, self._deadline_ms) as connection:
                 budget = ReadBudget(connection, self._deadline_ms)
                 if plan is not None:
-                    set_read_window(connection, plan.cutoff, plan.time_start, plan.time_end)
+                    set_plan_window(connection, plan)
                 tables = _validate_schema(connection)
                 event_columns = {
                     str(row["name"])
@@ -498,7 +498,10 @@ class ActivityRecommendationReader:
                     items = self._merge_candidates(summaries, events, workspace, cache_state)
                     for rank, item in enumerate(items, 1):
                         ranked.append(replace(item, channel_ranks=((name, rank),)))
-                relevance = fuse_candidates(tuple(ranked))[:_CHANNEL_LIMIT]
+                fused = fuse_candidates(tuple(ranked))
+                if plan is not None:
+                    fused = tuple(sorted(fused, key=lambda item: not plan.contains(item.timestamp)))
+                relevance = fused[:_CHANNEL_LIMIT]
                 recency = self._merge_candidates(
                     summary_recency,
                     event_recency,
@@ -647,6 +650,7 @@ class ActivityRecommendationReader:
                 from_clause += f" JOIN {table}_fts(?) AS f ON f.rowid = s.rowid"
                 term_params = (*term_params, required)
         anchors, anchor_params = lexical.bind_anchor_sql(connection, content), ()
+        in_window = f"(context_activity_timestamp({timestamp}) {IN_WINDOW})"
         # Term coverage is cheap integer work; the time window is a Python call per row.
         # Filter on coverage first, so a broad query parses timestamps only for rows
         # that match enough of its terms, not for every row of a large posting list.
@@ -661,9 +665,10 @@ class ActivityRecommendationReader:
             f"AND {cls._native_window(timestamp)}), "
             "selected AS MATERIALIZED ("
             f"SELECT q.*, {tier} AS workspace_tier FROM scored AS q JOIN {table} AS s ON s.rowid = q.id "
-            f"ORDER BY workspace_tier, native_query_rank, context_activity_timestamp({timestamp}) DESC, s.rowid DESC LIMIT ?) "
+            f"ORDER BY {in_window} DESC, workspace_tier, native_query_rank, "
+            f"context_activity_timestamp({timestamp}) DESC, s.rowid DESC LIMIT ?) "
             f"SELECT s.*, s.rowid AS context_rowid, q.native_query_rank, q.workspace_tier FROM selected AS q "
-            f"JOIN {table} AS s ON s.rowid = q.id ORDER BY q.workspace_tier, q.native_query_rank, "
+            f"JOIN {table} AS s ON s.rowid = q.id ORDER BY {in_window} DESC, q.workspace_tier, q.native_query_rank, "
             f"context_activity_timestamp({timestamp}) DESC, s.rowid DESC",
             (*params, *term_params, *anchor_params, lexical.minimum, _CHANNEL_LIMIT),
         ).fetchall()
@@ -818,7 +823,8 @@ class ActivityRecommendationReader:
             """SELECT s.*, s.rowid AS context_rowid, 0.0 AS native_query_rank,
                       context_activity_summary_tier(s.content) AS workspace_tier
                FROM activity_summaries AS s
-               WHERE s.period_end_us BETWEEN context_index_after() * 1000000 AND context_index_before() * 1000000
+               WHERE s.period_end_us BETWEEN context_index_window_start() * 1000000
+                                         AND context_index_window_end() * 1000000
                  AND context_activity_timestamp(s.imported_at) <= context_index_cutoff()
                ORDER BY s.period_end_us DESC, s.rowid DESC
                LIMIT ?""",
@@ -834,7 +840,8 @@ class ActivityRecommendationReader:
                               e.app_name, e.window_title, e.url_search_text, e.searchable_text
                           ) AS workspace_tier
                FROM activity_events AS e
-               WHERE e.occurred_at_us BETWEEN context_index_after() * 1000000 AND context_index_before() * 1000000
+               WHERE e.occurred_at_us BETWEEN context_index_window_start() * 1000000
+                                          AND context_index_window_end() * 1000000
                  AND context_activity_timestamp(e.imported_at) <= context_index_cutoff()
                ORDER BY e.occurred_at_us DESC, e.rowid DESC
                LIMIT ?""",
@@ -939,7 +946,7 @@ class ActivityRecommendationReader:
                 _validate_schema(connection)
                 connection.create_function("context_activity_timestamp", 1, _timestamp_epoch, deterministic=True)
                 if plan is not None:
-                    set_read_window(connection, plan.cutoff, plan.time_start, plan.time_end)
+                    set_plan_window(connection, plan)
                 if locator.kind == "activity_summary":
                     row = connection.execute(
                         """SELECT granularity, period_start, period_end, content

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from agent.core.msg import ContentBlock, Msg
-from agent.runtime.context_compressor import SUMMARY_PREFIX
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.computer import register_computer_tools
 from agent.runtime.tools.registry import ToolDef, ToolRegistry, _bounded_head_tail
@@ -33,15 +32,6 @@ def test_committed_progress_requires_the_registered_finalizer(finalizer, expecte
         assert result["committed_no_replay"] is True
 
 
-def test_image_path_exposes_image_tools_without_manual_activation(tmp_path: Path):
-    registry = ToolRegistry(artifact_dir=tmp_path / "tool-results")
-    registry.register(ToolDef(
-        "inspect_image_metadata", "inspect", {"type": "object"}, lambda: "ok", group="image",
-    ))
-
-    assert "image" in registry.select_groups(r"检查 \\wsl.localhost\Ubuntu\output\sample.png 的生成参数")
-
-
 def test_registers_computer_apps_for_bounded_catalog_refresh():
     registry = ToolRegistry()
 
@@ -52,47 +42,33 @@ def test_registers_computer_apps_for_bounded_catalog_refresh():
     assert definition.max_calls_per_turn == 8
 
 
-def test_mixed_ascii_chinese_terms_route_tool_groups_without_manual_activation():
-    registry = ToolRegistry()
-    prompts = {
-        "web": "search一下最新消息",
-        "memory": "memory里有什么",
-        "skills": "skill怎么用",
-        "image": "comfyui开的吧",
-    }
-    for group in prompts:
-        registry.register(ToolDef(
-            f"{group}_tool", group, {"type": "object"}, lambda: "ok", group=group,
-        ))
+def test_the_model_not_the_wording_of_the_request_opens_a_tool_group(monkeypatch):
+    monkeypatch.setenv("PROMPT_CACHE_STABLE_TOOLS", "0")
 
-    for group, prompt in prompts.items():
-        assert group in registry.select_groups(prompt)
+    class ActivatingLLM:
+        def __init__(self):
+            self.offered = []
 
-    for prompt in ("hindsight recall", "reflect一下历史", "回忆之前的决定"):
-        assert "memory" in registry.select_groups(prompt)
-
-    assert "image" not in registry.select_groups("drawbridge")
-
-
-def test_short_followup_routes_tools_from_compacted_active_task():
-    class FakeLLM:
-        pass
+        async def chat_stream(self, messages, tools):
+            self.offered.append([item["function"]["name"] for item in tools])
+            if len(self.offered) == 1:
+                yield {"type": "tool_calls", "content": "", "usage": None, "calls": [
+                    {"id": "open", "name": "activate_tool_group", "arguments": '{"group": "image"}'}]}
+            else:
+                yield {"type": "done", "content": "ok", "usage": None}
 
     registry = ToolRegistry()
-    registry.register(ToolDef(
-        "inspect_image_metadata", "inspect", {"type": "object"}, lambda: "ok", group="image",
-    ))
-    agent = ReActAgent("agent", FakeLLM(), registry, progressive_tools=True)
-    agent.context.add_assistant(
-        f"{SUMMARY_PREFIX}\n## Active Task\nUse inspect_image_metadata on /home/user/output/sample.png."
-    )
-    agent.context.add_user("调用工具进行尝试")
-
-    routing_text = agent._tool_routing_text("调用工具进行尝试")
-    schemas = agent._available_tool_schemas(routing_text, {"core"}, {}, set())
-
-    assert "inspect_image_metadata" in routing_text
-    assert any(item["function"]["name"] == "inspect_image_metadata" for item in schemas)
+    registry.register(ToolDef("current_time", "time", {"type": "object"}, lambda: "now"))
+    registry.register(ToolDef("inspect_image_metadata", "inspect", {"type": "object"}, lambda: "ok", group="image"))
+    registry.register(ToolDef("search_web", "search", {"type": "object"}, lambda: "result", group="web"))
+    llm = ActivatingLLM()
+    agent = ReActAgent("agent", llm, registry, max_iterations=3, progressive_tools=True)  # type: ignore[arg-type]
+    # "搜索" used to open the web group for a question about an image.
+    run(agent.reply(Msg(content=[ContentBlock.text("sample.png 是用什么参数生成的？不用搜索")])))
+    assert llm.offered == [
+        ["current_time", "activate_tool_group"],
+        ["current_time", "inspect_image_metadata", "activate_tool_group"],
+    ]
 
 
 def test_large_tool_output_is_spilled_to_artifact(tmp_path: Path):

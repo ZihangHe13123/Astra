@@ -348,6 +348,8 @@ class MalformedMessageImap(FakeImap):
                     metadata = metadata.replace(b"RFC822.SIZE 220 ", b"")
                 elif self.mode == "missing_flags":
                     metadata = metadata.replace(b"FLAGS () ", b"")
+                elif self.mode in {"nil_structure", "missing_both"}:
+                    metadata = metadata.replace(self.structure, b"NIL")
                 if self.mode == "missing_header":
                     return "OK", [metadata + b" NIL)"]
                 headers = (
@@ -357,13 +359,25 @@ class MalformedMessageImap(FakeImap):
                     b"Subject: Broken message\r\n"
                     b"Date: Thu, 21 Aug 2026 09:00:00 +0800\r\n\r\n"
                 )
-                if self.mode == "malformed_header":
+                if self.mode == "bad_encoded_word":
+                    headers = headers.replace(b"Broken message", b"Invoice =?utf-8?B?A?= pending")
+                elif self.mode == "malformed_header":
                     headers = b"not a header\r\n\r\n"
+                elif self.mode in {"empty_header", "empty_message", "missing_both"}:
+                    headers = b""
+                elif self.mode == "empty_fields":
+                    headers = b"From: \r\nSubject: \r\n\r\n"
+                elif self.mode == "no_fields":
+                    headers = b"\r\n"
                 return "OK", [(metadata + f" {{{len(headers)}}}".encode(), headers), b")"]
             if isinstance(query, str) and query.startswith("(BODY.PEEK[1]"):
                 if self.mode == "missing_body":
                     return "OK", [b"1 (UID 40 BODY[1] NIL)"]
-                payload = b"%%%not-base64%%%" if self.mode == "bad_transfer" else b"good"
+                if self.mode == "rejected_body":
+                    return "NO", [b"request refused"]
+                payload = b"%%%not-base64%%%" if self.mode == "bad_transfer" else self.bodies["1"]
+                if self.mode in {"empty_body", "empty_message"}:
+                    payload = b""
                 return "OK", [(f"1 (UID 40 BODY[1] {{{len(payload)}}}".encode(), payload), b")"]
         return super().uid(command, *args)
 
@@ -985,6 +999,75 @@ def test_one_malformed_message_does_not_abort_other_uids(config: MailConfig) -> 
     assert messages[1].warnings == ()
 
 
+def test_transient_malformed_body_transfer_is_repaired_on_refresh(config: MailConfig) -> None:
+    from agent.mail163.service import MailService
+
+    class Recoverable(MalformedMessageImap):
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            if self.mode == "healthy" and command == "FETCH" and args[0] == "40" and "(BODY.PEEK[1]" in str(args[-1]):
+                return "OK", [(b"1 (UID 40 BODY[1] {8}", b"Z29vZA=="), b")"]
+            return status, data
+
+    fake = Recoverable("bad_transfer")
+
+    def read():
+        service = MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: fake))
+        return service.read("INBOX", 40, refresh=True)["item"]
+
+    first = read()
+    assert first["sender"] and first["warnings"] and not first["body_text"]
+    fake.mode = "healthy"
+    assert read()["body_text"] == "good"
+
+
+@pytest.mark.parametrize("octets", [b"NIL", b"UNKNOWN", b"-1", b"0"])
+def test_empty_body_is_final_only_with_a_valid_zero_size(config: MailConfig, octets: bytes) -> None:
+    from agent.mail163.service import MailService
+
+    fake = MalformedMessageImap("empty_body")
+    fake.search_data = [b"40"]
+    fake.structure = b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" ' + octets + b" 0)"
+
+    def read():
+        service = MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: fake))
+        return service.read("INBOX", 40, refresh=True)["item"]
+
+    first = read()
+    assert first["sender"] == "broken@example.com" and not first["body_text"]
+    fake.mode = "healthy"
+    fake.structure = b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" 4 1)'
+    repaired = read()
+    assert repaired["body_text"] == ("" if octets == b"0" else "good")
+    assert not repaired["warnings"]
+
+
+@pytest.mark.parametrize("mode", ["empty_body", "empty_message", "empty_fields", "no_fields", "attachment"])
+def test_valid_empty_fields_and_messages_are_not_retried(config: MailConfig, mode: str) -> None:
+    from agent.mail163.service import MailService
+
+    fake = MalformedMessageImap(mode)
+    fake.search_data = [b"40"]
+    if mode in {"empty_body", "empty_message"}:
+        fake.structure = b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0)'
+    if mode == "attachment":
+        fake.structure = b'("APPLICATION" "PDF" ("NAME" "sample.pdf") NIL NIL "BASE64" 44)'
+
+    def read():
+        service = MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: fake))
+        return service.read("INBOX", 40, refresh=True)["item"]
+
+    item = read()
+    assert not item["warnings"]
+    if mode in {"empty_fields", "no_fields"}:
+        assert not item["sender"] and not item["subject"] and item["body_text"] == "good"
+    else:
+        assert not item["body_text"] and bool(item["attachments"]) == (mode == "attachment")
+    fake.commands.clear()
+    assert read() == item
+    assert not any(cmd[:3] == ("uid", "FETCH", "40") and cmd[3] != "(UID FLAGS)" for cmd in fake.commands)
+
+
 def test_a_server_that_does_not_need_id_gets_none(config: MailConfig, fake_imap: FakeImap) -> None:
     from dataclasses import replace
 
@@ -992,3 +1075,187 @@ def test_a_server_that_does_not_need_id_gets_none(config: MailConfig, fake_imap:
     with Imap163Client(gmail, connection_factory=lambda host, port: fake_imap) as client:
         client.snapshot("INBOX")
     assert fake_imap.commands[0][0] == "login" and not any(command[0] == "ID" for command in fake_imap.commands)
+
+
+@pytest.mark.parametrize("stall", ["tls", "greeting"])
+def test_default_imap_transport_times_out_on_a_silent_mailbox(config, monkeypatch, stall):
+    import socket
+    import threading
+
+    from agent.mail163 import imap_client
+
+    # Exercise the same socket through the TLS handshake, or through imaplib's
+    # first read after it. No credentials ever leave the client.
+    monkeypatch.setattr(imap_client, "_IMAP_TIMEOUT_SECONDS", 0.2, raising=False)
+    if stall == "greeting":
+        monkeypatch.setattr(ssl.SSLContext, "wrap_socket", lambda self, sock, **kwargs: sock)
+    failures = []
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        server.settimeout(5)
+        host, port = server.getsockname()
+
+        def connect():
+            try:
+                with Imap163Client(replace(config, host=host, port=port)):
+                    pytest.fail("silent mailbox appeared to log in")
+            except imap_client.MailNetworkError as error:
+                failures.append(str(error))
+
+        worker = threading.Thread(target=connect, daemon=True)
+        worker.start()
+        peer, _ = server.accept()
+        with peer:
+            worker.join(timeout=2)
+            assert not worker.is_alive(), "IMAP blocked until the server closed the socket"
+        assert failures == ["IMAP connection failed"]
+
+
+def test_timeout_in_logout_also_closes_the_connection(config):
+    class DroppedMailbox(FakeImap):
+        closed = False
+
+        def logout(self):
+            raise TimeoutError("silent after login")
+
+        def shutdown(self):
+            self.closed = True
+
+    fake = DroppedMailbox()
+    with Imap163Client(config, connection_factory=lambda host, port: fake):
+        pass
+    assert fake.closed
+
+
+@pytest.mark.parametrize(("response", "expected", "error"), [
+    (b'1 (BODY[1]<0> "quoted \\"yes\\" and \\\\ UID 99" UID 40)', 'quoted "yes" and \\ UID 99', ""),
+    (b'1 (UID 40 BODY[1] "text")', "text", ""),
+    (b"1 (UID 40 BODY[1] NIL)", "", "body"),
+    (b'1 (UID 40 BODY[1] "")', "", "body"),
+    (b'1 (UID 41 BODY[1] "wrong UID")', "", "body"),
+    (b'1 (UID 40 BODY[2] "wrong section")', "", "body"),
+    (b'1 (UID 40 BODY[1] "one" BODY[1] "two")', "", "body"),
+    (b'1 (UID 40 BODY[1] "unterminated)', "", "body"),
+])
+def test_body_nstrings_keep_verified_headers_and_uid_checks(config, response, expected, error):
+    class Inline(MalformedMessageImap):
+        def uid(self, command, *args):
+            if args[0] == "40" and str(args[-1]).startswith("(BODY.PEEK[1]"):
+                return "OK", [response]
+            return super().uid(command, *args)
+
+    with Imap163Client(config, connection_factory=lambda *_: Inline("healthy")) as client:
+        item, later = client.fetch_messages("INBOX", client.snapshot("INBOX"), {40, 41})
+    assert (item.subject, item.sender) == ("Broken message", "broken@example.com")
+    assert (item.body_text, item.fetch_error) == (expected, error)
+    assert later.body_text == "good" and not later.fetch_error
+
+
+@pytest.mark.parametrize("stage", ["headers", "body"])
+def test_an_entire_batch_of_refused_fetches_stays_retryable_and_reports_failure(config, stage):
+    from agent.mail163.service import MailService
+
+    class Refused(MalformedMessageImap):
+        def uid(self, command, *args):
+            if self.mode == "refused" and command == "FETCH" and args[-1] != "(UID FLAGS)":
+                if ("HEADER.FIELDS" in str(args[-1])) == (stage == "headers"):
+                    return "NO", [b"server details"]
+            return super().uid(command, *args)
+
+    peer = Refused("refused")
+
+    def client():
+        return MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+
+    first = client().sync(["INBOX"])
+    assert first.status == "failed" and first.folders[0].error_code == "protocol_error"
+    assert client().folder_state("INBOX").last_success is None
+    assert set(client().store.fetch_retries(config.account, "INBOX", 77)) == {40, 41}
+    if stage == "body":
+        assert client().read("INBOX", 40, refresh=False)["item"]["subject"] == "Broken message"
+    peer.mode = "healthy"
+    assert client().sync(["INBOX"]).status == "ok"
+    assert not client().store.fetch_retries(config.account, "INBOX", 77)
+    assert [client().read("INBOX", uid, refresh=False)["item"]["body_text"] for uid in (40, 41)] == ["good", "good"]
+
+
+def test_nil_text_with_zero_octets_is_a_complete_empty_body(config):
+    peer = MalformedMessageImap("missing_body")
+    peer.structure = b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0)'
+    with Imap163Client(config, connection_factory=lambda *_: peer) as client:
+        [item] = client.fetch_messages("INBOX", client.snapshot("INBOX"), {40})
+    assert item.subject and not item.body_text and not item.fetch_error and not item.warnings
+
+
+@pytest.mark.parametrize(("charset", "wire_encoding", "text"), [
+    ("gb2312", "gb18030", "朱镕基"),
+    ("GBK", "gb18030", "朱镕基𠀀"),
+    ("", "gb18030", "朱镕基"),
+    ("", "utf-8", "冯小刚"),
+    ("", "utf-8", "你好"),  # Both UTF-8 and GB18030 can decode these bytes.
+    ("iso-8859-1", "iso-8859-1", "Café"),
+])
+def test_mail_uses_original_bytes_for_unlabelled_chinese_and_gb_extensions(config, charset, wire_encoding, text):
+    from agent.mail163.service import MailService
+
+    payload = text.encode(wire_encoding)
+    label = f'("CHARSET" "{charset}")'.encode() if charset else b"NIL"
+    structure = b'("TEXT" "PLAIN" ' + label + b' NIL NIL "8BIT" 40 1)'
+    header = (b"=?" + charset.encode() + b"?B?" + base64.b64encode(payload) + b"?=") if charset else payload
+
+    class Mail(FakeImap):
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            if "HEADER.FIELDS" in str(args[-1]):
+                meta, headers = data[0]
+                headers = headers.replace(b"=?UTF-8?Q?Alice_=E2=9C=93?=", header)
+                data[0] = (meta.rsplit(b"{", 1)[0] + f"{{{len(headers)}}}".encode(), headers)
+            return status, data
+
+    peer = Mail(structure=structure, subject=header, bodies={"1": payload}, search_data=[b"41"])
+    config = replace(config, default_folders=("INBOX",))
+    service = MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+    assert service.sync().status == "ok"
+    reopened = MailService(config)
+    item = reopened.read("INBOX", 41, refresh=False)["item"]
+    assert item["subject"] == item["body_text"] == text
+    assert item["sender"] == f"{text} <alice@example.com>"
+    assert [it["uid"] for it in reopened.search(text, refresh=False)["items"]] == [41]
+
+
+@pytest.mark.parametrize(("raw", "expected", "warn"), [
+    (b"=?utf-8?Q?FW:_?=" + "公告".encode(), "FW: 公告", False),
+    ("公告".encode() + b" =?utf-8?Q?now?=", "公告 now", False),
+    (b"=?utf-8?Q?FW:_?=" + "朱镕基".encode("gb18030"), "FW: 朱镕基", False),
+    (b"=?utf-8?Q?FW:_?= =?utf-8?Q?new_?=" + "公告".encode(), "FW: new 公告", False),
+    (b"=?x-test?B?" + base64.b64encode("朱镕基".encode("gb18030")) + b"?= " + "公告".encode(), "朱镕基 公告", True),
+    ("公告".encode() + b" =?utf-8?B?A?= " + "说明".encode(), "公告 =?utf-8?B?A?= 说明", True),
+    (b"=?utf-8?B?%%%?= =?utf-8?Q?ok?=", "=?utf-8?B?%%%?= ok", True),
+    (b"=?utf-8?Q?FW:?=\r\n " + "公告".encode(), "FW: 公告", False),
+    (b"=?utf-8?Q?=E5?=\r\n =?utf-8?Q?=85=AC?=", "公", False),
+])
+def test_mixed_header_preserves_unlabelled_octets_and_encoded_words(config, raw, expected, warn):
+    from agent.mail163.service import MailService
+
+    peer = FakeImap(subject=raw, search_data=[b"41"])
+    config = replace(config, default_folders=("INBOX",))
+    service = MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+    assert service.sync().status == "ok"
+    item = MailService(config).read("INBOX", 41, refresh=False)["item"]
+    assert item["subject"] == expected and item["body_text"] == "Hello world"
+    assert bool(item["warnings"]) == warn
+    assert all("公告" not in message for message in item["warnings"])
+
+
+@pytest.mark.parametrize("charset", ["X-UNKNOWN", "idna"])
+def test_unusable_body_charset_still_saves_plain_text_and_header(config, charset):
+    from agent.mail163.service import MailService
+
+    structure = BAD_CHARSET_STRUCTURE.replace(b"X-NOT-A-CHARSET", charset.encode())
+    peer = FakeImap(structure=structure, bodies={"1": "公告".encode("gb18030")}, search_data=[b"41"])
+    config = replace(config, default_folders=("INBOX",))
+    service = MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+    assert service.sync().status == "ok"
+    item = MailService(config).read("INBOX", 41, refresh=False)["item"]
+    assert item["body_text"] == "公告" and item["subject"] == "Status ✓" and item["warnings"]

@@ -8,6 +8,7 @@ from typing import Any
 
 from .codex_wire import signature
 from .llm import LLMResponseError
+from .usage import merge_token_counts
 
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 PROVIDER_NAME = "google-gemini"
@@ -510,28 +511,27 @@ def build_request_body(
     return body
 
 
-def normalize_usage(meta: Any) -> dict[str, int] | None:
+def normalize_usage(meta: Any, received: dict[str, int] | None = None) -> dict[str, int] | None:
     if not isinstance(meta, dict) or not meta:
         return None
-    prompt = int(meta.get("promptTokenCount") or 0)
-    candidates = int(meta.get("candidatesTokenCount") or 0)
-    thoughts = int(meta.get("thoughtsTokenCount") or 0)
-    # Gemini bills thinking tokens as output tokens alongside candidatesTokenCount.
-    completion = candidates + thoughts
-    total = int(meta.get("totalTokenCount") or (prompt + completion))
-    cached = int(meta.get("cachedContentTokenCount") or 0)
-    result: dict[str, int] = {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total,
-    }
-    if "cachedContentTokenCount" in meta or cached > 0:
-        result["prompt_cache_hit_tokens"] = cached
-        result["prompt_cache_miss_tokens"] = max(0, prompt - cached)
-    if "promptTokenCount" not in meta:
-        result.pop("prompt_tokens", None)
-    if "candidatesTokenCount" not in meta and "thoughtsTokenCount" not in meta:
-        result.pop("completion_tokens", None)
+    if received is None:
+        received = {}
+    # Content and thought counts can arrive separately. Combine only
+    # after merging each cumulative field for this request.
+    merge_token_counts(received, {key: meta.get(key) for key in (
+        "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount", "cachedContentTokenCount",
+    )})
+    prompt = received.get("promptTokenCount", 0)
+    completion = received.get("candidatesTokenCount", 0) + received.get("thoughtsTokenCount", 0)
+    result = {"total_tokens": received.get("totalTokenCount", prompt + completion)}
+    if "promptTokenCount" in received:
+        result["prompt_tokens"] = prompt
+    if "candidatesTokenCount" in received or "thoughtsTokenCount" in received:
+        result["completion_tokens"] = completion
+    if "cachedContentTokenCount" in received:
+        result["prompt_cache_hit_tokens"] = received["cachedContentTokenCount"]
+        if "promptTokenCount" in received:
+            result["prompt_cache_miss_tokens"] = max(0, prompt - received["cachedContentTokenCount"])
     return result
 
 
@@ -585,6 +585,7 @@ class StreamAccumulator:
         self.skeleton: list[dict[str, Any]] = []
         self.finish_reason = ""
         self.block_reason = ""
+        self._usage_counts: dict[str, int] = {}
         self.usage: dict[str, int] | None = None
         self.served_model = ""
         self._seen_call_ids: set[str] = set()
@@ -596,8 +597,8 @@ class StreamAccumulator:
         model_version = chunk.get("modelVersion")
         if isinstance(model_version, str) and model_version.strip():
             self.served_model = normalize_model_id(model_version)
-        if "usageMetadata" in chunk and chunk["usageMetadata"]:
-            self.usage = normalize_usage(chunk["usageMetadata"])
+        if isinstance(meta := chunk.get("usageMetadata"), dict) and meta:
+            self.usage = normalize_usage(meta, self._usage_counts)
         prompt_feedback = chunk.get("promptFeedback")
         if isinstance(prompt_feedback, dict) and prompt_feedback.get("blockReason"):
             self.block_reason = str(prompt_feedback["blockReason"])

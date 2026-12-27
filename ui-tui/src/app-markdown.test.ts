@@ -225,6 +225,7 @@ for (const { input, expected } of [
   { input: "/theme glitchcity", expected: "preserve" },
   { input: "/timeline off", expected: "preserve" },
   { input: "/memory consolidation auto", expected: "preserve" },
+  { input: "/memory recent off", expected: "preserve" },
   { input: "/memory proposals", expected: "clear" },
   { input: "/reset", expected: "clear" },
   { input: "/reconnect", expected: "clear" },

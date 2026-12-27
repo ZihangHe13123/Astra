@@ -11,6 +11,7 @@ import re
 
 from agent.channels.approvals import hide_credentials
 from agent.runtime.context_index.session_source import content_fingerprint
+from agent.runtime.message_source import PERSON_WITHIN_TURN
 from agent.runtime.tools.registry import _REQUEST_LOCAL_RESULT_PLACEHOLDER
 
 from .common import ARCHIVE_SKEW, InputError, compact
@@ -153,8 +154,8 @@ def continuation_entry(entry: Entry) -> dict:
             saved["provenance"] = m.get("provenance") or "delegate"
             if private_notice(m):
                 saved["_request_local_result"] = True
-        elif m.get("provenance") == "user_question_answer":
-            saved["provenance"] = "user_question_answer"
+        elif m.get("provenance") in PERSON_WITHIN_TURN:
+            saved["provenance"] = m["provenance"]
         elif source == "runtime":
             saved["_meta"] = True
             if m.get("provenance") == "tool_image":
@@ -295,7 +296,7 @@ def _mapping(history: History, archived, exclude_seqs):
                     matches[e.seq] = match
             if e.msg["role"] == "user" and (
                 (e == turn.start and turn.kind == "owner")
-                or (e != turn.start and e.msg.get("provenance") == "user_question_answer")
+                or (e != turn.start and e.msg.get("provenance") in PERSON_WITHIN_TURN)
             ):
                 users.append((ts, e.seq, text))
                 if e.needs_owner_proof:
@@ -417,7 +418,7 @@ def clean_session(
             if role == "user":
                 if e == turn.start:
                     source = turn.kind
-                elif m.get("provenance") == "user_question_answer":
+                elif m.get("provenance") in PERSON_WITHIN_TURN:
                     source = "owner"
                 elif kind(m) == "delivery":
                     source = "delivery"

@@ -15,7 +15,8 @@ from .paths import state_path
 if TYPE_CHECKING:
     from .session_store import SessionStore
 
-VERSION = 4
+VERSION = 6  # Rebuild projections that skipped legacy documents containing lone surrogates.
+PENDING_APPEND = "_pending_journal_append"
 _MAX_SEGMENTS = 16
 _MAX_RECEIPT_BYTES = 64 * 1024
 _MAX_HEADER_BYTES = 1024 * 1024
@@ -67,14 +68,14 @@ def _read_json(path: Path, limit: int):
 
 
 def plain_header(path: Path) -> bool:
-    """Large or unreadable historical headers go through the streaming full replay."""
+    """Large, unreadable or pending headers require replay with the commit boundary."""
     try:
         header = _read_json(path, _MAX_HEADER_BYTES)
     except FileNotFoundError:
         return True
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(header, dict) and "messages" not in header
+    return isinstance(header, dict) and "messages" not in header and PENDING_APPEND not in header
 
 
 class Segment(NamedTuple):

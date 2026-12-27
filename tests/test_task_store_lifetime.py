@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.task_store import TaskStore
 
 
@@ -139,6 +140,7 @@ def test_two_processes_claim_once_and_recover_after_last_keeper_dies(tmp_path):
             process.join(10)
             parent.close()
 
+    simulate_backend_exit(path)
     recovered = TaskStore(path)
     with recovered.keep_open():
         assert recovered.recover_interrupted(session_id="scope") == 1
@@ -193,6 +195,7 @@ def test_tool_claim_syncs_on_its_writer_with_an_independent_keeper(tmp_path, kee
         with closing(sqlite3.connect(path)) as reader:
             assert reader.execute("SELECT step_id, level FROM claim_sync").fetchall() == [(claim.step_id, expected)]
 
+    simulate_backend_exit(path)
     assert store.recover_interrupted(session_id="scope") == 1
     retry = store.claim_tool(run_id, "write_file", {}, "write", invocation_id="call")
     assert (retry.action, retry.step_id) == ("uncertain", claim.step_id)

@@ -126,7 +126,8 @@ def safe_replay_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
                 for call in calls[:100]
                 if isinstance(call, Mapping)
             ]
-        return {"type": event_type, "calls": safe_calls}
+        return {"type": event_type, "calls": safe_calls,
+                **({"owner_task": _bounded_text(event["owner_task"], 200)} if "owner_task" in event else {})}
     if event_type == "tool_progress":
         return {"type": event_type, **_selected(event, _PROGRESS_FIELDS)}
     if event_type == "tool_approval_request":
@@ -135,6 +136,7 @@ def safe_replay_event(event: Mapping[str, Any]) -> dict[str, Any] | None:
             "type": event_type,
             "request_id": _bounded_text(event.get("request_id"), 200),
             **safe,
+            **({"owner_task": _bounded_text(event["owner_task"], 200)} if "owner_task" in event else {}),
             "surface": _bounded_text(event.get("surface"), 50),
             "channel": _bounded_text(event.get("channel"), 100),
             "state": _bounded_text(event.get("state"), 50),

@@ -62,6 +62,13 @@ _MIME_EXTENSIONS = {
 logger = logging.getLogger(__name__)
 
 
+def _primary_format(image: Image.Image) -> str:
+    # Phone JPEGs can embed auxiliary pictures (MPO). The primary JPEG
+    # remains the still image, even when Pillow reports multiple frames.
+    name = (image.format or "").upper()
+    return "JPEG" if name == "MPO" else name
+
+
 class VisionPreprocessError(RuntimeError):
     """A recoverable failure that prevents safe original-pixel tiling."""
 
@@ -814,7 +821,7 @@ class VisionPreprocessor:
         expected_format = _MIME_FORMATS[mime_type]
         try:
             with Image.open(io.BytesIO(decoded), formats=list(_SUPPORTED_FORMATS)) as opened:
-                if (opened.format or "").upper() != expected_format:
+                if _primary_format(opened) != expected_format:
                     raise VisionPreprocessor._error(
                         "Inline image MIME type does not match the decoded image"
                     )
@@ -1217,10 +1224,10 @@ class VisionPreprocessor:
                 else source
             )
             with Image.open(image_source) as opened:
-                if (opened.format or "").upper() not in _SUPPORTED_FORMATS:
+                if _primary_format(opened) not in _SUPPORTED_FORMATS:
                     raise self._error(f"Unable to decode supported image format: {opened.format or 'unknown'}")
                 self._enforce_pixel_limit(opened.size)
-                animated = bool(
+                animated = opened.format != "MPO" and bool(
                     getattr(opened, "is_animated", False)
                     or getattr(opened, "n_frames", 1) > 1
                 )

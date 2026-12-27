@@ -8,8 +8,8 @@ On macOS and Windows, a shortcut attaches one window screenshot and available in
 
 ## Setup
 
-Appshot requires an interactive Astra TUI. On Windows x64, build and install its
-native helper with:
+Appshot can send a capture to the Astra desktop app or an interactive TUI.
+On Windows x64, build and install the native helper with this command.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_computer_helper.ps1 -Configuration release -Install
@@ -28,12 +28,13 @@ apply to its new code identity.
 
 ## Capture and send
 
-Use the destination TUI once with actual keyboard input before the first
-capture. Merely opening a TUI or querying background status does not make it an
-eligible recipient. Then switch to the source app and press **Control+Shift+Z**.
-The newest eligible TUI receives a draft placeholder; capture does not send a
-message. Add your question and press Enter explicitly. With multiple TUIs,
-identical most-recent activity is refused rather than broadcast.
+Select a connected conversation in the desktop app and focus its window or
+press a key. In the TUI, press a key in the intended terminal. Opening a
+terminal or checking background status alone does not select it.
+Switch to the source app and press **Control+Shift+Z**. The most recently
+active eligible conversation receives the capture as a draft attachment.
+If the latest activity times are tied, select the destination again and retry.
+Review the draft, add your question and send it when ready.
 
 Appshot captures an exact visible window selected by your shortcut. System Settings,
 Activity Monitor and dialog windows are not excluded by application or page type.
@@ -47,7 +48,7 @@ Masked/secure text fields are never expanded into hidden plaintext. Ordinary sta
 text may omit its optional AX subrole without losing its value. Appshot traverses
 up to 64 levels (2,000 nodes / 256 KiB / existing time budget), including offscreen
 content exposed by the app. It reports truncation instead of promising a complete
-page. Restart all TUIs after updating the native helper and recapture old attachments
+page. Restart the desktop app and any TUIs after updating the native helper and recapture old attachments
 to obtain text that was previously omitted.
 
 Commands stay local: `/appshot status`, `/appshot enable`, `/appshot disable`,
@@ -62,8 +63,8 @@ can report `unknown`; it never automatically resends the message.
 
 ## Troubleshooting
 
-Common refusals include `no_receiving_session` (use a destination TUI first),
-`receiving_session_ambiguous` (use the intended TUI again), `shortcut_conflict`
+Common refusals include `no_receiving_session` (activate a desktop conversation or TUI first),
+`receiving_session_ambiguous` (activate the intended destination again), `shortcut_conflict`
 (choose another chord), `permission_unavailable` (check helper permissions),
 `source_window_unavailable` (cannot identify one visible window),
 `protected_ui` (the console session is locked or unavailable),

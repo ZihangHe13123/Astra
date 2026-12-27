@@ -18,7 +18,7 @@ from agent.runtime.jobs.store import note_interaction
 from agent.runtime.jobs.thread import thread_recorder
 from test_followup_planner import ts
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
-from test_followup_storage import DAY, item_values, store_at
+from test_followup_storage import DAY, item_values, store_at, window_modes
 from test_persistent_jobs_worker import command, environment, provider  # noqa: F401
 
 NOW = ts("2026-12-04 10:00")
@@ -135,6 +135,97 @@ def test_quiet_closes_and_all_failed_runs_defer_without_a_retry(store, outcome):
     assert len(store.jobs.history(job)) == (0 if outcome == "stalled" else 1)
 
 
+@pytest.mark.parametrize("boundary", ["before_queue", "queued", "busy", "sent"])
+def test_replanning_invalidates_unsent_targets_of_the_previous_reminder(store, boundary):
+    from test_followup_planner import Script, run_plan
+
+    ident = seed(store)
+    fire(store)
+    old = store.jobs.claim_due(now=NOW)
+    store.jobs.finish(old["id"], "completed", output="今天复诊。", now=NOW)
+    fire(store, NOW + 1)
+    if boundary != "before_queue":
+        store.jobs.deliver_pending(now=NOW + 2)
+    if boundary == "busy":
+        delivery = JobDelivery(store.jobs, desktop=Mock(), weixin=None, thread=AsyncMock(return_value=False))
+        assert asyncio.run(delivery.deliver_due(now=NOW + 3)) == 1  # only the desktop
+    if boundary == "sent":
+        saved, desktop = deliver(store, NOW + 3)
+        assert len(saved) == len(desktop) == 1
+
+    ref = store.record_message("personal", "复诊改到明天十一点，明天十点提醒", at=NOW + 60)
+    update = dict(id=ident, evidence=[ref], event_at="2026-12-05 11:00",
+                  plan={"at": "2026-12-05 10:00", "how": "push"})
+    assert run_plan(store, Script({"update": [update]}), now=NOW + 720)["updated"] == 1
+    store = store_at(store.jobs.home)
+    assert store.item(ident)["state"] == "open" and not store.item(ident)["job_id"]
+    store.jobs.deliver_pending(now=NOW + 730)
+    assert deliver(store, NOW + 750) == ([], [])
+    receipts = {p["target"]: (p["state"], p["detail"]) for p in store.jobs.pushes(old["id"])}
+    sent, stale = ("sent", ""), ("failed", "followup rescheduled")
+    assert receipts == {"desktop": sent if boundary in {"busy", "sent"} else stale,
+                        "thread": sent if boundary == "sent" else stale}
+
+    later = NOW + DAY
+    fire(store, later)
+    new = store.jobs.claim_due(now=later)
+    assert new["job_id"] != old["job_id"]
+    store.jobs.finish(new["id"], "completed", output="十一点复诊。", now=later)
+    store.jobs.deliver_pending(now=later)
+    saved, desktop = deliver(store, later)
+    assert saved == ["【跟进：复诊】\n十一点复诊。"]
+    assert [event["run_id"] for event in desktop] == [new["id"]]
+    assert deliver(store_at(store.jobs.home), later + 60) == ([], [])
+
+
+def test_replanning_between_targets_invalidates_an_already_read_push(store):
+    ident = seed(store)
+    fire(store)
+    run = store.jobs.claim_due(now=NOW)
+    store.jobs.finish(run["id"], "completed", output="今天复诊。", now=NOW)
+    store.jobs.deliver_pending(now=NOW)
+    fire(store, NOW + 1)
+
+    def reschedule(_notification):
+        with store.jobs.transaction() as db:
+            store.update_item(db, ident, {"state": "open", "job_id": "", "plan_at": NOW + DAY,
+                                          "event_at": NOW + DAY + 3600}, NOW + 2)
+
+    thread = AsyncMock(return_value=True)
+    delivery = JobDelivery(store.jobs, desktop=reschedule, weixin=None, thread=thread)
+    assert asyncio.run(delivery.deliver_due(now=NOW + 2)) == 1
+    thread.assert_not_awaited()
+    assert {p["target"]: p["state"] for p in store.jobs.pushes(run["id"])} == {"desktop": "sent", "thread": "failed"}
+
+
+def test_replanning_during_async_delivery_check_still_blocks_the_actual_thread_write(store, monkeypatch):
+    from test_followup_planner import Script, run_plan
+
+    ident = seed(store, event_at=NOW + DAY)
+    fire(store)
+    old = store.jobs.claim_due(now=NOW)
+    store.jobs.finish(old["id"], "completed", output="原日期", now=NOW)
+    store.jobs.deliver_pending(now=NOW)
+    fire(store, NOW + 1)
+    check = store.jobs.followup_blocker
+
+    def after_read(push):
+        result = check(push)
+        assert not result and push["target"] == "thread"
+        other = store_at(store.jobs.home)
+        ref = other.record_message("personal", "改期", at=NOW + 60)
+        update = dict(id=ident, evidence=[ref], event_at="2026-12-06 11:00",
+                      plan={"at": "2026-12-06 10:00", "how": "push"})
+        assert run_plan(other, Script({"update": [update]}), now=NOW + 720)["updated"] == 1
+        return result
+
+    monkeypatch.setattr(store.jobs, "followup_blocker", after_read)
+    assert deliver(store, NOW + 2) == ([], [])
+    [push] = store.jobs.pushes(old["id"])
+    assert (push["state"], push["detail"], push["attempts"]) == ("failed", "followup rescheduled", 0)
+    assert deliver(store_at(store.jobs.home), NOW + 780) == ([], [])
+
+
 @pytest.mark.parametrize("case", ["inactive", "cap", "quiet_shift", "quiet_to_attach", "expired", "done", "off"])
 def test_fire_checks_interaction_daily_cap_quiet_and_local_event_end(store, case, tmp_path):
     now = ts("2026-12-04 23:30") if case.startswith("quiet") else NOW
@@ -213,7 +304,7 @@ def window_launcher(namespace):
 
     tree = ast.parse(Path(backend.__file__).read_text())
     main = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "_main")
-    launch = next(n for n in main.body if isinstance(n, ast.FunctionDef) and n.name == "_start_message")
+    launch = [n for n in main.body if isinstance(n, ast.FunctionDef) and n.name in {"_window_turn_place", "_start_message"}]
     module = ast.parse("""def factory():
     active_task = None
     active_task_id = active_request_id = ''
@@ -221,7 +312,7 @@ def window_launcher(namespace):
     goal_turn_generation = 0
     return _start_message, lambda: active_task
 """)
-    module.body[0].body.insert(-1, launch)
+    module.body[0].body[-1:-1] = launch
     exec(compile(module, "followup_window_fixture", "exec"), namespace)
     return namespace["factory"]()
 
@@ -236,25 +327,40 @@ def window_launcher(namespace):
     ("", "user", True, "project", False), ("", "user", True, "personal", True),
 ])
 def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_path, source, sender, original, session, included):
+    ident = seed(store, plan_how="attach")
+    notes, notices = window_turn(store, tmp_path / (session + ".json"), source=source, sender=sender, original=original)
+    assert len(notes) == 1 and bool(notes[0]) == included
+    assert store.item(ident)["state"] == ("mentioned" if included else "open")
+    assert notices == int(included)
+
+
+@pytest.mark.parametrize("mode", ["minimal", "local", "bar"])
+def test_isolated_personal_turn_leaves_the_note_for_the_personal_window(store, tmp_path, mode):
+    ident = seed(store, plan_how="attach")
+    assert window_turn(store, tmp_path / mode / "personal.json", mode=mode) == ([""], 0)
+    assert store.item(ident)["state"] == "open"
+    notes, notices = window_turn(store, tmp_path / "personal.json")
+    assert "复诊" in notes[0] and notices == 1
+    assert store.item(ident)["mentioned_place"] == "personal"
+
+
+def window_turn(store, path, *, source="", sender="user", original=True, mode=None):
     from agent.cli import backend
     from agent.core.msg import Msg
     from agent.runtime.followups.delivery import attach_note
     from agent.runtime.followups.turns import followup_turn
 
-    ident = seed(store, plan_how="attach")
     notes = []
     async def stream(msg, **_):
         notes.append(attach_note(store, NOW))
-    view = backend.AgentChannelRouter.WindowView(SimpleNamespace(session_path=str(tmp_path / (session + ".json")),
-                                                          session_scope=session),
+    view = backend.AgentChannelRouter.WindowView(SimpleNamespace(session_path=str(path), session_scope=path.stem, branch_id="main"),
                                                 SimpleNamespace(config=SimpleNamespace(connection_required=False)))
-    mode = SimpleNamespace(active=False)
     ns = dict(vars(backend), channel_host=True, personal_thread=True, movable=False,
               _window=lambda: view, _stream_reply=stream, _response_head_current=lambda: True,
               _response_regenerating=False, _task_tracking_enabled=lambda: False, _send=Mock(), agent=Mock(),
               agent_holder={}, task_store=None, question_broker=Mock(queued_request_ids=[]), question_followups=set(),
-              work_turn={}, bar_mode=mode, minimal_mode=mode, local_mode=mode, _settle_steering=Mock(),
-              _start_waiting_input=Mock(),
+              work_turn={}, **window_modes(mode), _settle_steering=Mock(),
+              _start_waiting_input=Mock(), _recent_chat_notice=AsyncMock(),
               # _main's own per-turn flag: whether the person started this turn.
               interactive_turn=contextvars.ContextVar("interactive_turn", default=False))
     start, task = window_launcher(ns)
@@ -268,8 +374,7 @@ def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_p
                 assert start(msg, "合成输入")
             await task()
     asyncio.run(run())
-    assert len(notes) == 1 and bool(notes[0]) == included
-    assert store.item(ident)["state"] == ("mentioned" if included else "open")
+    return notes, ns["_recent_chat_notice"].await_count
 
 
 @pytest.mark.parametrize(("sender", "group", "included"), [("me", False, True), ("other", False, False), ("me", True, False)])
@@ -293,14 +398,15 @@ def test_weixin_router_attaches_only_on_the_owners_private_turn(store, tmp_path,
             yield {"type": "done", "content": "你好"}
     recorder = PersonalMessages(store.jobs.home)
     ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(), channel_host=True, personal_thread=True,
-              personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
+              **window_modes(), personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
                   weixin=lambda: SimpleNamespace(owner=lambda: "me"))})
-    backend_functions(ns, ["remember_human_message", "remember_weixin_message"])
+    backend_functions(ns, ["_window_turn_place", "remember_human_message", "remember_weixin_message"])
     async def run():
         router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path / "sessions",
                                     on_weixin_message=ns["remember_weixin_message"])
         try:
-            await router.handle(ChannelMessage("weixin", "chat", sender, "你好", is_group=group))
+            await router.handle(ChannelMessage(
+                "weixin", "chat", sender, "你好", is_group=group, local_tools=sender == "me" and not group))
             await recorder.drain()
         finally:
             router.release_contexts()

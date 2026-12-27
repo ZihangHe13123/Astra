@@ -58,3 +58,50 @@ def test_a_line_with_nothing_to_say_produces_no_unit():
 def test_a_long_run_without_marks_is_still_cut():
     spoken = units("这" * 200, max_chars=40)
     assert [len(unit) for unit in spoken] == [40, 40, 40, 40, 40]
+
+
+def test_address_never_swallows_adjacent_chinese_in_plain_or_streamed_speech():
+    for separator in ("", "，", "：", "。", " "):
+        source = "请看 https://example.org/q?a=12&ok=1" + separator + "请在周五回复。"
+        assert "请在周五回复" in speakable(source)
+        assert units(source) == units(*source)
+        spoken = "".join(units(*source))
+        assert "请在周五回复" in spoken and "example" not in spoken and "ok=1" not in spoken
+
+
+def test_chinese_host_and_path_do_not_expose_the_query_or_file_name():
+    for url in ("https://例子.测试/资源?key=private", "https://example.test/资料/下载?q=private",
+                "file:///目录/仅本机.txt", "file:///tmp/Project内部.txt"):
+        assert speakable(f"请看 {url} 操作说明。") == "请看 操作说明。"
+
+
+def test_url_with_trailing_slash_or_year_does_not_hide_the_following_sentence():
+    for url in ("https://example.org/", "https://example.org/reports/2026/", "https://example.org/2026"):
+        assert speakable(url + "请确认收到。") == "请确认收到。"
+
+
+def test_url_does_not_consume_a_question_with_ascii_punctuation():
+    source = "链接 https://example.org/doc?ref=a&part=2请确认收到?"
+    assert speakable(source) == "链接 请确认收到?"
+    assert units(source) == units(*source) == ["链接 请确认收到?"]
+
+
+def test_a_full_width_stop_ends_the_url_even_when_more_punctuation_follows():
+    for message in ("明天10:30开始", "完成度80%请检查", "订餐/签到按此办", "账户信息请看下一条https://b.test"):
+        raw = "看 https://a.test，" + message + "。"
+        expected = message.removesuffix("https://b.test")
+        assert speakable(raw) == f"看 ，{expected}。"
+        assert units(raw) == units(*raw)
+        assert expected in "".join(units(*raw))
+
+
+def test_time_or_percentage_after_adjacent_sentence_is_preserved():
+    for sentence in ("请记住10:30讨论", "进度已经80%啦"):
+        raw = "看 https://a.test/report" + sentence + "。"
+        assert speakable(raw) == f"看 {sentence}。"
+        assert units(raw) == units(*raw) == [f"看 {sentence}。"]
+
+
+def test_final_part_of_a_chinese_path_or_query_remains_hidden():
+    for address in ("https://example.org/资料/下载", "https://example.org?path=华南/入口"):
+        assert speakable(f"参见 {address} 操作说明。") == "参见 操作说明。"

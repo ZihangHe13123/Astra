@@ -16,8 +16,9 @@ from pathlib import Path
 
 from .learning import LearningStore
 from .learning_scope import learning_scope, scope_key
-from .skill_learning import MAX_TREE_CHARS, LearnedSkills, _digest
+from .skill_learning import MAX_TREE_CHARS, LearnedSkills, _file_version
 from .skill_provenance import AUTO_ORIGIN
+from .skills import read_skill_text
 
 
 def _source_files(learned: LearnedSkills, name: str) -> dict[str, str]:
@@ -34,7 +35,7 @@ def _source_files(learned: LearnedSkills, name: str) -> dict[str, str]:
             learned.skills._target(name, relative)
             if path.stat().st_size > MAX_TREE_CHARS * 4:
                 raise ValueError("Legacy skill is too large")
-            files[relative] = path.read_text(encoding="utf-8")
+            files[relative] = read_skill_text(path, relative)
             total += len(files[relative])
             if total > MAX_TREE_CHARS:
                 raise ValueError("Legacy skill is too large")
@@ -98,7 +99,7 @@ def migrate_legacy(store: LearningStore, learned: LearnedSkills) -> dict:
                 if sum(map(len, files.values())) > MAX_TREE_CHARS:
                     raise ValueError("Legacy skill is too large")
                 state["skills"][name] = {
-                    "origin": AUTO_ORIGIN, "digest": _digest(files), "scope": scope_key(learning_scope()),
+                    "origin": AUTO_ORIGIN, **_file_version(files), "scope": scope_key(learning_scope()),
                     "sources": [{"legacy_id": row["id"], "session_id": row["session_id"], "reason": row["reason"],
                                  "evidence": payload.get("evidence", ""), "original_name": original,
                                  "notice": "Imported historical automatic summary; content has not been re-executed or independently verified."}],

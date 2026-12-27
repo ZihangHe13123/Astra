@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import React, { createRef } from "react";
 import { render } from "ink";
@@ -20,14 +23,24 @@ class TestStdout extends Writable {
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 
+const root = mkdtempSync(join(tmpdir(), "astra-image-paste-"));
+const first = join(root, "first  图片.PNG");
+const second = join(root, "second.jpg");
+for (const name of [first, second]) writeFileSync(name, "fixture");
+test.after(() => rmSync(root, { recursive: true, force: true }));
+
 const cases = [
-  { name: "existing Chinese text", chunks: ["哈", "/tmp/first.PNG"], prompt: "哈", paths: ["/tmp/first.PNG"] },
-  { name: "fragmented bracketed paste", chunks: ["Hello", "\x1b[200~/tmp/fi", "rst.PNG\x1b[201~"], prompt: "Hello", paths: ["/tmp/first.PNG"] },
-  { name: "text after the cursor", chunks: ["前面 后面", "\x1b[D", "\x1b[D", "/tmp/first.PNG"], prompt: "前面 后面", paths: ["/tmp/first.PNG"] },
-  { name: "successive images", chunks: ["对照", "/tmp/first.PNG", "/tmp/second.jpg"], prompt: "对照", paths: ["/tmp/first.PNG", "/tmp/second.jpg"] },
-  { name: "Windows drive path", chunks: ["哈", "C:\\cards\\first.PNG"], prompt: "哈", paths: ["C:\\cards\\first.PNG"] },
-  { name: "quoted image path", chunks: ["hello", '"/tmp/first.PNG"'], prompt: "hello", paths: ["/tmp/first.PNG"] },
-  { name: "emoji prefix", chunks: ["😀", "/tmp/first.PNG"], prompt: "😀", paths: ["/tmp/first.PNG"] },
+  { name: "question after the attachment", chunks: [first, "看  这里"], prompt: "看  这里", paths: [first] },
+  { name: "existing Chinese text", chunks: ["哈", first], prompt: "哈", paths: [first] },
+  { name: "fragmented bracketed paste", chunks: ["Hello", "\x1b[200~" + first.slice(0, 12), first.slice(12) + "\x1b[201~"], prompt: "Hello", paths: [first] },
+  { name: "text after the cursor", chunks: ["前面 后面", "\x1b[D", "\x1b[D", first], prompt: "前面 后面", paths: [first], at: 3 },
+  { name: "trailing space after a drop", chunks: ["看看这张 ", first + " "], prompt: "看看这张 ", paths: [first] },
+  { name: "two files with a trailing space", chunks: ["比较 ", first + " " + second + " "], prompt: "比较 ", paths: [first, second] },
+  { name: "successive images", chunks: ["对照", first, second], prompt: "对照", paths: [first, second] },
+  { name: "relative image", chunks: ["哈", "second.jpg"], prompt: "哈", paths: ["second.jpg"] },
+  { name: "quoted image path", chunks: ["hello", `"${first}"`], prompt: "hello", paths: [first] },
+  { name: "emoji prefix", chunks: ["😀", first], prompt: "😀", paths: [first] },
+  { name: "question spacing", chunks: ["  重复   空格  ", first], prompt: "  重复   空格  ", paths: [first] },
 ];
 
 for (const fixture of cases) {
@@ -35,8 +48,8 @@ for (const fixture of cases) {
     const stdin = new TestStdin();
     const stdout = new TestStdout();
     const ref = createRef<AppshotInputHandle>();
-    const submitted: string[] = [];
-    const instance = render(<InputBar ref={ref} disabled={false} onSubmit={({text}) => submitted.push(text)}
+    const submitted: {text: string; imagePaths?: string[]}[] = [];
+    const instance = render(<InputBar ref={ref} disabled={false} sessionFolder={root} onSubmit={s => submitted.push(s)}
       sessionList={[]} modelList={[]} columns={119} />, {
       stdin: stdin as unknown as NodeJS.ReadStream,
       stdout: stdout as unknown as NodeJS.WriteStream,
@@ -50,12 +63,16 @@ for (const fixture of cases) {
         await settle();
       }
       const labels = fixture.paths.map((_path, index) => `[Image #${index + 1}]`).join(" ");
-      assert.equal(ref.current!.snapshot().draft.text, `${labels} ${fixture.prompt}`);
-      assert.deepEqual(submitted, [], "pasting must not submit the message");
+      const expected = (value: string) => fixture.at === undefined ? `${value} ${fixture.prompt}` :
+        fixture.prompt.slice(0, fixture.at) + value + fixture.prompt.slice(fixture.at);
+      assert.equal(ref.current!.snapshot().draft.text, expected(labels));
+      assert.equal(submitted.length, 0, "pasting must not submit the message");
       stdin.write("\r");
       await settle();
-      assert.deepEqual(submitted, [`${fixture.paths.join(" ")} ${fixture.prompt}`]);
-      assert.equal(formatImageInputDisplay(submitted[0]), `${fixture.prompt}\n${labels}`);
+      assert.deepEqual(submitted.map(s => s.text), [expected(fixture.paths.join(" "))]);
+      assert.deepEqual(submitted[0].imagePaths, fixture.paths);
+      assert.equal(formatImageInputDisplay(submitted[0].text, submitted[0].imagePaths),
+        fixture.at === undefined ? `${fixture.prompt}\n${labels}` : expected(labels));
     } finally {
       instance.unmount();
     }

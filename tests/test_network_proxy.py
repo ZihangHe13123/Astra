@@ -55,6 +55,16 @@ def test_active_proxy_defaults_to_direct_even_when_parent_has_proxy(monkeypatch)
     assert network.active_proxy_for_url("https://example.com") is None
 
 
+def test_active_proxy_empty_mode_stays_direct_without_probing(monkeypatch):
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("ASTRA_PROXY_MODE", "")
+    probes = []
+    monkeypatch.setattr(network, "proxy_endpoint_available", lambda url: probes.append(url) or True)
+    assert network.active_proxy_for_url("https://example.com") is None
+    assert not probes
+
+
 def test_active_proxy_bypasses_local_and_no_proxy_hosts(monkeypatch):
     _clear_proxy_env(monkeypatch)
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")

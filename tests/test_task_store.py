@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.react import ReActAgent
 from agent.runtime.context import AgentContext
@@ -101,6 +102,7 @@ def test_recover_marks_running_steps_unknown_and_blocks_replay(tmp_path: Path):
     first = store.claim_tool(run["id"], "write_file", {"path": "a.txt", "content": "x"}, "write")
     assert first.action == "execute"
 
+    simulate_backend_exit(path)
     restarted = TaskStore(path)
     assert restarted.recover_interrupted() == 1
     task = restarted.get_task(run["id"])
@@ -137,6 +139,7 @@ def test_explicit_safe_replay_reclaims_only_an_unknown_step(tmp_path: Path):
         run["id"], "read_file", {"path": "a.txt"}, "read", replay="safe"
     ).action == "uncertain"
 
+    simulate_backend_exit(path)
     restarted = TaskStore(path)
     assert restarted.recover_interrupted() == 1
     replayed = restarted.claim_tool(
@@ -155,6 +158,7 @@ def test_default_never_replay_keeps_unknown_side_effect_blocked(tmp_path: Path):
     run = _run(store)
     first = store.claim_tool(run["id"], "write_file", {"path": "a.txt"}, "write")
     assert first.action == "execute"
+    simulate_backend_exit(path)
     assert TaskStore(path).recover_interrupted() == 1
     assert TaskStore(path).claim_tool(
         run["id"], "write_file", {"path": "a.txt"}, "write"
@@ -172,6 +176,7 @@ def test_recovery_replays_safe_read_but_keeps_unsafe_write_uncertain(tmp_path: P
         run["id"], "write_file", {"path": "result.txt", "content": "x"}, "write"
     )
 
+    simulate_backend_exit(path)
     restarted = TaskStore(path)
     assert restarted.recover_interrupted() == 1
 

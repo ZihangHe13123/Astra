@@ -1333,7 +1333,7 @@ func artifactBundleCloseAndEOFPreserveRetainedQuarantines(closeAcknowledged: Boo
 @Test func catalogWindowJSONPublishesBoundedExistingFieldsAndExactBindingEligibility() {
     let windowRef = String(repeating: "r", count: maximumAXStringCharacters + 1)
     let title = String(repeating: "t", count: maximumAXStringCharacters + 1)
-    let documentPath = String(repeating: "d", count: maximumAXStringCharacters + 1)
+    let documentPath = "/" + String(repeating: "d", count: maximumAXStringCharacters - 1)
     let bounds = CGRect(x: 1, y: 2, width: 300, height: 200)
 
     let cases: [(Bool, Bool, Bool, String)] = [
@@ -1356,12 +1356,57 @@ func artifactBundleCloseAndEOFPreserveRetainedQuarantines(closeAcknowledged: Boo
         #expect(jsonBounds(values["bounds"]) == [
             "x": 1, "y": 2, "width": 300, "height": 200,
         ])
-        #expect(jsonString(values["document_path"]) == String(documentPath.prefix(maximumAXStringCharacters)))
+        #expect(jsonString(values["document_path"]) == documentPath)
         #expect(jsonBool(values["bindable"]) == bindable)
         #expect(jsonString(values["binding_status"]) == status)
         #expect(Set(values.keys) == [
             "window_ref", "title", "bounds", "document_path", "bindable", "binding_status",
         ])
+    }
+}
+
+@Test func catalogDoesNotReturnPartialPathsOrOversizedUnicodeTitles() {
+    let title = String(repeating: "❤️", count: 400)
+    let path = "/" + String(repeating: "a", count: maximumAXStringCharacters)
+    let fields = catalogWindowJSON(
+        windowRef: "window", title: title, bounds: CGRect(x: 0, y: 0, width: 100, height: 200),
+        documentPath: path, accessibilityTrusted: true, exactAXWindowFound: true
+    )
+    #expect(jsonString(fields["title"]) == String(repeating: "❤️", count: maximumAXStringCharacters / 2))
+    #expect(fields["document_path"] == nil)
+    let chinese = "/tmp/" + String(repeating: "账", count: 80) + ".docx"
+    let address = URL(fileURLWithPath: chinese).absoluteString
+    #expect(boundedAXStringResult(address as CFString).status == .truncated)
+    #expect(catalogDocumentPath(address as CFString) == chinese)
+    #expect(catalogDocumentPath(path as CFString) == nil)
+    let cut = "file:///tmp/" + String(repeating: "x", count: maximumAXReadStringBytes)
+    #expect(catalogDocumentPath(cut as CFString) == nil)
+    #expect(catalogDocumentPath("https://example.invalid/file.docx" as CFString) == nil)
+}
+
+@Test func verticalDisplaysKeepCatalogWindowsAndTheirOwnCaptureScale() throws {
+    let primary = CGRect(x: 0, y: 0, width: 1400, height: 900)
+    for top in [-1300, 900] {
+        let secondary = CGRect(x: 0, y: top, width: 1200, height: 1300)
+        let frame = CGRect(x: 40, y: top + 55, width: 300, height: 200)
+        let window = CatalogSCWindow(
+            pid: 999, windowID: 42, bounds: frame, isOnScreen: true,
+            title: "Secondary", applicationName: "Fixture", bundleID: "dev.astra.catalog",
+            appVersion: "1.0", isTerminated: false, isRegularApplication: true
+        )
+        let observer = SystemWindowObserver(
+            permissions: StaticPermissions(), catalogWindows: { [window] },
+            catalogDisplayBounds: { [primary, secondary] },
+            catalogAXWindowMatcher: { _, _ in AXUIElementCreateApplication(999) }
+        )
+        let catalog = try observer.apps()
+        #expect(firstCatalogWindowIdentity(catalog) != nil)
+        let scale = windowCaptureScale(for: frame, screens: [(1, 1), (2, 2)]) { id in
+            id == 1 ? primary : secondary
+        }
+        #expect(scale == 2)
+        #expect(WindowGeometry(bounds: frame, backingScale: scale).pixelSize == CGSize(width: 600, height: 400))
+        #expect(windowCaptureScale(for: frame, screens: [(1, 2)]) { _ in primary } == 1)
     }
 }
 

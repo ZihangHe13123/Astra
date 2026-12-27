@@ -32,7 +32,8 @@ def scratch_directory(policy):
     parent = scratch_parent()
     if any(parent.is_relative_to(Path(p)) for p in policy.writable):
         raise ValueError("Native scratch parent overlaps a writable root")
-    with tempfile.TemporaryDirectory(prefix="astra-native-", dir=parent) as name:
+    # A short name: a socket's whole path may have 104 characters, and the parent already takes 56.
+    with tempfile.TemporaryDirectory(prefix="astra-", dir=parent) as name:
         yield Path(name)
 
 

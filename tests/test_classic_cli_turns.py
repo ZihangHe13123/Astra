@@ -5,6 +5,7 @@ import builtins
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.cli import main as cli
 from agent.cli import sessions
 from agent.runtime.llm import LLMConfig
@@ -13,6 +14,32 @@ from test_persistent_jobs_worker import provider as provider_fixture
 
 # A loopback model whose responses a test sets.
 provider = provider_fixture
+
+
+def test_explicit_oversized_image_keeps_the_request_and_does_not_claim_upload(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from agent.runtime.context import AgentContext
+
+    path = tmp_path / "sample  过大.png"
+    path.write_bytes(b"over")
+    original = f'/image "{path}" 请  转成 webp'
+    typed = iter([original, f'/image "{tmp_path / "missing.png"}"', "exit"])
+    monkeypatch.setenv("MAX_IMAGE_UPLOAD_BYTES", "2")
+    monkeypatch.setattr(builtins, "input", lambda *_: next(typed))
+    monkeypatch.setattr(cli, "_print_status_bar", lambda *_: None)
+    monkeypatch.setattr(cli, "_auto_handoff", lambda *_: None)
+    delivered = []
+
+    async def send_stream(_, msg):
+        delivered.append(msg.to_chat_content())
+        yield {"type": "done"}
+
+    agent = SimpleNamespace(context=AgentContext(), task_store=None, memory_store=None)
+    asyncio.run(cli.cli_loop(SimpleNamespace(send_stream=send_stream), agent))
+    [content] = delivered
+    assert isinstance(content, str) and original in content and "未上传" in content
+    out = capsys.readouterr().out
+    assert "未上传" in out and "Image not found" in out
 
 
 @pytest.mark.parametrize("blank_answers,recorded", [(1, "completed"), (2, "failed")])
@@ -42,7 +69,8 @@ def test_a_turn_fails_on_the_error_that_ends_it_and_not_on_being_asked_again(
         return NoServers()
 
     monkeypatch.setattr(cli, "initialize_mcp_tools", no_servers)
-    typed = iter(["Any news?"])
+    text = "  Any  news?   "
+    typed = iter([text])
 
     def at_the_prompt(_prompt=""):
         # One message, then the terminal closes.
@@ -63,6 +91,7 @@ def test_a_turn_fails_on_the_error_that_ends_it_and_not_on_being_asked_again(
     # The response that said nothing and the one asked for after it; a failed turn is not asked a third time.
     asked = [request for request in provider.requests if request["body"].get("stream")]
     assert len(asked) == 2
+    assert any(m["role"] == "user" and text in str(m["content"]) for m in asked[0]["body"]["messages"])
     assert ("Nothing new today." in capsys.readouterr().out) is (recorded == "completed")
 
 
@@ -203,6 +232,7 @@ def test_cli_resume_only_accepts_the_active_conversation_version(tmp_path):
     ctx.set_session(str(path))
     assert ctx.load() and ctx.branch_id == branch
     current = tasks.start_run("second", "second", session_id=ctx.session_scope)
+    simulate_backend_exit(tasks.path)
     tasks.recover_interrupted()
     agent = SimpleNamespace(context=ctx, task_store=tasks)
     resumed = asyncio.run(cli.handle_slash(f"/resume {current['id']}", agent))
@@ -211,3 +241,208 @@ def test_cli_resume_only_accepts_the_active_conversation_version(tmp_path):
     assert rejected is None
     assert tasks.get_task(main["id"])["status"] == "interrupted"
     assert tasks.get_task(current["id"])["status"] == "running"
+
+
+@pytest.mark.parametrize("keys,expected", [("once\r", "once"), ("onx\bce\n", "once"), ("on\x03", ""), ("on\x1a", "")])
+def test_classic_windows_approval_keys(monkeypatch, capsys, keys, expected):
+    import sys
+    from types import SimpleNamespace
+
+    stream = iter(keys)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(kbhit=lambda: True, getwch=lambda: next(stream)))
+    monkeypatch.setattr(cli, "os", SimpleNamespace(name="nt"))
+    assert asyncio.run(asyncio.wait_for(cli._read_approval_line(), 1)) == expected
+    if "\b" in keys:
+        assert "\b \b" in capsys.readouterr().out
+
+
+@pytest.fixture
+def classic(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    path = tmp_path / "sessions" / "shared.json"
+    monkeypatch.setattr(sessions, "SESSION_DIR", path.parent)
+    for key, value in {
+        "ASTRA_HOME": tmp_path / "state", "ASTRA_ENV_FILE": tmp_path / "missing",
+        "SANDBOX_WORKDIR": tmp_path, "SANDBOX_DOCKER": "false", "AGENT_SESSION": path.stem,
+        "AGENT_SESSION_DIR": path.parent, "AGENT_TASK_DB": tmp_path / "tasks.db",
+        "AGENT_SETTINGS_PATH": tmp_path / "settings.json", "AGENT_MEMORY_PATH": tmp_path / "memory.db",
+        "AGENT_SKILLS_PATH": tmp_path / "skills", "AGENT_LEARNING_PATH": tmp_path / "learning.db",
+    }.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.setattr(cli, "find_chrome", lambda: None)
+    monkeypatch.setattr(cli.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(cli, "register_local_computer_runtime", lambda *a, **kw: None)
+    monkeypatch.setattr(cli, "initialize_mcp_tools", AsyncMock(return_value=SimpleNamespace(close=AsyncMock())))
+    _create_conversation(path)
+
+    def launch(prompt):
+        monkeypatch.setattr(cli, "cli_loop", prompt)
+        config = LLMConfig(model="fixture", api_key="local", base_url="http://127.0.0.1:1/v1")
+        asyncio.run(cli._async_init(config, 1, str(tmp_path)))
+
+    return path, launch
+
+
+@pytest.mark.parametrize("same_session", [False, True])
+@pytest.mark.parametrize("minimal", [False, True])
+def test_classic_never_recovers_a_live_writers_tasks(classic, monkeypatch, same_session, minimal):
+    import subprocess
+    import sys
+
+    path, launch = classic
+    actual_loop = cli.cli_loop
+    owner = """from agent.ui.session_ownership import claim_session
+from agent.runtime.task_store import TaskStore
+import sys
+lease = claim_session(sys.argv[1])
+store = TaskStore()
+run_id = store.start_run('active', 'write', session_id='shared')['id']
+claim = store.claim_tool(run_id, 'write_file', {}, 'write')
+print(run_id, flush=True)
+sys.stdin.readline()
+store.finish_step(claim.step_id, output={'output': 'ok'})
+store.finish_run(run_id, 'completed')
+"""
+    if not same_session:
+        monkeypatch.setenv("AGENT_SESSION", "other")
+    owner_path = sessions.minimal_session_path(path.stem) if minimal else path
+    with subprocess.Popen([sys.executable, "-c", owner, str(owner_path)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as process:
+        try:
+            task_id = process.stdout.readline().strip()
+            assert task_id
+
+            async def prompt(bus, agent):
+                assert process.poll() is None
+                if minimal and not same_session:
+                    await cli.handle_slash("/session shared", agent)
+                if minimal:
+                    assert agent.context._session_lease.owns(path)
+                assert await cli.handle_slash(f"/resume {task_id}", agent) is None
+                task = agent.task_store.get_task(task_id)
+                assert (task["status"], task["resume_count"], task["steps"][0]["status"]) == ("running", 0, "running")
+                if same_session and not minimal:
+                    requests = []
+
+                    def load_image(*args, **kwargs):
+                        requests.append("image")
+                        raise ValueError("unexpected image input")
+
+                    async def send(*args, **kwargs):
+                        requests.append("turn")
+                        yield {"type": "done", "content": "ok"}
+
+                    typed = iter(["test", "/image draft.png", "/resume " + task_id, "exit"])
+                    monkeypatch.setattr(builtins, "input", lambda _: next(typed))
+                    monkeypatch.setattr(cli, "build_image_message_content", load_image)
+                    monkeypatch.setattr(bus, "send_stream", send)
+                    await actual_loop(bus, agent)
+                    assert requests == []
+                    assert [t["id"] for t in agent.task_store.list_tasks()] == [task_id]
+
+            launch(prompt)
+        finally:
+            process.communicate(input="complete\n", timeout=15)
+    assert process.returncode == 0
+    assert TaskStore().get_task(task_id)["status"] == "completed"
+
+
+def test_classic_recovers_only_the_open_branch_and_holds_the_lease(classic):
+    import subprocess
+    import sys
+
+    from agent.runtime.conversation_branches import ConversationBranches
+    from agent.runtime.session_store import SessionStore
+
+    path, launch = classic
+    branches = ConversationBranches(path)
+    source = branches.rewind_page("main")["prompts"][0]["source_ref"]
+    branch, rev = branches.create_prompt_fork(source, branch_id="main", expected_revision=0)
+    branches.select_head(branch, branch_id="main", expected_revision=rev)
+    tasks = TaskStore()
+    main = tasks.start_run("main", "original", session_id=path.stem)
+    active = tasks.start_run("fork", "retry", session_id=SessionStore(path).session_scope)
+    other = tasks.start_run("other", "switch", session_id="other")
+    simulate_backend_exit(tasks.path)
+    probe = """from agent.ui.session_ownership import claim_session, SessionLeaseUnavailable
+import sys
+try:
+    lease = claim_session(sys.argv[1])
+except SessionLeaseUnavailable:
+    print('busy')
+else:
+    print('free')
+"""
+
+    def status(session):
+        return subprocess.check_output([sys.executable, "-c", probe, str(session)], text=True).strip()
+
+    async def prompt(bus, agent):
+        assert tasks.get_task(main["id"])["status"] == "running"
+        assert tasks.get_task(active["id"])["status"] == "interrupted"
+        assert tasks.get_task(other["id"])["status"] == "running"
+        assert status(path) == "busy"
+        await cli.handle_slash("/session other", agent)
+        assert tasks.get_task(other["id"])["status"] == "interrupted"
+        assert status(path) == "free"
+        assert status(path.with_name("other.json")) == "busy"
+
+    launch(prompt)
+    assert status(path.with_name("other.json")) == "free"
+
+
+def test_classic_reset_saves_new_messages_separately_from_named_session(classic):
+    from agent.runtime.session_store import SessionStore
+
+    path, launch = classic
+    original = SessionStore(path).load(readonly=True)["messages"]
+
+    async def prompt(bus, agent):
+        await cli.handle_slash("/reset", agent)
+        assert not agent.context.messages
+        agent.context.add_user("new conversation")
+        agent.context.save()
+        assert SessionStore(path).load(readonly=True)["messages"] == original
+        assert agent.context.session_path != str(path)
+
+    launch(prompt)
+
+
+def test_classic_working_memory_follows_selected_branch_across_reset_and_reopen(classic):
+    from agent.runtime.conversation_branches import ConversationBranches
+    from agent.runtime.memory import MemoryStore
+    from agent.runtime.session_store import SessionStore
+
+    path, launch = classic
+    branches = ConversationBranches(path)
+    source = branches.rewind_page("main")["prompts"][0]["source_ref"]
+    branch, rev = branches.create_prompt_fork(source, branch_id="main", expected_revision=0)
+    branches.select_head(branch, branch_id="main", expected_revision=rev)
+    fork = SessionStore(path).session_scope
+    MemoryStore().update_working(path.stem, "turn_notes", "main")
+    MemoryStore().update_working(fork, "turn_notes", "fork")
+
+    def notes():
+        return [MemoryStore().get_working(key).get("turn_notes") for key in (path.stem, fork)]
+
+    async def prompt(bus, agent):
+        assert agent.context.session_scope == fork
+        event = await agent.tools.execute("memory", {"action": "working_update", "field": "turn_notes", "value": "tool"})
+        assert not event["error"]
+        assert notes() == ["main", "tool"]
+        await cli.handle_slash("/memory working turn_notes slash", agent)
+        assert notes() == ["main", "slash"]
+        await cli.handle_slash("/reset", agent)
+        assert notes() == ["main", None]
+
+    launch(prompt)
+    branches.select_head("main", branch_id=branch, expected_revision=branches.state(branch)["revision"])
+
+    async def main_prompt(bus, agent):
+        assert agent.context.session_scope == path.stem
+        await cli.handle_slash("/memory working turn_notes back", agent)
+
+    launch(main_prompt)
+    assert notes() == ["back", None]

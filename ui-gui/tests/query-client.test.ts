@@ -34,7 +34,7 @@ for line in sys.stdin:
         time.sleep(60)
     result = {"pid": os.getpid(), "calls": calls, "params": request["params"]}
     reply = {"id": request["id"], "ok": method != "error", "result": result, "error": "fixture failure"}
-    print(json.dumps(reply), flush=True)
+    print(json.dumps(reply, ensure_ascii=False), flush=True)
 `);
   return { dir, client: new QueryClient(dir, python, timeoutMs) };
 }
@@ -107,4 +107,15 @@ test("spawn failure rejects a query rather than causing an unhandled stream erro
   const client = new QueryClient(dir, join(dir, "missing-python"));
   try { await assert.rejects(client.query("history"), /ENOENT/); }
   finally { await client.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("Unicode line separators do not split history or force a worker restart", async () => {
+  const { dir, client } = await fixture();
+  try {
+    const before = await client.query("history");
+    const content = "before\u2028中文\u2029after 😀";
+    const response = await client.query("history", { content });
+    assert.equal(response.params.content, content);
+    assert.equal((await client.query("history")).pid, before.pid);
+  } finally { await client.close(); await rm(dir, { recursive: true, force: true }); }
 });

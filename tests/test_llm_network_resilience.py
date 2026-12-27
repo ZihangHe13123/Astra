@@ -2,6 +2,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import agent.runtime.llm as llm_module
@@ -135,10 +136,15 @@ def test_empty_heartbeats_do_not_reset_progress_deadline(chunk, provider_read_cl
     assert stream.closed
 
 
-@pytest.mark.parametrize("kind", ["text", "reasoning", "tool"])
+@pytest.mark.parametrize("kind", ["text", "reasoning", "reasoning_alias", "reasoning_details", "tool"])
 def test_meaningful_progress_allows_stream_longer_than_idle_limit(kind, provider_read_clock):
     chunk = {"text": content_chunk("text"), "reasoning": reasoning_chunk("think"),
-             "tool": tool_call_chunk()}[kind]
+             "tool": tool_call_chunk()}.get(kind, content_chunk(None))
+    if kind == "reasoning_alias":
+        chunk.choices[0].delta.reasoning = "think"
+    elif kind == "reasoning_details":
+        chunk.choices[0].delta.reasoning_details = [{"type": "reasoning.text", "text": "think"}]
+
     class Progress(SequenceStream):
         closed = False
 
@@ -159,7 +165,9 @@ def test_meaningful_progress_allows_stream_longer_than_idle_limit(kind, provider
     assert provider_read_clock.now > provider.config.idle_timeout
     assert events[-1]["type"] == ("tool_calls" if kind == "tool" else "done")
     assert events[-1]["content"] == ("text" * 12 + "answer" if kind == "text" else "answer")
-    assert events[-1]["reasoning_content"] == ("think" * 12 if kind == "reasoning" else "")
+    expected = "think" * 12 if kind.startswith("reasoning") else ""
+    assert events[-1]["reasoning_content"] == expected
+    assert "".join(e["content"] for e in events if e["type"] == "reasoning") == expected
     if kind == "tool":
         assert events[-1]["calls"][0]["arguments"] == "{" * 12
     assert len(created) == 1
@@ -299,6 +307,53 @@ def test_stream_never_retries_after_any_observable_delta(
     assert len(created) == 1
 
 
+@pytest.mark.parametrize("phase", ["read", "close"])
+@pytest.mark.parametrize("kind", ["text", "tools", "usage", "length", "refused"])
+def test_transport_reset_after_terminal_keeps_the_original_outcome(phase, kind):
+    closed = []
+
+    class ResetStream(SequenceStream):
+        async def aclose(self):
+            closed.append(True)
+            if phase == "close":
+                raise ConnectionResetError("late reset")
+
+    terminal = {"tools": "tool_calls", "length": "length", "refused": "content_filter"}.get(kind, "stop")
+    items = [content_chunk("answer", terminal)]
+    if kind == "tools":
+        items[0] = tool_call_chunk()
+        items[0].choices[0].delta.tool_calls[0].function.arguments = "{}"
+        items[0].choices[0].finish_reason = terminal
+    if kind == "usage":
+        items.append(usage_chunk())
+    if phase == "read":
+        items.append(httpx.RemoteProtocolError("late reset"))
+    provider, created = provider_with_streams([ResetStream(items)])
+    if kind in {"length", "refused"}:
+        code = "response_truncated" if kind == "length" else "incomplete_response"
+        with pytest.raises(llm_module.LLMResponseError, match=code):
+            run(collect(provider.chat_stream([])))
+    else:
+        events = run(collect(provider.chat_stream([])))
+        if kind == "tools":
+            assert events[-1]["type"] == "tool_calls"
+            assert events[-1]["calls"] == [{"id": "call-1", "name": "execute_shell", "arguments": "{}"}]
+        else:
+            assert events[-1]["type"] == "done" and events[-1]["content"] == "answer"
+            assert [e["content"] for e in events if e["type"] == "chunk"] == ["answer"]
+        if kind == "usage":
+            assert events[-1]["usage"]["prompt_tokens"] == 1
+    assert len(created) == len(closed) == 1
+
+
+@pytest.mark.parametrize("fault", [asyncio.CancelledError, ValueError, httpx.DecodingError, httpx.TooManyRedirects])
+def test_terminal_does_not_hide_cancellation_or_decoding_errors(fault):
+    provider, created = provider_with_streams([SequenceStream([content_chunk("answer", "stop"), fault("fixture")])])
+    with pytest.raises(fault):
+        run(collect(provider.chat_stream([])))
+    assert len(created) == 1
+
+
 def test_usage_only_chunk_does_not_block_safe_retry(monkeypatch):
     monkeypatch.setattr(
         llm_module,
@@ -383,6 +438,40 @@ def test_chat_limited_shares_deadline_with_thinking_compatibility_fallback(
     assert first_budget.deadline is not None
     assert fallback_budget.deadline == first_budget.deadline
     assert first_budget.max_attempts == fallback_budget.max_attempts == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 408, 409, 425, 429, 500, 503])
+def test_retry_count_and_original_error_for_http_status(monkeypatch, caplog, status):
+    import httpx
+    import openai
+
+    monkeypatch.setattr(llm_module, "_retry_backoff_seconds", lambda _attempt: 0)
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=2)
+    errors = []
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            status, json={"error": {"message": "SENSITIVE_SENTINEL"}}, request=request))
+        async with openai.AsyncOpenAI(api_key="fixture", base_url="http://127.0.0.1:9/v1",
+                                      http_client=httpx.AsyncClient(transport=transport), max_retries=0) as sdk:
+            async def request():
+                try:
+                    return await sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
+                except openai.APIStatusError as exc:
+                    errors.append(exc)
+                    raise
+
+            with pytest.raises(openai.APIStatusError) as caught:
+                await provider._with_retry(request)
+            assert caught.value is errors[-1]
+
+    run(scenario())
+    attempts = 3 if status in {408, 409, 425, 429, 500, 503} else 1
+    assert len(errors) == attempts
+    [line] = [r.getMessage() for r in caplog.records if r.name == llm_module.__name__ and r.levelname == "ERROR"]
+    assert "llm request failed" in line and f"status={status}" in line and f"attempt={attempts}" in line
+    assert "SENSITIVE_SENTINEL" not in caplog.text
 
 
 def test_retry_backoff_cannot_reset_overall_deadline(monkeypatch):
@@ -695,3 +784,93 @@ def test_completion_kwargs_omits_temperature_for_provider_default():
         generation_overrides={"temperature": 0.9},
     )
     assert kwargs["temperature"] == 0.9
+
+
+@pytest.mark.parametrize(("header", "expected"), [("20", 20), ("bad", 1), ("-2", 1), ("30", 30)])
+def test_openai_backoff_uses_the_servers_delay_within_the_limit(monkeypatch, header, expected):
+    import httpx
+    import openai
+
+    delays = []
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=1)
+
+    async def backoff(self, delay):
+        delays.append(delay)
+
+    async def request():
+        if not delays:
+            response = httpx.Response(429, headers={"Retry-After": header},
+                                      request=httpx.Request("POST", "https://example.invalid/"))
+            raise openai.RateLimitError("fixture", response=response, body=None)
+        return "done"
+
+    monkeypatch.setattr(llm_module._RequestBudget, "backoff", backoff)
+    assert run(provider._with_retry(request)) == "done"
+    assert delays == [expected]
+
+
+def test_long_retry_after_stops_instead_of_sending_early(monkeypatch):
+    import httpx
+    import openai
+
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=2)
+    attempts = []
+
+    async def request():
+        attempts.append(1)
+        response = httpx.Response(429, headers={"retry-after": "120"},
+                                  request=httpx.Request("POST", "https://example.invalid"))
+        raise openai.RateLimitError("private-fixture", response=response, body=None)
+
+    async def no_sleep(*_):
+        pytest.fail("an early retry was scheduled")
+
+    monkeypatch.setattr(llm_module._RequestBudget, "backoff", no_sleep)
+    with pytest.raises(llm_module.LLMResponseError) as error:
+        run(provider._with_retry(request))
+    assert len(attempts) == 1
+    assert error.value.public_code == "retry_after_too_long"
+    assert "120 秒" in error.value.public_message and "private-fixture" not in error.value.public_message
+
+
+def test_retry_after_date_or_expired_hint(monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(llm_module, "time", SimpleNamespace(time=lambda: 100))
+    response = httpx.Response(503, headers={"Retry-After": "Thu, 01 Jan 1970 00:02:00 GMT"})
+    assert llm_module._retry_after_seconds(response, 2) == 20
+    response.headers["Retry-After"] = "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert llm_module._retry_after_seconds(response, 2) == 2
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"reasoning": "one"}, "one"),
+    ({"reasoning_content": "one", "reasoning": "two",
+      "reasoning_details": [{"type": "reasoning.text", "text": "three"}]}, "one"),
+    ({"reasoning_content": "", "reasoning": "two",
+      "reasoning_details": [{"type": "reasoning.text", "text": "three"}]}, "two"),
+    ({"reasoning_details": [{"type": "reasoning.text", "text": "a"},
+                            SimpleNamespace(type="reasoning.summary", summary="b"),
+                            {"type": "reasoning.encrypted", "data": "opaque", "text": "hidden"}]}, "ab"),
+    ({"reasoning": {"hidden": True}, "reasoning_details": [
+        None, "raw", {"text": "private"}, {"type": "reasoning.text", "text": [1]}]}, ""),
+])
+def test_reasoning_aliases_agree_for_stream_and_completion_without_duplicates(fields, expected):
+    packet = content_chunk("answer", "stop")
+    delta = packet.choices[0].delta
+    vars(delta).update(fields)
+    llm, _ = provider_with_streams([SequenceStream([packet])])
+    events = run(collect(llm.chat_stream([])))
+    assert events[-1]["content"] == "answer"
+    assert "".join(e["content"] for e in events if e["type"] == "reasoning") == expected
+    assert events[-1]["reasoning_content"] == expected
+
+    async def complete(kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(message=delta, finish_reason="stop")])
+
+    llm._create_completion = complete
+    response = run(llm.chat([]))
+    assert response["reasoning_content"] == expected
+    assert response["content"] == "answer"

@@ -200,10 +200,8 @@ def test_background_jobs_read_without_a_prompt_and_never_write(tmp_path):
     assert len(helper.requests) == 1 and asked == []
 
 
-def test_calendar_words_bring_the_tool_and_reading_it_guards_memory(tmp_path):
+def test_reading_the_calendar_guards_memory(tmp_path):
     registry, _ = tool(Helper(tmp_path, {}))
-    for text in ("明天有什么日程", "what's on my calendar this week?", "帮我加个提醒事项", "周五下午开会吗"):
-        assert "calendar" in registry.select_groups(text), text
     messages = [{"role": "user", "content": "看看今天的日程"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": {"name": "calendar",
                                                                                          "arguments": "{}"}}]}]

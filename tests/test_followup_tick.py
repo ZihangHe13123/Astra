@@ -131,7 +131,8 @@ def test_one_failure_rolls_back_only_its_item(store, monkeypatch, caplog, resear
     with caplog.at_level(logging.WARNING):
         fire(store)
     assert store.item(bad) == before
-    assert store.item(expired)["closed_reason"] == "expired"
+    # A question nobody could look into is not reported as "no news".
+    assert store.item(expired)["closed_reason"] == ("unchecked" if research else "expired")
     assert store.item(settled)["state"] == ("open" if research else "mentioned")
     assert store.item(fresh)["state"] == "firing"
     warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
@@ -179,7 +180,7 @@ def test_expiry_label_depends_on_any_previous_news(store, deferred):
     fire(store)
     rows = [store.item(ident) for ident in ids]
     assert [(r["state"], r["closed_reason"], item_view(r)["closed_reason"]) for r in rows] == [
-        ("closed", "expired", "没查到新消息"), ("closed", "done", "已查到")]
+        ("closed", "unchecked", "没查成"), ("closed", "done", "已查到")]
     assert not store.jobs.jobs()
 
 

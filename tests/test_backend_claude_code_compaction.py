@@ -52,24 +52,16 @@ None.
 ## Critical Context
 The notes were filler text."""
 
-TURN_SUMMARY = """## Original Request
-Read the files.
-
-## Early Progress
-PROGRESS-5512: the first files were read.
-
-## Context for Retained Suffix
-Keep reading."""
-
 # A CLI that keeps what each request gave it and reports about as many prompt tokens as that, as the
-# real one does. Asked for a summary it writes one; asked to read the files it calls read_file for
-# the next one, a call a request (the real one stops at its calls too), until all are read.
+# real one does. Asked for a summary it writes one, whether that is asked after the conversation itself
+# or from a transcript; asked to read the files it calls read_file for the next one, a call a request
+# (the real one stops at its calls too), until all are read.
 RECORDING_CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}))
     sys.exit(0)
-LOG, SUMMARY, TURN_SUMMARY, WORK = %r, %r, %r, %r
+LOG, SUMMARY, WORK = %r, %r, %r
 arguments = sys.argv[1:]
 with open(arguments[arguments.index("--system-prompt-file") + 1], encoding="utf-8") as file:
     system = file.read()
@@ -95,8 +87,9 @@ usage = {"input_tokens": given // 4, "output_tokens": 5}
 asked = json.dumps(turns[-1][1])
 # Which file is next is kept outside the conversation: a compaction takes the earlier calls out of it.
 read = int(open(LOG + ".read").read()) if os.path.exists(LOG + ".read") else 0
-if "TURNS TO SUMMARIZE:" in asked or "TURN PREFIX:" in asked:
-    answer = SUMMARY if "TURNS TO SUMMARIZE:" in asked else TURN_SUMMARY
+# First: a summary asked for between two calls ends with a tool result too, and is not a turn to go on with.
+if any(words in asked for words in ("[Context checkpoint request", "TURNS TO SUMMARIZE:", "TURN PREFIX:")):
+    answer = SUMMARY
 elif "--mcp-config" in arguments and ("Read the files" in asked or "tool_result" in asked) and os.path.exists(
         os.path.join(WORK, "file-%%d.txt" %% read)):
     with open(LOG + ".read", "w") as file:
@@ -137,7 +130,7 @@ def recording(tmp_path):
     """A backend on the recording CLI: the process, its events, `turn(text)` to have a message
     answered, and `requests()` for what each CLI process was given, in order."""
     log = tmp_path / "requests.jsonl"
-    cli = RECORDING_CLAUDE % (str(log), SUMMARY, TURN_SUMMARY, str(workspace(tmp_path)))
+    cli = RECORDING_CLAUDE % (str(log), SUMMARY, str(workspace(tmp_path)))
     proc, _, seen, wait_for = backend(tmp_path, cli)
 
     def turn(text: str) -> dict:
@@ -152,6 +145,11 @@ def recording(tmp_path):
     return proc, seen, turn, requests
 
 
+def opening_cost(seen: list[dict]) -> int:
+    """Reserve the backend's initial system and tool budget in the synthetic notes."""
+    return next(event["context_used"] for event in seen if event["type"] == "model_info")
+
+
 def note(name: str, tokens: int) -> str:
     """A message of about that many tokens: plain words, four characters to a token."""
     return f"{name} " + "lorem ipsum dolor sit amet " * (tokens * 4 // 27)
@@ -160,6 +158,17 @@ def note(name: str, tokens: int) -> str:
 def said(turn: list) -> str:
     """The text of one turn the CLI was given."""
     return "\n".join(block.get("text", "") for block in turn[1])
+
+
+def summary_asked(request: dict) -> str:
+    """The summary a request asks for, if any: a "checkpoint" after the conversation itself, one from
+    a "transcript" of it, or one of the start of the "turn" going on, which is a transcript too."""
+    asked = said(request["turns"][-1])
+    for words, kind in (("[Context checkpoint request", "checkpoint"), ("TURNS TO SUMMARIZE:", "transcript"),
+                        ("TURN PREFIX:", "turn")):
+        if words in asked:
+            return kind
+    return ""
 
 
 def compaction(seen: list[dict], *, past: int = 150_000) -> dict:
@@ -212,7 +221,8 @@ def test_a_conversation_past_150k_is_summarized_through_the_cli_and_goes_on(tmp_
     proc, seen, turn, requests = recording(tmp_path)
     try:
         turn(note("NOTE-ONE", 45_000))
-        turn(note("NOTE-TWO", 80_000))
+        second_note = note("NOTE-TWO", 80_000 - opening_cost(seen))
+        turn(second_note)
         assert not [event for event in seen if event.get("type") == "context_compaction"], "about 128k is under the limit"
         answered = turn(note("NOTE-THREE", 45_000))
         turn("and now?")
@@ -225,14 +235,14 @@ def test_a_conversation_past_150k_is_summarized_through_the_cli_and_goes_on(tmp_
 
     first, second, summary, compacted, after = requests()
     assert [len(request["turns"]) for request in (first, second)] == [1, 3]
-    # The conversation thinks as hard as it is set to. The summary is asked for with thinking off, and
-    # the CLI's nearest thing to that is its lowest effort.
-    assert [request["effort"] for request in (first, second, compacted, after)] == ["high"] * 4
-    assert summary["effort"] == "low"
-    # The summary is asked for in a request of its own: one turn, no tools, the earlier notes cut short.
-    assert summary["tools"] is False and len(summary["turns"]) == 1
-    asked = said(summary["turns"][0])
-    assert "NOTE-ONE" in asked and "NOTE-TWO" in asked and "NOTE-THREE" not in asked and len(asked) < 10_000
+    # The summary is asked for after the conversation itself, past the line as it is: the last request
+    # word for word, with its tools and the effort the conversation is set to, so that the CLI reads it
+    # from its cache, then what came since. No note is cut short.
+    assert [summary_asked(request) for request in requests()] == ["", "", "checkpoint", "", ""]
+    assert all(request["tools"] and request["effort"] == "high" for request in requests())
+    assert repeats(second, summary) and [role for role, _ in summary["turns"]] == ["user", "assistant"] * 2 + ["user"]
+    for index, whole in ((0, note("NOTE-ONE", 45_000)), (2, second_note), (4, note("NOTE-THREE", 45_000))):
+        assert whole in said(summary["turns"][index])
     # The request that answers the third note: the summary where the first two were, the third whole.
     assert compacted["tools"] is True and [role for role, _ in compacted["turns"]] == ["user", "assistant", "user"]
     assert "CHECKPOINT-7391" in said(compacted["turns"][1])
@@ -245,10 +255,10 @@ def test_a_conversation_past_150k_is_summarized_through_the_cli_and_goes_on(tmp_
 
 def test_a_tool_loop_that_passes_150k_is_summarized_between_two_calls_and_finishes(tmp_path):
     """A turn of many tool calls is where a desktop conversation grows fastest, so the limit is
-    reached between two calls. The earlier turns hold 125k tokens a summary takes off, well over a
-    quarter of the line, so the history is rewritten there rather than carried a third further: the
-    earlier turns and the start of this one are summarized in two requests, and the calls kept with
-    their results are still pairs the CLI accepts."""
+    reached between two calls. The earlier turns take about 117k tokens including the system and
+    tools. Summarizing the notes saves well over a quarter of the line. One summary, asked for
+    after the conversation itself, covers the earlier turns and the start of this one, and the
+    calls kept with their results are still pairs the CLI accepts."""
     files = 18
     for index in range(files):
         (workspace(tmp_path) / f"file-{index}.txt").write_text(
@@ -256,7 +266,8 @@ def test_a_tool_loop_that_passes_150k_is_summarized_between_two_calls_and_finish
     proc, seen, turn, requests = recording(tmp_path)
     try:
         turn(note("NOTE-ONE", 45_000))
-        turn(note("NOTE-TWO", 80_000))
+        second_note = note("NOTE-TWO", 72_000 - opening_cost(seen))
+        turn(second_note)
         before = len(requests())
         turn("Read the files, one after another.")
     finally:
@@ -270,32 +281,35 @@ def test_a_tool_loop_that_passes_150k_is_summarized_between_two_calls_and_finish
     assert "".join(event["content"] for event in seen if event.get("type") == "chunk") == "pong" * 3
 
     loop = requests()[before:]
-    plain = [index for index, request in enumerate(loop) if not request["tools"]]
-    assert len(plain) == 2 and plain[1] == plain[0] + 1 and 0 < plain[0] < len(loop) - 3, "between two calls"
-    # Two summaries stand between the person and the rest of the turn, so neither thinks at length.
-    assert [request["effort"] for request in loop] == [
-        "low" if index in plain else "high" for index in range(len(loop))]
-    earlier, start = (said(loop[index]["turns"][0]) for index in plain)
-    assert "TURNS TO SUMMARIZE:" in earlier and "NOTE-ONE" in earlier and "NOTE-TWO" in earlier
-    assert "TURN PREFIX:" in start and "Read the files, one after another." in start and "NOTE-" not in start
-    # The request after them: both summaries, the person's request in their own words, and then
+    summaries = [index for index, request in enumerate(loop) if summary_asked(request)]
+    assert len(summaries) == 1 and 0 < summaries[0] < len(loop) - 2, "between two calls"
+    asked = loop[summaries[0]]
+    # The request before it word for word, both notes and this turn's first result whole, then the call
+    # just made. No transcript is written, so nothing is read past the cache or cut short.
+    assert summary_asked(asked) == "checkpoint" and repeats(loop[summaries[0] - 1], asked)
+    assert note("NOTE-ONE", 45_000) in said(asked["turns"][0]) and second_note in said(asked["turns"][2])
+    assert "00-0229 lorem" in json.dumps(asked["turns"])
+    assert asked["turns"][-1][1][0]["tool_use_id"] == f"toolu_{summaries[0] - 1}"
+    assert "earlier work on the latest user request" in said(asked["turns"][-1])
+    assert all(request["tools"] and request["effort"] == "high" for request in loop)
+    # The request after it: the summary, the person's request in their own words, and then
     # only calls that still have their results, down to the one the model is now answering.
-    compacted = loop[plain[1] + 1]["turns"]
+    compacted = loop[summaries[0] + 1]["turns"]
     opening = said(compacted[0])
-    assert compacted[0][0] == "user" and "CHECKPOINT-7391" in opening and "PROGRESS-5512" in opening
+    assert compacted[0][0] == "user" and "CHECKPOINT-7391" in opening
     assert opening.rstrip().endswith("Read the files, one after another.")
     assert not any("NOTE-ONE" in json.dumps(blocks) or "NOTE-TWO" in json.dumps(blocks) for _, blocks in compacted)
     kept = compacted[1:]
     assert len(kept) >= 6 and [role for role, _ in kept] == ["assistant", "user"] * (len(kept) // 2)
     for (_, calls), (_, answers) in zip(kept[::2], kept[1::2]):
         assert [block["id"] for block in calls] == [block["tool_use_id"] for block in answers if block["type"] == "tool_result"]
-    assert kept[-1][1][0]["tool_use_id"] == f"toolu_{plain[0] - 1}", "the call made just before the summaries"
+    assert kept[-1][1][0]["tool_use_id"] == f"toolu_{summaries[0] - 1}", "the call made just before the summary"
 
 
-# The person's own request of about 130k tokens opens the turn: it is kept word for word, so there is
-# little a summary could take off when the turn reaches 150k (an hour-old conversation's fixed part,
-# its system prompt and tool definitions, behaves the same way).
-BIG_REQUEST = "Read the files, one after another. " + note("CONTEXT", 130_000)
+def big_request(seen: list[dict]) -> str:
+    # About 130k including the fixed system and tools. This part is kept word
+    # for word, so a summary has little to take off when the turn reaches 150k.
+    return "Read the files, one after another. " + note("CONTEXT", 130_000 - opening_cost(seen))
 
 
 def test_a_tool_loop_with_little_to_summarize_goes_on_past_150k_and_is_compacted_once(tmp_path):
@@ -308,7 +322,7 @@ def test_a_tool_loop_with_little_to_summarize_goes_on_past_150k_and_is_compacted
     try:
         turn(note("NOTE-ONE", 2_000))
         before = len(requests())
-        turn(BIG_REQUEST)
+        turn(big_request(seen))
     finally:
         _stop_protocol_backend(proc)
 
@@ -320,37 +334,41 @@ def test_a_tool_loop_with_little_to_summarize_goes_on_past_150k_and_is_compacted
     results = [event for event in seen if event.get("type") == "tool_result"]
     assert [event["call_id"] for event in results] == [f"toolu_{index}" for index in range(30)]
     loop = requests()[before:]
-    plain = [index for index, request in enumerate(loop) if not request["tools"]]
-    assert plain and plain == list(range(plain[0], plain[0] + len(plain))), "summaries together, between two calls"
-    # The turn crossed 150k after about six files; up to the summaries every request repeated the
-    # one before it.
-    assert plain[0] > 14, "well past the line"
-    assert all(repeats(earlier, later) for earlier, later in zip(loop[:plain[0] - 1], loop[1:plain[0]]))
-    after = loop[plain[-1] + 1:]
+    summaries = [index for index, request in enumerate(loop) if summary_asked(request)]
+    assert [summary_asked(loop[index]) for index in summaries] == ["checkpoint"]
+    assert all(request["tools"] for request in loop)
+    # The turn crossed 150k after about six files; up to the summary asked for after the conversation
+    # itself, that one included, every request repeated the one before it.
+    assert summaries[0] > 14, "well past the line"
+    assert all(repeats(earlier, later) for earlier, later in zip(loop[:summaries[0]], loop[1:summaries[0] + 1]))
+    after = loop[summaries[-1] + 1:]
     assert all(repeats(earlier, later) for earlier, later in zip(after, after[1:]))
 
 
 def test_a_tool_loop_that_ends_past_150k_with_little_to_summarize_is_compacted_when_the_next_turn_begins(tmp_path):
     """Past the line with little to take off, the turn ends as it went: every request repeats the one
-    before it. The next turn's first request compacts at the line, once, before it is sent."""
+    before it. The next turn's first request compacts at the line, once, before it is sent: the
+    summary's request repeats the turn's last one too."""
     files_to_read(tmp_path, 12)
     proc, seen, turn, requests = recording(tmp_path)
     try:
         turn(note("NOTE-ONE", 2_000))
         before = len(requests())
-        turn(BIG_REQUEST)
+        turn(big_request(seen))
         loop = requests()[before:]
         assert not [event for event in seen if event.get("type") == "context_compaction"]
         turn("and now?")
     finally:
         _stop_protocol_backend(proc)
 
-    assert len(loop) == 13 and all(request["tools"] for request in loop)
+    assert len(loop) == 13 and not any(summary_asked(request) for request in loop)
+    assert all(request["tools"] for request in loop)
     assert all(repeats(earlier, later) for earlier, later in zip(loop, loop[1:]))
     compaction(seen)
-    rest = requests()[before + len(loop):]
-    assert not rest[0]["tools"] and rest[-1]["tools"] and "and now?" in said(rest[-1]["turns"][-1])
-    assert "CHECKPOINT-7391" in said(rest[-1]["turns"][0])
+    summary, answered = requests()[before + len(loop):]
+    assert summary_asked(summary) == "checkpoint" and summary["tools"] and repeats(loop[-1], summary)
+    assert not summary_asked(answered) and answered["tools"] and "and now?" in said(answered["turns"][-1])
+    assert "CHECKPOINT-7391" in said(answered["turns"][0])
 
 
 def test_a_long_tool_loop_whose_own_calls_are_worth_summarizing_is_compacted_at_150k(tmp_path):
@@ -368,6 +386,7 @@ def test_a_long_tool_loop_whose_own_calls_are_worth_summarizing_is_compacted_at_
     first = [event for event in seen if event.get("type") == "context_compaction"][:2]
     assert [event["status"] for event in first] == ["started", "completed"]
     assert first[1]["method"] == "summary" and 150_000 <= first[1]["tokens_before"] < 160_000
-    loop = requests()[before:]
-    plain = [index for index, request in enumerate(loop) if not request["tools"]]
-    assert plain and "TURN PREFIX:" in said(loop[plain[-1]]["turns"][0])
+    results = [event for event in seen if event.get("type") == "tool_result"]
+    assert [event["call_id"] for event in results] == [f"toolu_{index}" for index in range(30)]
+    asked = [kind for kind in map(summary_asked, requests()[before:]) if kind]
+    assert asked and set(asked) == {"checkpoint"}, "each is asked for after the conversation itself"

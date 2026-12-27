@@ -61,7 +61,9 @@ def apply_retrieval_overrides(
 
 def resolve_retrieval_config(plan: QueryPlan | None, environ: Mapping[str, str]) -> RetrievalConfig:
     """Apply explicit overrides to the tier selected by the request's plan."""
-    defaults = _TIME_ANCHORED if plan is not None and plan.include_recent else _DEFAULT
+    # A topic next to a date is as relevant as it is without the date; the window only orders.
+    anchored = plan is not None and plan.include_recent and not plan.dated_topic
+    defaults = _TIME_ANCHORED if anchored else _DEFAULT
     return apply_retrieval_overrides(defaults, environ)
 
 

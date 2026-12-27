@@ -14,6 +14,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path, PurePosixPath
 
+from agent.sandbox.base import foreground_time_limit
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.capabilities import capabilities_of
 from agent.sandbox.native import NativeSandbox, bind_native_inventory
@@ -25,6 +26,7 @@ from ..native_network import NETWORK_SCHEMA, NetworkPermit, origin_of
 from ..mounted_execution import network_permission
 from agent.sandbox.local import LocalSandbox
 from agent.sandbox.router import SandboxRouter
+from agent.sandbox.wsl import wsl_distribution
 from .. import host_execution
 from ..self_protection import HostProcessGuard
 from ..hook_config import install_project_hooks
@@ -34,7 +36,7 @@ from ..shell_preflight import IncompleteShellScan, assess_shell
 from ..shell_scripts import ScriptWorkspace
 from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult
-from ..execution_limits import COMMAND_FOREGROUND_MAX_MS, POLL_MAX_MS, validate_wait_ms
+from ..execution_limits import COMMAND_FOREGROUND_MAX_MS, POLL_MAX_MS, goal_command_limit, validate_wait_ms
 
 from .approval import ScopedApprovalStore
 from .consequence import LABELS as CONSEQUENCE_LABELS
@@ -178,7 +180,7 @@ def register_code_tools(
             # An unavailable saved selection must still allow status and an explicit switch.
             pass
     host_approvals = ScopedApprovalStore(
-        enabled=lambda: registry.approval_handler is not None,
+        enabled=lambda: registry.approval_handler is not None or registry.interactive_guard_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
 
@@ -236,7 +238,7 @@ def register_code_tools(
             normal = permission_check(args)
             category = (normal or {}).get("consequential")
             if not category and not python:
-                category = command_category(_compound_commands(source) or [source])
+                category = command_category([source])
             where = "Native 沙箱" if caps.direct_workspace else ("宿主机" if host else "容器")
             operation = (normal or {}).get("approval_summary") or (
                 f"运行 {len(source)} 字符的 Python 程序" if python
@@ -486,15 +488,28 @@ def register_code_tools(
             return request
         return check
 
+    def _host_directory(args: dict) -> str:
+        # The inspected execution owns the cwd. A persistent shell can have
+        # changed it since launch, and a router may have another backend selected.
+        plan = getattr(args, "host_execution", None)
+        if plan is not None:
+            return plan.context.directory or ""
+        active = getattr(sandbox, "current", sandbox)
+        return str(Path(getattr(active, "workdir", ".")).resolve())
+
+    def _directory_key(directory: str) -> str:
+        return hashlib.sha256(os.fsencode(directory)).hexdigest()
+
     def _python_permission_check(args: dict):
         if current_capabilities().isolates_host_os:
             return network_permission(args)
         code = str(args.get("code") or "")
+        directory = _host_directory(args)
         return host_approvals.request(
-            scope=f"host-execution:python:{hashlib.sha256(code.encode('utf-8')).hexdigest()}",
+            scope=f"host-execution:python:{_directory_key(directory)}:{hashlib.sha256(code.encode('utf-8')).hexdigest()}",
             kind="host_execution",
             operation="在受保护主机上执行 Python",
-            target=str(Path(getattr(sandbox, "workdir", ".")).resolve()),
+            target=directory,
             reason="Python 将在宿主机（而非隔离的 Docker 沙箱）中运行",
             detail=f"代码长度：{len(code)} 字符。",
             approval_title="在受保护主机上运行 Python",
@@ -507,8 +522,10 @@ def register_code_tools(
             },
         )
 
-    def _shell_session_scope(command: str, environment: str) -> tuple[str, str] | None:
+    def _shell_session_scope(command: str, environment: str, directory: str) -> tuple[str, str] | None:
         """Return a conservative Codex-style session prefix for dev commands."""
+        if not directory:
+            return None
         # Any shell control operator disables prefix reuse. This intentionally
         # errs on the side of another exact-command prompt, including when a
         # separator appears inside quoting that this small scanner does not
@@ -532,7 +549,7 @@ def register_code_tools(
             elif len(tokens) >= 2:
                 script = Path(tokens[1])
                 if not script.is_absolute():
-                    script = Path(getattr(sandbox, "workdir", ".")) / script
+                    script = Path(directory) / script
                 resolved_script: Path | None = None
                 try:
                     resolved_script = script.resolve()
@@ -564,9 +581,8 @@ def register_code_tools(
             return None
         if not label:
             label = " ".join(prefix)
-        workspace_key = str(Path(getattr(sandbox, "workdir", ".")).resolve())
         digest = hashlib.sha256(
-            f"{workspace_key}\0{environment}\0{label}".encode("utf-8")
+            f"{directory}\0{environment}\0{label}".encode("utf-8")
         ).hexdigest()
         return f"host-execution:shell-prefix:{environment}:{digest}", label
 
@@ -619,32 +635,31 @@ def register_code_tools(
         if (not force_host or isinstance(getattr(sandbox, "current", sandbox), NativeSandbox)) and current_capabilities().isolates_host_os:
             return network_permission(args)
         command = str(args.get("command") or "")
-        environment = str(args.get("environment") or "auto")
-        session_scope = _shell_session_scope(command, environment)
-        # Delegated Workers are already constrained to the shared workspace.
-        # Auto-run only conservative test/build prefixes; arbitrary host
-        # commands and execute_python still cross the normal approval boundary.
-        if (
-            args.get("__execution_origin") == "delegate:worker"
-            and session_scope is not None
-        ):
-            return None
-        parts_for_category = _compound_commands(command) or [command]
-        category = command_category(parts_for_category)
+        environment = _persistent_bash_environment() if force_host else str(args.get("environment") or "auto")
+        directory = _host_directory(args)
+        session_scope = _shell_session_scope(command, environment, directory)
+        inspection = getattr(args, "host_execution", None)
+        tree = inspection.shell.tree if inspection and inspection.shell else None
+        category = command_category([command], tree=tree)
+        if category == "unknown":
+            raise ToolPreparationError(ToolFailure("shell_hardline_incomplete",
+                                                   "Cannot classify this shell command safely.", False))
+        approvals = host_approvals
         if category:
-            # Deleting, pushing, publishing: asked per command, and no prefix grant covers it.
+            # No previous exact or prefix grant covers a one-call decision.
             session_scope = None
+            approvals = ScopedApprovalStore(enabled=host_approvals.enabled)
         command_digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
-        exact_scope = f"host-execution:shell:{environment}:{command_digest}"
-        if exact_scope in host_approvals.approved_scopes or (
+        exact_scope = f"host-execution:shell:{environment}:{_directory_key(directory)}:{command_digest}"
+        if exact_scope in approvals.approved_scopes or (
             session_scope is not None
-            and session_scope[0] in host_approvals.approved_scopes
+            and session_scope[0] in approvals.approved_scopes
         ):
             return None
         parts = _compound_commands(command)
         language = _shell_approval_language(command, environment, parts, session_scope)
         command_preview = _bounded_command_preview(command)
-        request = host_approvals.request(
+        request = approvals.request(
             scope=exact_scope,
             kind="host_execution",
             operation="在受保护主机上执行 shell 命令",
@@ -652,7 +667,7 @@ def register_code_tools(
             reason="该命令将在宿主机（而非隔离的 Docker 沙箱）中运行",
             detail=(
                 f"精确命令范围；环境：{environment}；工作目录："
-                f"{Path(getattr(sandbox, 'workdir', '.')).resolve()}"
+                f"{directory or '未知，仅限本次'}"
             ),
             **language,
             arguments={
@@ -661,6 +676,10 @@ def register_code_tools(
                 "background": str(bool(args.get("background", False))).lower(),
             },
         )
+        if request is not None:
+            request["approval_workdir"] = directory
+            if not directory:
+                request["human_only"] = True
         if request is not None and len(parts) > 1:
             # The frontend can show exactly which independent operations are
             # covered by this prompt. Session grants remain disabled for a
@@ -690,7 +709,9 @@ def register_code_tools(
                 raise ValueError("Unbound one-time host approval")
             args.native_elevation.grant(decision)
             return None
-        if request.get("human_only") or request.get("kind") in {"mounted_workspace_execution", "script_ui_control", "invisible_unicode_obfuscation", "shell_review_budget"}:
+        if request.get("human_only") or request.get("consequential") or request.get("kind") in {
+            "mounted_workspace_execution", "script_ui_control", "invisible_unicode_obfuscation", "shell_review_budget",
+        }:
             return None  # The fresh answer covers this invocation only; no host scope is minted.
         grant_request = dict(request)
         if decision == "session" and request.get("session_scope"):
@@ -724,17 +745,14 @@ def register_code_tools(
             command,
             environment,
             _compound_commands(command),
-            _shell_session_scope(command, environment),
+            _shell_session_scope(command, environment, _host_directory(args)),
         )
 
     def _persistent_bash_environment() -> str:
         return "wsl" if sys.platform == "win32" else "posix"
 
     def _persistent_bash_permission_check(args: dict):
-        return _shell_permission_check(
-            {**args, "environment": _persistent_bash_environment()},
-            force_host=True,
-        )
+        return _shell_permission_check(args, force_host=True)
 
     def _persistent_bash_approval_formatter(args: dict) -> dict[str, str]:
         return _shell_approval_formatter({**args, "environment": _persistent_bash_environment()})
@@ -751,10 +769,15 @@ def register_code_tools(
         return result
 
     async def _execute_shell_stream(command: str, environment: str, on_output):
-        execute = getattr(sandbox, "execute_shell_stream", None)
-        if execute is not None:
-            return await execute(command, environment=environment, on_output=on_output)
-        result = await sandbox.execute_shell(command, environment=environment)
+        check = goal_command_limit.get()
+        token = foreground_time_limit.set(check[1] if check and check[0] == command else None)
+        try:
+            execute = getattr(sandbox, "execute_shell_stream", None)
+            if execute is not None:
+                return await execute(command, environment=environment, on_output=on_output)
+            result = await sandbox.execute_shell(command, environment=environment)
+        finally:
+            foreground_time_limit.reset(token)
         if result.get("output"):
             on_output("stdout", str(result["output"]))
         if result.get("error"):
@@ -1270,10 +1293,17 @@ def register_code_tools(
         "explanation in `reason` of why this exact operation is needed; it is shown to the user but "
         "does not change the granted permissions"
     )
-    if sys.platform == "win32":
+    if sys.platform == "win32" and wsl_distribution() is None:
+        shell_description += (
+            ". WSL is not set up on this computer. With Docker selected, commands run in the container shell. "
+            "Otherwise they run in Windows cmd.exe: use its syntax and commands (dir, type, findstr, double quotes) "
+            'or powershell -NoProfile -Command "...", with Windows paths. Bash and Linux commands may be missing'
+        )
+        environment_description = "auto uses the selected backend: cmd.exe in Local mode, the container shell in Docker."
+    elif sys.platform == "win32":
         shell_description += (
             ". With Native selected, auto runs distro Bash. With Docker it uses the container shell. "
-            "In Local mode, auto detects Windows or WSL from the command"
+            "In Local mode, auto runs Linux-style commands in WSL Bash and all others in Windows cmd.exe"
         )
         environment_description = (
             "auto uses the selected backend. Native uses verified WSL Bash. "

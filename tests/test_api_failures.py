@@ -229,3 +229,43 @@ def test_a_turn_without_an_answer_is_not_a_success(api, monkeypatch, events, ans
         sent = frames(streamed)
         assert "".join(c["delta"].get("content", "") for f in sent[:-1] for c in f.get("choices", [])) == answer
         assert sent[-3]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_external_writer_only_conflicts_once_and_next_api_request_reloads(api, tmp_path, monkeypatch, stream):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from agent.cli import sessions
+    from agent.runtime.session_store import SessionStore
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(api_server, "_session_recall", None)
+    body = {**HELLO, "session_id": "shared"}
+    before, other = api("answer", body, {**HELLO, "session_id": "different"})
+    assert before.status_code == other.status_code == 200
+    parked = api_server._sessions["different"]
+    path = sessions.api_session_path("shared")
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from agent.runtime.context import AgentContext
+ctx = AgentContext()
+ctx.set_session(sys.argv[1])
+assert ctx.load()
+ctx.add_user('desktop')
+ctx.add_assistant('written by another process')
+ctx.save()
+""", str(path)], cwd=Path(__file__).resolve().parents[1], timeout=20, check=True)
+
+    conflict, retry = api("answer", {**(STREAM if stream else HELLO), "session_id": "shared"}, body)
+    if stream:
+        assert_failed_stream(conflict, "session_write_conflict")
+    else:
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "session_write_conflict"
+    assert retry.status_code == 200
+    assert api_server._sessions["different"] is parked
+    messages = SessionStore(path).load(readonly=True)["messages"]
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == ["hi", "written by another process", "hi"]
+    assert len(list((path.parent / ".conflicts").glob("*.json"))) == 1

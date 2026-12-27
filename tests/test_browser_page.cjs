@@ -24,6 +24,36 @@ test('bounded snapshot omits hidden and secret values, finds open shadow buttons
   w.close();
 });
 
+test('open shadow slots expose only assigned nodes in display order and restore fallback content',async t=>{
+  const w=fixture('<div id="host">Intro<button>Default</button><input slot="name" value="Alice">'+
+    '<button slot="extra">Excluded</button><button slot="first">First</button></div>');
+  t.after(()=>w.close());
+  const host=w.document.getElementById('host');
+  w.HTMLSlotElement.prototype.getClientRects=()=>[];
+  host.attachShadow({mode:'open'}).innerHTML='<slot name="first"><button>Inactive</button></slot>'+
+    '<slot><button>Empty</button></slot><slot name="name"></slot><slot name="last"><button>Last</button></slot>';
+  const snapshot=await w.__astraBrowserPage('snapshot');
+  assert.equal(snapshot.text,'First\nIntro\nDefault\nLast');
+  assert.deepEqual(Array.from(snapshot.elements,e=>e.name || e.value),['Alice','First','Default','Last']);
+  const result=await w.__astraBrowserPage('fill',{ref:snapshot.elements[0].ref,text:'Bob'});
+  assert.equal(result.status,'verified');
+  assert.equal(host.querySelector('input').value,'Bob');
+  host.replaceChildren();
+  const fallback=await w.__astraBrowserPage('snapshot');
+  assert.equal(fallback.text,'Inactive\nEmpty\nLast');
+  assert.deepEqual(Array.from(fallback.elements,e=>e.name),['Inactive','Empty','Last']);
+});
+
+test('slotted controls respect visibility and disabled state of their shadow ancestors',async t=>{
+  const w=fixture('<div id="host"><button slot="action">Wait</button><button>Hidden</button>Invisible</div>');
+  t.after(()=>w.close());
+  w.document.getElementById('host').attachShadow({mode:'open'}).innerHTML=
+    '<div inert><slot name="action"></slot></div><div style="opacity:0"><slot></slot></div>';
+  const s=await w.__astraBrowserPage('snapshot');
+  assert.equal(s.text,'Wait');
+  assert.deepEqual(Array.from(s.elements,e=>[e.name,e.disabled]),[['Wait',true]]);
+});
+
 test('file controls under hidden containers remain discoverable without hiding a named form',async()=>{
   const w=fixture('<form><label>Visible<input id=visible type=file></label><div hidden><input id=hidden type=file multiple></div><input type=password value=secret></form>');
   const s=await w.__astraBrowserPage('snapshot',{scope:'form',role_filter:'file'});
@@ -1230,9 +1260,9 @@ test('snapshot advertises code editor and pointer click support',async t=>{
   assert.ok(capabilities.pageVersion>=19);
 });
 
-test('page helper replaces a version 18 script in the same document',async()=>{
+test('page helper replaces a version 19 script in the same document',async()=>{
   const w=fixture('<input id="a">');
-  w.__astraBrowserPageVersion=18;
+  w.__astraBrowserPageVersion=19;
   let invalidated=false;
   const previous=w.__astraBrowserPage;
   w.__astraBrowserPage=(operation,args)=>{
@@ -1243,7 +1273,7 @@ test('page helper replaces a version 18 script in the same document',async()=>{
   w.eval(fs.readFileSync(source,'utf8'));
   assert.equal(invalidated,true);
   const s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
-  assert.ok(s.capabilities.pageVersion>=19);
+  assert.ok(s.capabilities.pageVersion>=20);
   w.close();
 });
 

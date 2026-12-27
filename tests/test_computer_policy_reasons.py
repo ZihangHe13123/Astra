@@ -22,7 +22,9 @@ SCROLL = {"type": "scroll"}
 
 
 @pytest.mark.parametrize(("reason", "action", "metadata", "risk"), [
-    ("prohibited", CLICK, {"window_title": "Password"}, "prohibited"),
+    ("prohibited", CLICK, {"elements": {"field": {"role": "AXTextField", "label": "Password"}}}, "prohibited"),
+    ("prohibited", CLICK, {"elements": {"field": {"role": "AXTextField", "subrole": "AXSecureTextField"}}}, "prohibited"),
+    ("protected_window_title", CLICK, {"window_title": "Password"}, "high_impact"),
     ("untrusted_metadata", SCROLL, {"metadata_trusted": False}, "high_impact"),
     ("save_new_copy_to", {**ENTER, "save_new_copy_to": "/fixture/report.docx"}, {}, "high_impact"),
     ("missing_bundle", SCROLL, {"bundle_id": ""}, "high_impact"),
@@ -44,6 +46,35 @@ def test_reports_each_risk_reason(reason, action, metadata, risk):
     decision = classify([action], **metadata)
     assert decision.risk.value == risk
     assert reason in decision.reasons
+
+
+@pytest.mark.parametrize(("bundle", "title"), [
+    ("com.kingsoft.wpsoffice.mac", "银行业务说明.docx"),
+    ("com.kingsoft.wpsoffice.mac", "Payment card login notes.pdf"),
+    ("com.apple.finder", "支付宝账单"),
+])
+def test_a_file_or_folder_name_says_nothing_about_the_control(bundle, title):
+    window = {"role": "AXWindow", "title": title, "bounds": {"x": 0, "y": 0, "width": 100, "height": 100}}
+    bold = {"role": "AXButton", "label": "加粗", "bounds": {"x": 10, "y": 10, "width": 20, "height": 20}}
+    click = {"type": "click", "x": 15, "y": 15, "target_element_ref": "bold"}
+    metadata = {"bundle_id": bundle, "window_title": title, "elements": {"window": window, "bold": bold}}
+    assert classify([click], **metadata).risk is ComputerRisk.ORDINARY
+    # A protected control in the same window is still for the person alone.
+    bold["label"] = "密码"
+    assert classify([click], **metadata).risk is ComputerRisk.PROHIBITED
+
+
+@pytest.mark.parametrize("bundle", ["com.tencent.xinWeChat", "com.microsoft.edgemac"])
+def test_a_protected_word_in_another_app_title_asks_each_time(bundle):
+    decision = classify([CLICK], bundle_id=bundle, window_title="银行客户群")
+    assert decision.risk is ComputerRisk.HIGH_IMPACT
+    assert decision.choices == ("once", "deny")
+
+
+def test_a_protected_dialog_title_still_asks_in_an_editor():
+    decision = classify([CLICK], window_title="登录", elements={"field": {"role": "AXButton", "label": "继续"}})
+    assert decision.risk is ComputerRisk.HIGH_IMPACT
+    assert set(decision.reasons) == {"protected_window_title"}
 
 
 def test_collects_all_batch_reasons_even_after_prohibited_and_high_matches():

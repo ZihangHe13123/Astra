@@ -101,16 +101,30 @@ def _safe_label(value: str) -> str:
     return "".join(characters)[:80]
 
 
+def _still_current(cwd: Path, cached: _WorkspaceCacheEntry) -> bool:
+    metadata, identity = cached
+    root = Path(identity.root)
+    # Initializing a nested repository or linking a worktree does not change the outer Git metadata.
+    try:
+        for directory in (cwd, *cwd.parents):
+            if directory == root:
+                return _git_metadata_token(root) == metadata
+            if (directory / ".git").exists():
+                return False
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def resolve_workspace(cwd: Path) -> WorkspaceIdentity:
     normalized_cwd = cwd.expanduser().resolve()
     cache_key = os.path.normcase(str(normalized_cwd))
     with _workspace_cache_lock:
         cached = _workspace_cache.get(cache_key)
         if cached is not None:
-            metadata, identity = cached
-            if _git_metadata_token(Path(identity.root)) == metadata:
+            if _still_current(normalized_cwd, cached):
                 _workspace_cache.move_to_end(cache_key)
-                return identity
+                return cached[1]
             _workspace_cache.pop(cache_key, None)
     # Resolve outside the lock so independent callers do not serialize their
     # filesystem probes. Fallback identities are
@@ -138,7 +152,7 @@ def resolve_workspace(cwd: Path) -> WorkspaceIdentity:
         # the filesystem. Recheck before mutating the shared LRU and retain that identity
         # when its checkout metadata is still current.
         cached = _workspace_cache.get(cache_key)
-        if cached is not None and _git_metadata_token(Path(cached[1].root)) == cached[0]:
+        if cached is not None and _still_current(normalized_cwd, cached):
             _workspace_cache.move_to_end(cache_key)
             return cached[1]
         _workspace_cache[cache_key] = (metadata, identity)

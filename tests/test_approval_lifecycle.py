@@ -95,10 +95,43 @@ def _send(proc, data):
     proc.stdin.flush()
 
 
+class _WorkerApprovalHandler(_ApprovalOpenAIHandler):
+    """Parent and background worker ask independently, using the same provider call id."""
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        parent = request.get("stream", False)
+        reply = {"role": "assistant", "content": "finished"}
+        if parent:
+            self.server.call_number += 1
+        if parent and self.server.call_number == 1:
+            name, args = "delegate_task", {"goal": "write the worker fixture", "mode": "worker", "tools": ["write_file"],
+                                           "background": True, "timeout": 3}
+        elif (parent and self.server.call_number == 2) or (not parent and request.get("tools")):
+            name, args = "write_file", {"path": str(self.server.target_path), "content": "parent" if parent else "worker"}
+        else:
+            name, args = "", {}
+        if name:
+            reply = {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "delegate" if name == "delegate_task" else "shared", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }]}
+        base = {"id": "approval-fixture", "model": "Qwen3.6-35B-A3B", "created": int(time.time())}
+        finish = "tool_calls" if name else "stop"
+        if parent:
+            if name:
+                reply["tool_calls"][0]["index"] = 0
+            self._sse([{**base, "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": reply, "finish_reason": finish}]}])
+        else:
+            self._json({**base, "object": "chat.completion",
+                        "choices": [{"index": 0, "message": reply, "finish_reason": finish}]})
+
+
 @contextmanager
 def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False,
                     storage_unavailable=False, surface="tui", parallel_reads=False, drop_first_approval_ack=False,
-                    ilink_options=None):
+                    ilink_options=None, provider=_ApprovalOpenAIHandler):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -107,7 +140,7 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
     grants = root / "grants.txt"
     if storage_unavailable:
         db.mkdir()
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ApprovalOpenAIHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), provider)
     server.call_number = 0
     server.target_path = workspace / "fixture.txt"
     server.target_content = "allowed only after commit"
@@ -236,6 +269,61 @@ def test_live_owner_survives_session_recovery(tmp_path, choice):
             assert result["code"] == "approval_denied"
             assert row(run)[:2] == ("denied", "deny")
             assert not run.target.exists() and invocations(run) == []
+
+
+@pytest.mark.parametrize("storage_failure", [False, True])
+def test_worker_timeout_retires_only_its_own_approval(tmp_path, monkeypatch, storage_failure):
+    monkeypatch.setenv("LLM_MAX_CONCURRENT_REQUESTS", "2")
+    with running_backend(tmp_path, provider=_WorkerApprovalHandler) as run:
+        other = run.wait(lambda e: e.get("type") == "tool_approval_request")
+        worker, parent = sorted((run.card, other), key=lambda e: e["owner_task"])
+        assert worker["owner_task"] == "" and parent["owner_task"]
+        assert worker["call_id"] == parent["call_id"] == "shared"
+        inbox = ApprovalInbox(run.db)
+        assert all(inbox.get(card["request_id"]).state == "pending" for card in (worker, parent))
+        if storage_failure:
+            with sqlite3.connect(run.db) as db:
+                db.execute("CREATE TRIGGER fixture_failure BEFORE UPDATE ON approval_requests "
+                           "WHEN NEW.state = 'cancelled' BEGIN SELECT RAISE(ABORT, 'unavailable'); END")
+        run.wait(lambda e: e.get("type") == "delegate_status" and e.get("status") in {"completed", "timed_out"})
+        record = inbox.get(worker["request_id"])
+        assert inbox.get(parent["request_id"]).state == "pending"
+        terminal, = [e for e in run.seen if e["type"] in {"approval_resolved", "approval_response_rejected"}]
+        assert terminal["request_id"] == worker["request_id"]
+        if storage_failure:
+            assert (record.state, record.decision) == ("pending", "")
+            assert (terminal["type"], terminal["code"]) == ("approval_response_rejected", "approval_storage_error")
+        else:
+            assert (record.state, record.decision, record.decision_source) == ("cancelled", "", "backend")
+            assert (terminal["type"], terminal["state"], terminal["decision"]) == ("approval_resolved", "cancelled", "")
+        _send(run.proc, {"type": "event_replay", "after_cursor": worker["cursor"]})
+        run.wait(lambda e: e.get("type") == "event_replay_complete")
+        recovered, = [e for e in run.seen if e.get("replayed") and e["event_id"] == terminal["event_id"]]
+        assert (recovered["type"], recovered["request_id"]) == (terminal["type"], worker["request_id"])
+        run.rid = parent["request_id"]
+        answer(run, "deny")
+        run.wait(lambda e: e.get("type") == "approval_resolved" and e["request_id"] == run.rid)
+        assert row(run)[:2] == ("denied", "deny")
+        assert not invocations(run) and not run.target.exists()
+
+
+def test_stopping_weixin_with_an_unanswered_card_retires_the_desktop_copy(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=30, surface="gui") as run:
+        if not any(e["type"] == "fixture_offer_delivered" for e in run.seen):
+            run.wait(lambda e: e["type"] == "fixture_offer_delivered")
+        assert run.card["channel"] == "weixin" and run.card["owner_task"] == ""
+        assert row(run) == ("pending", "", None)
+        _send(run.proc, {"type": "command", "cmd": "/weixin off"})
+        run.wait(lambda e: e["type"] == "weixin_status" and e["state"] == "off")
+        assert row(run)[:2] == ("cancelled", "")
+        _send(run.proc, {"type": "event_replay", "after_cursor": run.card["cursor"]})
+        run.wait(lambda e: e["type"] == "event_replay_complete")
+        receipts = [e for e in run.seen if e["type"] == "approval_resolved" and e["request_id"] == run.rid]
+        assert [(e["state"], e["decision"], bool(e.get("replayed"))) for e in receipts] == [
+            ("cancelled", "", False), ("cancelled", "", True),
+        ]
+        assert receipts[0]["event_id"] == receipts[1]["event_id"]
+        assert not invocations(run) and not run.target.exists()
 
 
 def test_closed_row_does_not_reach_tool_and_audits_late_answer(tmp_path):

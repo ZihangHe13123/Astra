@@ -103,6 +103,7 @@ def test_script_handshake_precedes_blocked_optional_import(cold_backend_source, 
                     "gui_ready",
                     "response_versions",
                     "desktop_permissions",
+                    "delivery_actions",
                 ],
             }
             release.touch()

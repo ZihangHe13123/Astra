@@ -47,7 +47,7 @@ try {
     await page.waitForFunction(async id => (await window.astra.bootstrap()).sessions.find(s => s.id === id)?.status === "ready", id);
   };
 
-  await page.getByRole("button", { name: "个人对话", exact: true }).click();
+  await page.getByRole("button", { name: "Lyra", exact: true }).click();
   const personal = await page.evaluate(async () => (await window.astra.bootstrap()).sessions.find(s => s.personal));
   assert.equal(personal.session, "personal");
   const personalWorkspace = join(fixture, "state-workspaces", "personal");

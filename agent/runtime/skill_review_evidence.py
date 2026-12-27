@@ -113,7 +113,7 @@ def _feedback(store, ref, name, forgotten):
     """Only the two owner turns immediately following the exact saved answer qualify."""
     if not ref or store.branch_id != ref["branch"] or session_key(store.logical_path) != ref["session_key"]:
         return None
-    messages = store.load(readonly=True).get("messages", [])
+    messages = store.load(readonly=True, allow_partial=False).get("messages", [])
     index = ref["index"]
     if (not 0 <= index < len(messages) or messages[index]["role"] != "assistant"
             or message_source_ref(messages[index], index)["digest"] != ref["digest"] or ref["digest"] in forgotten):

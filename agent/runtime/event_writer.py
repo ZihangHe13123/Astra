@@ -13,6 +13,7 @@ from typing import Callable
 from .async_io import durable_io
 from .event_stream import RuntimeEventStream
 from .latency import current_profiler, current_request_id
+from .utf8_text import utf8_values
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +76,11 @@ class OrderedEventWriter:
             self._condition.notify()
 
     def send(self, event: dict) -> None:
-        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+        payload = json.dumps(utf8_values(event), ensure_ascii=False, separators=(",", ":"))
         self._put("event", payload, len(payload.encode("utf-8")))
 
     async def send_async(self, event: dict, *, private: bool = False) -> None:
-        payload = json.dumps(event, ensure_ascii=private, separators=(",", ":"))
+        payload = json.dumps(event if private else utf8_values(event), ensure_ascii=private, separators=(",", ":"))
         size = len(payload.encode("utf-8"))
         if size > self.max_bytes:
             raise EventQueueFull("Event exceeds the outbox byte limit")

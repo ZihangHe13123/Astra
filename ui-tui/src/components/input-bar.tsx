@@ -1,6 +1,7 @@
 import type { LocalModeDefinition } from "../types.js";
 import React, { useEffect, useRef, useState, forwardRef, useImperativeHandle } from "react";
-import { Text, Box, useInput } from "ink";
+import { Box, useInput } from "ink";
+import { Text } from "../terminal-label.js";
 import stringWidth from "string-width";
 import {escapeApprovalDisplayText} from "@astra/ui-core/approval-display";
 import { graphemeBoundary } from "../grapheme-editing.js";
@@ -31,11 +32,8 @@ import {
 } from "../command-menu.js";
 import {
   insertImageInputValue,
-  normalizeImageInputValue,
-  normalizeMultilineInputValue,
+  reconcileImageInput,
   resolveImageInputSubmitText,
-  shouldNormalizeImageInputValue,
-  updateImageInputValue,
   type ImageInputAttachment,
 } from "../image-command.js";
 import {
@@ -426,22 +424,9 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     setMenuDismissed(false);
     submittedValueRef.current = null;
     setSubmissionHint("");
-    let nextAttachments = attachmentsRef.current;
-    if (nextAttachments.length > 0) {
-      if (shouldNormalizeImageInputValue(value, nextAttachments)) {
-        const normalized = updateImageInputValue(value, nextAttachments);
-        value = normalized.displayText;
-        nextAttachments = normalized.attachments;
-      } else {
-        nextAttachments = nextAttachments.filter((attachment) => value.includes(attachment.label));
-      }
-    } else {
-      const normalized = normalizeImageInputValue(value);
-      if (normalized) {
-        value = normalized.displayText;
-        nextAttachments = normalized.attachments;
-      }
-    }
+    const imageUpdate = reconcileImageInput(shield(before.draft), value, attachmentsRef.current);
+    const nextAttachments = imageUpdate.attachments;
+    value = imageUpdate.displayText;
 
     const restored = reconciled.attachments.map(a => ({
       ...a, start: value.indexOf(markers.get(a.requestId)!),
@@ -475,7 +460,9 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
       commitInput(inputRef.current.slice(0, cursor) + text + inputRef.current.slice(cursor), cursor + text.length);
       return;
     }
-    const inserted = insertImageInputValue(inputRef.current, text, cursorOffsetRef.current);
+    const inserted = insertImageInputValue(inputRef.current, text, cursorOffsetRef.current, attachmentsRef.current,
+      sessionFolder || process.env.SANDBOX_WORKDIR || process.env.ASTRA_WORKSPACE || process.cwd());
+    attachmentsRef.current = inserted.attachments;
     commitInput(inserted.value, inserted.cursor);
   };
 
@@ -515,11 +502,12 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     }
     const draft=appshotRef.current.draft;
     const submission=draft.attachments.length ? appshotSubmission(draft,randomUUID()) : {text:value,appshots:[]};
-    const trimmed = normalizeMultilineInputValue(submission.text).trim();
+    const trimmed = submission.text.trim();
     if (!trimmed || submittedValueRef.current === trimmed) return;
-    const withImages = resolveImageInputSubmitText(trimmed, attachmentsRef.current);
+    const selected = attachmentsRef.current.filter(a => submission.text.includes(a.label));
+    const withImages = resolveImageInputSubmitText(submission.text, selected);
     const expanded = resolvePastedTextSubmitText(withImages, pastedTextRef.current);
-    const decision = resolveSlashCommandSubmission(
+    const decision = selected.length ? {kind: "none"} as const : resolveSlashCommandSubmission(
       expanded,
       menuDismissed ? null : normalizedSelectedCommandIndex,
       sessionList,
@@ -553,7 +541,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     setMenuDismissed(false);
     publishAppshots();
     // Freeze and clear refs before invoking parent: synchronous rejection cannot erase restored edits.
-    onSubmit({...submission,text});
+    onSubmit({ ...submission, text, ...(selected.length ? { imagePaths: selected.map(a => a.path) } : {}) });
     setTimeout(() => {
       submittedValueRef.current = null;
     }, 0);

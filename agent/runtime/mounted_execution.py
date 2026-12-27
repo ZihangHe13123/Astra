@@ -7,7 +7,6 @@ import subprocess
 import os
 import posixpath
 import re
-import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -15,11 +14,12 @@ from pathlib import Path, PurePosixPath
 from agent.sandbox.capabilities import WorkspaceMount
 from .approved_file_write import BoundFile
 from .mount_guest import tree_snapshot
+from .process_env import inherited_environment
 from .protected_files import protected_kind
 from .shell_hardline import HardlineDenied, HardlineIncomplete, HostPaths
 from .shell_parse import charge
 from .shell_scripts import ScriptWorkspace
-from .tools.consequence import command_category
+from .tools.consequence import invocation_category
 from .unicode_guard import guarded_excerpt
 
 
@@ -255,7 +255,7 @@ class MountedPaths(HostPaths):
         program = shutil.which("git", path=os.pathsep.join(host_search_dirs(self.workspace)))
         if not program or within_directory(Path(program).resolve(), self.workspace):
             return None
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in inherited_environment().items() if not k.startswith("GIT_")}
         env.update(GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         try:
             return subprocess.run(
@@ -365,7 +365,7 @@ class MountedPaths(HostPaths):
             for a in [*inv.assignments, *(args if name == "export" else ())]
         ):
             self.git_override = True
-        category = command_category([shlex.join([name, *args])])
+        category = invocation_category(inv)
         if category in {"send", "publish", "pay"}:
             self.network_action = category
         if name in {"curl", "wget"} and any(
@@ -427,6 +427,8 @@ class MountedPaths(HostPaths):
         repo = next(
             (p for p in (host, *host.parents) if p.is_relative_to(self.workspace) and (p / ".git").exists()), host
         )
+        if self.checks.get("readonly_git") and repo == self.workspace and action == "reset":
+            raise HardlineDenied("Docker mounts the project's .git read-only. git reset --hard needs a writable index.")
         self.checks["git_roots"][str(guest)] = str(self.root / repo.relative_to(self.workspace).as_posix())
         if not isinstance(self, NativePaths) and ((repo / ".git").is_file() or (repo / ".git").is_symlink()):
             raise HardlineIncomplete("Cannot bind Git metadata outside the mounted repository")

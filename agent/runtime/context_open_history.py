@@ -40,8 +40,10 @@ def without_context_open_placeholders(messages: list[dict]) -> list[dict]:
     for message in messages:
         calls = message.get("tool_calls")
         if message.get("role") != "assistant" or not isinstance(calls, list):
-            projected.append(message)
+            if message.get("role") != "tool" or str(message.get("tool_call_id") or "") not in removed_ids:
+                projected.append(message)
             continue
+        removed_ids.clear()
         kept = []
         for call in calls:
             function = call.get("function", {})
@@ -69,10 +71,4 @@ def without_context_open_placeholders(messages: list[dict]) -> list[dict]:
         else:
             replacement["content"] = f"{content}\n\n{note}" if content else note
         projected.append(replacement)
-    return [
-        message for message in projected
-        if not (
-            message.get("role") == "tool"
-            and str(message.get("tool_call_id") or "") in removed_ids
-        )
-    ]
+    return projected

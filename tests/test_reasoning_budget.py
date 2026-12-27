@@ -26,6 +26,8 @@ MESSAGES = [{"role": "user", "content": "Reply with OK."}]
 def profiles(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_MODELS_FILE", str(models.DEFAULT_MODELS_PATH))
     monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "absent.yaml"))
+    monkeypatch.setenv("QWEN_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("GEMMA_BASE_URL", "http://127.0.0.1:9/v1")
     return models.model_profiles()
 
 

@@ -108,7 +108,7 @@ uv run --locked --extra dev --extra mcp --extra tracing --extra server --extra n
 
 独立的 [Launcher compatibility 工作流](../../.github/workflows/launcher.yml) 在 push 或 pull request 涉及其列出的启动器文件时自动运行，也支持 **Run workflow**。它在三个平台检查源码发现、原生命令转发、真实 Git 更新、进程排除和恢复。本机 macOS 通过不能替代 Windows CMD、PowerShell 或 Linux 验收，应检查目标 commit 对应任务的最终结果。
 
-工作流只在公开仓库（`ZihangHe13123/Astra`）运行，公开仓库使用标准 GitHub 托管 runner 免费；在私有开发仓库中所有任务都会跳过。被跳过或被拦截的任务没有执行测试：保留本地验收记录，把未运行的平台检查报告为待补验。
+各项任务的触发条件取决于仓库和事件。私有开发仓库关闭了桌面工作流的自动运行，仍可在[桌面工作流](../../.github/workflows/desktop.yml)中点 **Run workflow**，手动验证 macOS 和 Windows。跳过或被拦截的任务没有执行测试。单独保留本地验收记录，未运行的平台列为待补验。
 
 Maintenance 使用 `--keep-going` 在一次运行中收集相互独立的失败；任一项失败，整体仍以失败退出。本地默认遇到首个失败即停止。
 

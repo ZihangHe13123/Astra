@@ -108,7 +108,7 @@ def test_old_applied_question_schema_refuses_new_field(tmp_path):
     register_user_question_tools(tools, ask)
     agent = ReActAgent("fixture", object(), tools, system_prompt="test")
     agent.context.guidance_snapshot = {"version": 1}
-    agent._available_tool_schemas("", set(), {}, set())
+    agent._available_tool_schemas(set(), {}, set())
     frozen = agent.context.guidance_snapshot["tools"]["schemas"]
     params = next(t["function"]["parameters"] for t in frozen if t["function"]["name"] == "ask_user_question")
     params["properties"]["questions"]["items"]["properties"]["options"]["items"]["properties"].pop("move_to")
@@ -116,7 +116,7 @@ def test_old_applied_question_schema_refuses_new_field(tmp_path):
     call = {"id": "q", "name": "ask_user_question", "arguments": json.dumps({"questions": proposal(tmp_path)})}
     denied = asyncio.run(agent._execute_tool_call(call))
     assert denied["code"] == "invalid_arguments" and "refresh" in denied["error"] and not calls
-    assert agent._available_tool_schemas("", set(), {}, set()) == before
+    assert agent._available_tool_schemas(set(), {}, set()) == before
     ordinary = proposal(tmp_path)
     del ordinary[0]["options"][0]["move_to"]
     call["arguments"] = json.dumps({"questions": ordinary})

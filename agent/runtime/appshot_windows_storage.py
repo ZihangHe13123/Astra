@@ -9,6 +9,8 @@ from __future__ import annotations
 import base64
 import ctypes as C
 import hashlib
+import os
+import re
 import sys
 import uuid
 from contextlib import contextmanager
@@ -55,6 +57,9 @@ def load_library(path: str):
             "as_private_media_rename": (C.c_int32, [C.c_void_p, C.c_wchar_p]),
             "as_private_media_delete": (C.c_int32, [C.c_void_p]),
         }
+        # Optional on older ABI-1 helpers. Never bypass the native final deletion.
+        if hasattr(library, "as_private_media_preflight_delete"):
+            signatures["as_private_media_preflight_delete"] = (C.c_int32, [C.c_void_p])
         for name, (result, arguments) in signatures.items():
             function = getattr(library, name)
             function.restype, function.argtypes = result, arguments
@@ -85,7 +90,7 @@ class WindowsMediaStore:
         self.owned: dict[str, FileProof] = {}
 
     @contextmanager
-    def directory(self, *, create=False, mutate=False, missing_ok=False):
+    def directory(self, *, create=False, mutate=False, missing_ok=False, expected_source=None):
         error = C.c_int32()
         pointer = self.library.as_private_media_open(str(self.path), int(create), int(mutate), C.byref(error))
         if not pointer and error.value == 14 and missing_ok:
@@ -95,6 +100,9 @@ class WindowsMediaStore:
         if not pointer:
             raise AppshotMediaError("session_media_unavailable")
         try:
+            # The directory and ancestors are pinned against moves during this check.
+            if expected_source is not None and not os.path.samestat(self.path.lstat(), expected_source):
+                raise AppshotMediaError("session_media_authority")
             yield pointer
         finally:
             self.library.as_private_directory_close(pointer)
@@ -171,7 +179,25 @@ class WindowsMediaStore:
                 check(self.library.as_private_media_delete(pointer))
         self.owned.clear()
 
-    def rename_to(self, destination):
-        with self.directory(mutate=True, missing_ok=True) as pointer:
+    @contextmanager
+    def pending_delete(self, *, expected_source=None):
+        with self.directory(mutate=True, expected_source=expected_source) as pointer:
+            preflight = getattr(self.library, "as_private_media_preflight_delete", None)
+            if preflight is not None:
+                check(preflight(pointer))
+            else:
+                # Older helpers have no dry run. The pinned ancestor chain keeps
+                # enumeration local; native reads verify each file's authority.
+                with os.scandir(self.path) as entries:
+                    for index, entry in enumerate(entries):
+                        if index >= 4096 or not re.fullmatch(r"[0-9a-f]{32}\.(png|tmp)", entry.name):
+                            raise AppshotMediaError("session_media_authority")
+                        self._read(pointer, entry.name)
+            yield
+            check(self.library.as_private_media_delete(pointer))
+        self.owned.clear()
+
+    def rename_to(self, destination, *, expected_source=None):
+        with self.directory(mutate=True, missing_ok=True, expected_source=expected_source) as pointer:
             if pointer is not None:
                 check(self.library.as_private_media_rename(pointer, str(Path(destination).absolute())))

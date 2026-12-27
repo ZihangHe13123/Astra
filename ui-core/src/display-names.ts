@@ -68,6 +68,7 @@ const STATUS_NAMES: Record<string, string> = {
   error: "出错", interrupted: "已中断", paused: "已暂停", ready: "就绪", starting: "启动中", waiting: "等待中", stopped: "已停止",
   queued: "排队中", partial: "部分完成", timed_out: "已超时", timeout: "已超时", skipped: "已跳过", denied: "已拒绝",
   expired: "已过期", closed: "已结束", connecting: "连接中", disconnected: "已断开", loading: "加载中", unknown: "未知",
+  unconfirmed: "结果待核实",
   backend_stream_failed: "请求中断", backend_stream_closed: "连接已关闭",
 };
 

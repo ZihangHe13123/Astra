@@ -1,16 +1,25 @@
-# Public Lyra persona
+# Public Lyra personas
 
 [Home](../README.md) · [Documentation](README.md) · [简体中文](zh-CN/persona.md)
 
-Astra bundles one public persona, `lyra`, for both work and everyday conversation.
-Lyra is a warm, direct AI collaborator: match the user's language, use evidence,
-complete authorized work and state uncertainty. The preset does not assign the
-user a name, biography or private relationship, or invent a shared history.
+Astra bundles two public personas, both the same Lyra:
 
-Use `/persona` to inspect the available profile and `/persona lyra` to select it.
+- `lyra`, the default, for work and everyday conversation: a warm, direct AI collaborator
+  that matches the user's language, uses evidence, completes authorized work and states
+  uncertainty.
+- `lyra-chief`, for a conversation that manages projects: works out the goal, arranges who
+  does the work, checks it, and reports the conclusion first. On WeChat it uses the same
+  chat version as `lyra`.
+
+Neither assigns the user a name, biography or private relationship, or invents a shared
+history.
+
+Use `/persona` to inspect the available profiles and `/persona lyra-chief` to select one.
+The choice also becomes the default of new conversations. In the desktop's personal
+conversation it stays there: the default and other conversations do not change.
 The saved selection takes precedence over `AGENT_PERSONA`, then Astra uses the
 default `lyra` profile. `/mode` controls reasoning effort separately; `/think`
-controls the display of reasoning. The public persona leaves temperature to the
+controls the display of reasoning. The public personas leave temperature to the
 provider unless an active runtime mode supplies its own sampling settings.
 
 ## Private local customization

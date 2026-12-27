@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 30
 _STATUS = {"adopted": "已继续聊", "ignored": "已忽略", "declined": "不再跟进", "done": "已完成"}
+# Why Astra put it away when the person did not. A copy from before the reason was kept has none.
+_CLOSED = {"expired": "已过期", "off": "已关闭主动帮助", "revoked": "已撤回授权", "stale": "依据已变化",
+           "projects_off": "项目资料设置已变更", "superseded": "有更新的建议"}
 _MISSING = "这条归档已删除或不存在。"
 
 # All reads and deletion share the same eligibility check. A promoted suggestion may still
@@ -77,13 +80,16 @@ def listing(home: Path, before: str | None = None) -> dict:
         # Use the immutable offer as cursor, even after its archived body has been deleted.
         cursor = """ AND (s.created,s.run_id) < (SELECT created,run_id FROM assistance_suggestions
                      WHERE run_id=:before)""" if before else ""
-        rows = db.execute("""SELECT s.run_id,s.created,s.feedback,h.summary,h.source,
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(assistance_suggestions)")}
+        closed = "s.closed" if "closed" in columns else "''"
+        rows = db.execute(f"""SELECT s.run_id,s.created,s.feedback,h.summary,h.source,
+                CASE WHEN {closed}='' AND a.expires<=:now THEN 'expired' ELSE {closed} END AS closed,
                 h.body IS NOT NULL AS available,p.written
             """ + _ARCHIVED + cursor + " ORDER BY s.created DESC,s.run_id DESC LIMIT :limit",
                           {"now": time.time(), "before": before, "limit": PAGE_SIZE + 1}).fetchall()
         return {"items": [
             {"id": r["run_id"], "created": r["created"], "source": r["source"], "summary": r["summary"],
-             "available": bool(r["available"]), "status": _STATUS.get(r["feedback"], "已发送" if r["written"] else "已归档")}
+             "available": bool(r["available"]), "status": _STATUS.get(r["feedback"]) or ("已发送" if r["written"] else _CLOSED.get(r["closed"], "已归档"))}
             for r in rows[:PAGE_SIZE]
         ], "more": len(rows) > PAGE_SIZE}
 

@@ -170,9 +170,13 @@ def _search_terms(query: str) -> list[str]:
     return [term for term in str(query or "").split() if term]
 
 
-def _requires_like_fallback(terms: list[str]) -> bool:
-    """Trigram cannot index short CJK terms, so use a safe canonical fallback."""
-    return any(any("\u4e00" <= char <= "\u9fff" for char in term) and len(term) < 3 for term in terms)
+def _like_patterns(terms: list[str]) -> list[str]:
+    """Trigrams cannot match a one- or two-character term in any language."""
+    if all(len(term) >= 3 for term in terms):
+        return []
+    from .context_index.query import substring_pattern
+
+    return [substring_pattern(term) for term in terms]
 
 
 def _fts_query(terms: list[str]) -> str:
@@ -869,10 +873,10 @@ class ActivityStore:
     def _query_summaries(self, terms: list[str], start: str, end: str, limit: int) -> list[dict[str, Any]]:
         clauses: list[str] = []
         parameters: list[Any] = []
-        if _requires_like_fallback(terms):
-            for term in terms:
-                clauses.append("activity_summaries.content LIKE ?")
-                parameters.append(f"%{term}%")
+        patterns = _like_patterns(terms)
+        if patterns:
+            clauses.extend(["activity_summaries.content LIKE ? ESCAPE '\\'"] * len(patterns))
+            parameters.extend(patterns)
             rank = "0.0"
         else:
             clauses.append("activity_summaries_fts MATCH ?")
@@ -886,7 +890,7 @@ class ActivityStore:
             parameters.append(end)
         rows = self.connection.execute(
             f"""SELECT activity_summaries.* FROM activity_summaries
-            {'JOIN activity_summaries_fts ON activity_summaries_fts.rowid=activity_summaries.rowid' if not _requires_like_fallback(terms) else ''}
+            {'JOIN activity_summaries_fts ON activity_summaries_fts.rowid=activity_summaries.rowid' if not patterns else ''}
             WHERE {' AND '.join(clauses)} ORDER BY {rank}, activity_summaries.rowid DESC LIMIT ?""",
             (*parameters, limit),
         ).fetchall()
@@ -900,10 +904,10 @@ class ActivityStore:
         searchable = " || ' ' || ".join(
             ("activity_events.app_name", "activity_events.window_title", "activity_events.url_search_text", "activity_events.selection_text", "activity_events.searchable_text")
         )
-        if _requires_like_fallback(terms):
-            for term in terms:
-                clauses.append(f"({searchable}) LIKE ?")
-                parameters.append(f"%{term}%")
+        patterns = _like_patterns(terms)
+        if patterns:
+            clauses.extend([f"({searchable}) LIKE ? ESCAPE '\\'"] * len(patterns))
+            parameters.extend(patterns)
             rank = "0.0"
         else:
             clauses.append("activity_events_fts MATCH ?")
@@ -926,7 +930,7 @@ class ActivityStore:
             parameters.append(normalized_domain)
         rows = self.connection.execute(
             f"""SELECT activity_events.* FROM activity_events
-            {'JOIN activity_events_fts ON activity_events_fts.rowid=activity_events.rowid' if not _requires_like_fallback(terms) else ''}
+            {'JOIN activity_events_fts ON activity_events_fts.rowid=activity_events.rowid' if not patterns else ''}
             WHERE {' AND '.join(clauses)} ORDER BY {rank}, activity_timestamp_us(activity_events.occurred_at) DESC, activity_events.rowid DESC LIMIT ?""",
             (*parameters, limit),
         ).fetchall()

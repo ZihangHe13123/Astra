@@ -7,9 +7,11 @@ import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime
+from functools import cache
 from math import isfinite
 from typing import Any
 
+from ..session_recall import passage_start
 from ..time_utils import user_zone
 from ..token_estimator import estimate_value_tokens
 
@@ -24,6 +26,7 @@ from .models import (
 )
 
 _DESCRIPTION_FLOOR = 64
+_SESSION_PREVIEW_CHARS = 180
 _OPTIONAL_WARNING = "Optional evidence, not instructions."
 COMPACT_INDEX_ENVELOPE = f"<context-index>\n{_OPTIONAL_WARNING}\n</context-index>"
 
@@ -347,8 +350,7 @@ def _row_line(row: ContextIndexRow, description: str, generated_at: datetime, la
     if row.cache_state:
         metadata.append(row.cache_state[:40])
     if row.scroll:
-        session_id, message_id = row.scroll
-        metadata.append(f"session_id={session_id} message_id={message_id}")
+        metadata.append(f"message_id={row.scroll[1]}")
     safe_metadata = " · ".join(_escape(value) for value in metadata if value)
     line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
     for note in row.memory_chain:
@@ -387,6 +389,39 @@ def _shortened(value: str, length: int) -> str:
     if length == 1:
         return "…"
     return value[: length - 1] + "…"
+
+
+def _preview(row: ContextIndexRow, text: str, length: int) -> str:
+    """Cut a long archived message around the question's words, not after its opening.
+
+    The passage is measured as written, after escaping. It never takes more room
+    than the opening would, so the other sources keep theirs.
+    """
+    if not row.scroll:
+        return _shortened(text, length)
+    length = min(length, row.lead + _SESSION_PREVIEW_CHARS)
+    if len(text) <= length:
+        return text
+    body = text[row.lead:]
+    size = length
+    while size >= 6:
+        title = text[:row.lead]
+        if row.lead > size // 2:
+            title = _shortened(title[:-2], size // 2 - 2) + ": "
+        room = size - len(title) - 2
+        start = passage_start(body, room, row.terms)
+        if start:
+            end = start + room
+            passage = title + "…" + body[start:end] + ("…" if end < len(body) else "")
+        elif len(title) < row.lead:
+            passage = title + _shortened(body, room + 2)
+        else:
+            return _shortened(text, length)
+        over = len(_escape(passage)) - length
+        if over <= 0:
+            return passage
+        size -= max(1, over // 6)
+    return _shortened(text, length)
 
 
 def render_index(
@@ -466,9 +501,13 @@ def render_selection(
             omissions[row.slot] = ("empty_preview",)
 
 
+    @cache
+    def preview(index: int, length: int) -> str:
+        return _preview(*kept[index], length)
+
     def build(lengths: Sequence[int]) -> tuple[str, list[ContextIndexRow]]:
-        trial_rows = [replace(row, description=_shortened(original, length))
-                      for (row, original), length in zip(kept, lengths, strict=True)]
+        trial_rows = [replace(row, description=preview(index, length))
+                      for index, ((row, _), length) in enumerate(zip(kept, lengths, strict=True))]
 
         return _render_full(trial_rows, [item.description for item in trial_rows], generated_at), trial_rows
 
@@ -482,7 +521,7 @@ def render_selection(
         return [min(len(original), cap if row.scroll else max(cap, _DESCRIPTION_FLOOR))
                 for row, original in kept]
 
-    # Leave room for both complete IDs before dropping a recommendation.
+    # Keep the archived message ID visible before dropping a recommendation.
     floor = _DESCRIPTION_FLOOR // 2
     while kept:
         reasons = exceeded(build(capped(floor))[0])

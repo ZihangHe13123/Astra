@@ -157,6 +157,7 @@ def test_history_rechecks_equal_stamps_and_preserves_log_revision(store, monkeyp
     assert first["revision"] != page["revision"]
     tick += 1
     log = queries.query({"method": "session_log", "params": {"name": "demo"}})
+    assert isinstance(log, dict)
     assert log["revision"] == page["revision"]
     assert json.loads(log["records"][0]["raw"])["content"] == "new"
     monkeypatch.setattr(history_index, "_source_digest", lambda _: pytest.fail("stable source hashed again"))
@@ -227,6 +228,24 @@ def test_source_mutation_during_build_retries_before_returning(store, monkeypatc
     result = queries.history("demo")
     assert len(called) == 2
     assert result["messages"][0]["content"] == "after"
+
+
+def test_older_page_after_large_rewrite_replaces_both_private_projections(store):
+    marker = "discarded-history-marker"
+    _write(store.legacy_path, {"messages": [_message(f"{marker}-{i} " + "x" * 2048) for i in range(2400)]})
+    old = queries.history("demo")
+    assert old["has_more"] and old["before"] > 3
+    cache = history_index._cache_path(store)
+    assert marker.encode() in cache.read_bytes()
+
+    _write(store.legacy_path, {"messages": [_message(f"replacement {i}") for i in range(3)]})
+    source = store.legacy_path.read_bytes()
+    page = queries.history("demo", before=old["before"])
+    assert page["revision"] != old["revision"] and not page["has_more"]
+    assert [m["content"] for m in page["messages"]] == [f"replacement {i}" for i in range(3)]
+    assert queries.history("demo") == page
+    assert marker.encode() not in cache.read_bytes()
+    assert store.legacy_path.read_bytes() == source
 
 
 def test_deleted_session_never_returns_cached_history(store):
@@ -317,16 +336,18 @@ def test_corrupt_cache_recovery_retries_only_once(store, monkeypatch):
     assert len(calls) == 2
 
 
-def test_query_worker_handles_multiple_requests_and_exits_at_eof(store):
-    _write(store.legacy_path, {"messages": [_message("hello")]})
+@pytest.mark.parametrize("text", ["hello", "left\u2028中\u2029right 😀"])
+def test_query_worker_handles_multiple_requests_and_exits_at_eof(store, text):
+    _write(store.legacy_path, {"messages": [_message(text)]})
     requests = [{"id": "one", "method": "history", "params": {"name": "demo"}},
                 {"id": "bad", "method": "missing"}, {"id": "two", "method": "commands"}]
     result = subprocess.run([sys.executable, "-m", "agent.ui.queries", "--serve"],
-                            cwd=ROOT, env=os.environ.copy(), text=True, capture_output=True,
+                            cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": "utf-8"}, encoding="utf-8", capture_output=True,
                             input="\n".join(map(json.dumps, requests)) + "\n", timeout=15, check=True)
+    assert len(result.stdout.splitlines()) == len(requests)
     responses = [json.loads(line) for line in result.stdout.splitlines()]
     assert [r["id"] for r in responses] == ["one", "bad", "two"]
-    assert responses[0]["result"]["messages"][0]["content"] == "hello"
+    assert responses[0]["result"]["messages"][0]["content"] == text
     assert responses[1]["ok"] is False
     assert responses[2]["result"] == queries.command_catalog()
 
@@ -359,3 +380,18 @@ def test_turns_started_for_background_work_show_as_notices_not_user_words(store)
                     ("system", "后台任务完成，继续处理：npm test"),
                     ("system", "后台命令结束：npm run lint（失败，退出码 1）"),
                     ("assistant", "the tests passed; lint failed")]
+
+
+def test_history_marks_only_real_peer_mail_as_a_notice_and_preserves_source_identity(store):
+    from agent.ui.session_log import message_source_ref
+
+    display = "PEER ← antigravity · completed · mac:t-123\n### Review\n\nDetails"
+    messages = [_message(display), _message("internal prompt", provenance="peer_message", display_command=display),
+                _message("Here is my review", "assistant")]
+    _write(store.legacy_path, {"messages": messages})
+    for _ in range(2):  # initial projection and the index served from cache
+        rows = queries.history("demo")["messages"]
+        assert [m["role"] for m in rows] == ["user", "system", "assistant"]
+        assert rows[0]["content"] == rows[1]["content"] == display
+        assert rows[1]["source_ref"] == message_source_ref(messages[1], 1)
+    assert store.load(readonly=True)["messages"] == messages

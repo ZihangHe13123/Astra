@@ -45,8 +45,8 @@ class RecommendationCandidate:
     available_at: float = 0.0
     utility: float = 0.0
     cited_messages: tuple[int, ...] = field(default=(), repr=False)
-    # A presentation-only alternative. Keep description intact for ranking and deduplication.
-    display_description: str = field(default="", repr=False)
+    # Presentation only. Ranking and deduplication use description.
+    display_title: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -127,6 +127,9 @@ class ContextIndexRow:
     memory_chain: tuple[MemoryChainNote, ...] = ()
     wiki_page: bool = False
     scroll: tuple[str, int] | None = field(default=None, repr=False)
+    # A preview too long for its room is cut around these words. Its first ``lead`` characters, a title, stay.
+    terms: tuple[str, ...] = field(default=(), repr=False)
+    lead: int = field(default=0, repr=False)
 
 
 @dataclass(frozen=True)

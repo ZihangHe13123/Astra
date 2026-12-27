@@ -107,8 +107,23 @@ struct UIAContext {
         check_hresult(automation->get_ControlViewWalker(walker.put()));
     }
 };
+// UI Automation limits text in UTF-16 code units. Keep strict UTF-8 conversion
+// for malformed input, but never create an unpaired surrogate at our own cut.
+constexpr uint32_t utf16_prefix_length(const wchar_t *text, uint32_t length, uint32_t limit) {
+    const auto count = std::min(length, limit);
+    if (count && count < length && text[count - 1] >= 0xd800 && text[count - 1] <= 0xdbff
+        && text[count] >= 0xdc00 && text[count] <= 0xdfff) return count - 1;
+    return count;
+}
+static_assert(utf16_prefix_length(nullptr, 0, 0) == 0);
+static_assert(utf16_prefix_length(L"\u524d\U0001F600\u540e", 4, 1) == 1);
+static_assert(utf16_prefix_length(L"\u524d\U0001F600\u540e", 4, 2) == 1);
+static_assert(utf16_prefix_length(L"\u524d\U0001F600\u540e", 4, 3) == 3);
+static_assert(utf16_prefix_length(L"\u524d\U0001F600\u540e", 4, 8) == 4);
+
 std::string take_bstr(BSTR value, uint32_t limit) {
-    std::string s = utf8(value, static_cast<int>(std::min<uint32_t>(SysStringLen(value), limit)));
+    const auto count = utf16_prefix_length(value, SysStringLen(value), limit);
+    std::string s = utf8(value, static_cast<int>(count));
     SysFreeString(value);
     return s;
 }

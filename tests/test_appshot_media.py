@@ -134,3 +134,55 @@ def test_session_rename_replacement_fails_closed(bundle, tmp_path, monkeypatch, 
     assert (displaced.stat().st_dev, displaced.stat().st_ino) == original_identity
     assert (displaced / (ref["media_id"] + ".png")).read_bytes() == decoded.png_bytes
     assert (destination.path / "unrelated").read_text() == "preserve me"
+
+
+@pytest.mark.parametrize("has_preflight", [True, False])
+def test_windows_media_transaction_keeps_the_native_delete_gate_on_both_dlls(tmp_path, monkeypatch, has_preflight):
+    """Exercise the Python adapter on every host. Full ACL tests use the Windows helper."""
+    from types import SimpleNamespace
+
+    from agent.runtime import appshot_windows_storage as storage
+
+    pointer = 101
+    events = []
+    code = 10
+
+    def validate(handle):
+        events.append(("check", handle))
+        return code
+
+    library = SimpleNamespace(as_private_media_open=lambda *args: pointer,
+                              as_private_directory_close=lambda handle: events.append(("close", handle)),
+                              as_private_media_delete=lambda handle: events.append(("delete", handle)) or code)
+    if has_preflight:
+        library.as_private_media_preflight_delete = validate
+    monkeypatch.setattr(storage, "native_library", lambda: library)
+    store = storage.WindowsMediaStore(tmp_path)
+    name = "a" * 32 + ".png"
+    (tmp_path / name).write_bytes(b"fixture")
+
+    def read(handle, entry):
+        assert entry == name
+        storage.check(validate(handle))
+
+    monkeypatch.setattr(store, "_read", read)
+    with pytest.raises(AppshotMediaError, match="session_media_authority"):
+        with store.pending_delete(expected_source=tmp_path.parent.lstat()):
+            pytest.fail("a replacement directory must not reach the transaction")
+    assert events == [("close", pointer)]
+    events.clear()
+    with pytest.raises(AppshotMediaError):
+        with store.pending_delete(expected_source=tmp_path.lstat()):
+            pytest.fail("an invalid child should refuse the transaction")
+    assert events == [("check", pointer), ("close", pointer)]
+    code = 0
+    events.clear()
+    with pytest.raises(OSError):
+        with store.pending_delete():
+            raise OSError("commit failed")
+    assert events == [("check", pointer), ("close", pointer)]
+    events.clear()
+    with pytest.raises(AppshotMediaError):
+        with store.pending_delete():
+            code = 10  # The native deletion can still refuse a post-commit change.
+    assert events == [("check", pointer), ("delete", pointer), ("close", pointer)]

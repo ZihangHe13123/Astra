@@ -66,6 +66,10 @@ def recovery_tool_risk(registry: ToolRegistry, name: str, arguments: Any = None)
         reads = {"list"} if name == "team_task" else {"list", "status"}
         return "read" if action in reads else "write"
     tool = registry.get(name)
+    # Network access alone says nothing about side effects. Only an
+    # explicitly idempotent public lookup is a read for worker recovery.
+    if tool is not None and tool.risk == "network" and tool.public_web_read is True and tool.idempotent is True:
+        return "read"
     return str(tool.risk) if tool is not None else "write"
 
 
@@ -110,7 +114,7 @@ _UNREPORTED_OUTCOME_CODES = frozenset({
 })
 
 
-def tool_outcome_unknown(result: Any) -> bool:
+def tool_outcome_unknown(result: Any, *, tool_name: str = "") -> bool:
     """Whether a mutating call may have taken effect without saying so.
 
     A call that was cut off (timeout, crash, lost connection) or that marks
@@ -121,19 +125,31 @@ def tool_outcome_unknown(result: Any) -> bool:
     """
     if not isinstance(result, dict):
         return False
-    encoded = json.dumps(result, default=str)
-    if "unknown_outcome" in encoded or "outcome_unknown" in encoded:
-        return True
-    if not result.get("error"):
+    if result.get("not_executed") is True:
         return False
-    if result.get("not_executed"):
-        return False
-    if result.get("partial"):
+    # A successful command can print any words, including the names of these
+    # states. Only the tool's structured receipt reports its own outcome.
+    code = str(result.get("code") or result.get("error_type") or "")
+    if (result.get("outcome_unknown") is True or result.get("unknown_outcome") is True
+            or result.get("status") in ("unknown_outcome", "outcome_unknown")
+            or code.endswith(("unknown_outcome", "outcome_unknown"))):
         return True
     execution = result.get("execution")
     if isinstance(execution, dict):
+        # For process_cancel, cancelled is the requested outcome of a known run.
+        # A surviving child or an inconclusive stop reports status "unknown".
+        if (tool_name == "process_cancel" and execution.get("status") == "cancelled"
+                and execution.get("process_id") and not result.get("error") and not result.get("partial")):
+            return False
+        # Python can return partial stdout with an empty error on timeout.
+        # A tracked background run is still observable through its handle.
+        if execution.get("status") == "running" and not result.get("error"):
+            return False
         return not (execution.get("status") == "completed" and type(execution.get("exit_code")) is int)
-    code = str(result.get("code") or result.get("error_type") or "")
+    if not result.get("error"):
+        return False
+    if result.get("partial"):
+        return True
     # An error with no code never went through a tool's own failure report.
     return not code or code in _UNREPORTED_OUTCOME_CODES or code.endswith(("timeout", "timed_out"))
 

@@ -17,6 +17,74 @@ def run(coro):
     return asyncio.run(coro)
 
 
+@pytest.mark.parametrize("original, old, new, expected", [
+    (b"\xef\xbb\xbfstart\r\nend\r\n", "start", "a\nb", b"\xef\xbb\xbfa\r\nb\r\nend\r\n"),
+    (b"start\r\nend", "end", "a\nb", b"start\r\na\r\nb"),
+    (b"start\r\nend\r\n", "start\nend", "a\r\nb", b"a\r\nb\r\n"),
+    (b"start\r\nend\n", "end", "a\nb", b"start\r\na\nb\n"),
+    (b"start\nend\n", "start", "a\nb", b"a\nb\nend\n"),
+    (b"start\r\nend\r\n", "\nend", "\na\nb", b"start\r\na\r\nb\r\n"),
+    (b"start\r\nend\n", "\nend", "", b"start\n"),
+    (b"start\r\nend", "\n", "\nextra\n", b"start\r\nextra\r\nend"),
+    (b"\nstart\r\n", "\nstart", "\nnext", b"\nnext\r\n"),
+])
+def test_edit_multiline_replacement_uses_local_line_endings(tmp_path, original, old, new, expected):
+    target = tmp_path / "note.txt"
+    target.write_bytes(original)
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    result = run(registry.execute("edit_file", {"path": target.name, "old": old, "new": new}))
+    assert not result["error"]
+    assert target.read_bytes() == expected
+    assert json.loads(result["output"])["after_sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+@pytest.mark.parametrize("name", ["note.txt", "AGENTS.md"])
+@pytest.mark.parametrize("index, expected", [
+    (0, b"X\nY\na\nb\r\nc"),
+    (1, b"a\nX\nY\nb\r\nc"),
+    (2, b"a\nb\r\nX\r\nY\r\nc"),
+    (3, b"a\nb\r\nc\r\nX\r\nY"),
+])
+def test_insert_keeps_unrelated_endings_and_publishes_approved_bytes(tmp_path, name, index, expected):
+    target = tmp_path / name
+    bom = b"\xef\xbb\xbf"
+    target.write_bytes(bom + b"a\nb\r\nc")
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    cards = []
+
+    async def approve(card):
+        cards.append(card["kind"])
+        return "once"
+
+    registry.set_approval_handler(approve)
+    result = run(registry.execute("str_replace_editor", {
+        "command": "insert", "path": name, "new_str": "X\nY", "insert_line": index,
+    }))
+    assert not result["error"]
+    assert cards == (["protected_instruction_file"] if name == "AGENTS.md" else [])
+    assert target.read_bytes() == bom + expected
+
+
+@pytest.mark.parametrize("original, expected", [
+    (b"", b"A\nB\n"),
+    (b"\xef\xbb\xbf", b"\xef\xbb\xbfA\nB\n"),
+    (b"a\r\n", b"A\r\nB\r\na\r\n"),
+])
+def test_insert_at_zero_handles_empty_lines_and_bom(tmp_path, original, expected):
+    target = tmp_path / "AGENTS.md"
+    target.write_bytes(original)
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    registry.set_approval_handler(lambda _: asyncio.sleep(0, result="once"))
+    result = run(registry.execute("str_replace_editor", {
+        "command": "insert", "path": target.name, "new_str": "A\r\nB", "insert_line": 0,
+    }))
+    assert not result["error"]
+    assert target.read_bytes() == expected
+
+
 def symlink(link, target):
     try:
         link.symlink_to(target)

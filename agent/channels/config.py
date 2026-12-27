@@ -14,13 +14,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agent.runtime.paths import state_path
 from agent.runtime.reasoning_efforts import REASONING_EFFORTS
 
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_PATH = PROJECT_ROOT / ".astra" / "channels.json"
 # Problems already logged, so a file read for every message does not repeat them.
 _REPORTED: set[str] = set()
 
@@ -165,7 +165,8 @@ class OneBotConfig:
 class WeixinConfig:
     """WeChat through Tencent's iLink Bot API (see :mod:`agent.channels.weixin`).
 
-    ``allow_users`` empty means only the WeChat user who scanned the login code.
+    The user who scanned the code always has full access. Other users in
+    ``allow_users`` can only chat and look up public web pages.
     """
 
     enabled: bool = False
@@ -239,7 +240,7 @@ class ChannelsConfig:
 
 
 def channels_config_path(path: str | Path | None = None) -> Path:
-    return Path(path or os.getenv("ASTRA_CHANNEL_CONFIG", "") or DEFAULT_CONFIG_PATH)
+    return Path(path or os.getenv("ASTRA_CHANNEL_CONFIG", "") or state_path("channels.json"))
 
 
 def set_channel_setting(section: str, key: str, value: Any, path: str | Path | None = None) -> Path:
@@ -253,7 +254,7 @@ def set_channel_setting(section: str, key: str, value: Any, path: str | Path | N
         current = data.get(section)
         data[section] = {**(current if isinstance(current, dict) else {}), key: value}
 
-    return update_preferences(channels_config_path(path), change, keep_unreadable=True)
+    return update_preferences(channels_config_path(path), change, keep_unreadable=True, allow_utf8_bom=True)
 
 
 def set_channel_enabled(section: str, enabled: bool, path: str | Path | None = None) -> Path:
@@ -270,13 +271,17 @@ def load_channels_config(path: str | Path | None = None, *, strict: bool = False
     data: dict[str, Any] = {}
     if source.exists():
         try:
-            loaded = json.loads(source.read_text(encoding="utf-8"))
+            loaded = json.loads(source.read_text(encoding="utf-8-sig"))
             if not isinstance(loaded, dict):
                 raise ValueError("channels.json does not hold a JSON object")
             data = loaded
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             if strict:
                 raise
+            message = f"Could not read {source}. Using default channel settings."
+            if message not in _REPORTED:
+                _REPORTED.add(message)
+                logger.warning("%s", message)
             data = {}
 
     onebot_data = data.get("qq") or data.get("onebot") or {}

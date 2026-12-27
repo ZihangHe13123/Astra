@@ -14,7 +14,10 @@ const STREAM_BACKLOG_LIMIT = 8 * 1024 * 1024;
 /** What is kept for a phone to catch up: a count, and bytes, since one `history` event can be several MiB. */
 const REPLAY_EVENTS = 4000;
 const REPLAY_BYTES = STREAM_BACKLOG_LIMIT;
+/** How long answers already under way get to finish when the gateway stops. */
+const STOP_GRACE_MS = 1000;
 const HEARTBEAT_MS = 20_000;
+const STREAM_FLUSH_DELAYS_MS = [40, 350];
 const WIPING = "正在清除数据，请稍后再试。";
 const WIPED = "数据刚清除过，这一步没有执行。请在重新载入后再试。";
 /** How long a wipe waits for phones' calls already running before it gives up. */
@@ -36,7 +39,7 @@ const PHONE_HEAD = '<meta name="viewport" content="width=device-width, initial-s
   + '<meta name="apple-mobile-web-app-title" content="Astra"/><link rel="manifest" href="./manifest.webmanifest"/>'
   + '<link rel="apple-touch-icon" href="./phone/icon-180.png"/><script src="./phone/bridge.js"></script>';
 
-type Stream = { deviceId: string; response: ServerResponse };
+type Stream = { deviceId: string; response: ServerResponse; flushes?: ReturnType<typeof setTimeout>[] };
 export type PhoneInvoke = (deviceId: string, method: PhoneInvokeMethod, args: unknown[]) => Promise<unknown> | unknown;
 export type PhoneGatewayOptions = {
   /** The phone's own files (dist/phone): the bridge script, manifest, service worker and icons. */
@@ -106,7 +109,11 @@ export class PhoneGateway {
     const server = this.server; this.server = undefined; this.boundPort = 0;
     // Nothing is kept for a phone while none can connect; one resuming from before reloads.
     this.forget();
-    if (server) await new Promise<void>(done => server.close(() => done()));
+    if (!server) return;
+    // A browser opens connections ahead of use, and closing alone waits for them for as long as it keeps them.
+    const rest = setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS);
+    await new Promise<void>(done => server.close(() => done()));
+    clearTimeout(rest);
   }
 
   dispose() { this.stopRevoked(); return this.stop(); }
@@ -264,7 +271,7 @@ export class PhoneGateway {
       Connection: "keep-alive", "X-Accel-Buffering": "no" });
     const stream: Stream = { deviceId, response };
     // The response's close is the connection ending; a request's close can come as soon as its (empty) body is read.
-    response.on("close", () => this.streams.delete(stream));
+    response.on("close", () => this.detach(stream));
     const after = url.searchParams.has("after") ? Number(url.searchParams.get("after")) : undefined;
     if (after !== undefined && Number.isSafeInteger(after)) {
       const missed = this.recent.filter(item => item.seq > after);
@@ -290,10 +297,26 @@ export class PhoneGateway {
     // A phone that stopped reading is dropped; it reconnects and catches up or reloads.
     if (stream.response.writableLength > STREAM_BACKLOG_LIMIT) { this.close(stream); return; }
     stream.response.write(text);
+    // WebKit can buffer the last packet. The first idle comment usually releases it,
+    // but may travel in that same packet. Send one more after a longer quiet period.
+    // Comments never increment seq or start more timers. refresh() also rearms a fired timer.
+    if (text.startsWith(":")) return;
+    if (stream.flushes) {
+      for (const timer of stream.flushes) timer.refresh();
+    } else {
+      stream.flushes = STREAM_FLUSH_DELAYS_MS.map(delay => setTimeout(() => {
+        if (this.streams.has(stream)) this.write(stream, ":\n\n");
+      }, delay));
+    }
+  }
+
+  private detach(stream: Stream) {
+    for (const timer of stream.flushes ?? []) clearTimeout(timer);
+    this.streams.delete(stream);
   }
 
   private close(stream: Stream) {
-    this.streams.delete(stream);
+    this.detach(stream);
     stream.response.end();
   }
 

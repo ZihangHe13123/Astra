@@ -1,5 +1,6 @@
 import React, {useEffect, useRef, useState} from "react";
-import {Box, Text, useInput} from "ink";
+import { Box, useInput } from "ink";
+import { Text } from "../terminal-label.js";
 import {escapeApprovalDisplayText} from "@astra/ui-core/approval-display";
 import type {RewindAction, RewindPage, RewindResult, RewindScope, RewindSource} from "../types.js";
 import {useTheme} from "../theme-context.js";

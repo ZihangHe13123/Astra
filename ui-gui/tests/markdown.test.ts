@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Code } from "mdast";
 import { Markdown } from "../src/renderer/markdown.js";
+import { resolveAgainst } from "../src/renderer/doc-preview.js";
 import { suggestionMarkdown } from "../src/renderer/suggestion-markdown.js";
 import { MAX_HIGHLIGHT_CHARS, remarkCodeMetadata } from "../src/renderer/code-markdown.js";
 
@@ -21,6 +22,31 @@ test("shared rich Markdown retains GFM, escaped HTML, and existing link restrict
   assert.match(html, /<h1>标题<\/h1>/); assert.match(html, /<strong>粗体<\/strong>/);
   assert.match(html, /<del>旧文<\/del>/); assert.match(html, /<table>/); assert.match(html, /type="checkbox"/);
   assert.doesNotMatch(html, /<script|href="javascript:/i);
+});
+
+test("Chinese punctuation can meet emphasis delimiters in running text", () => {
+  for (const phrase of ["说明……", "补充——", "请看〈安排〉", "参考〔附表〕"]) {
+    assert.equal(render(`**${phrase}**接着写`), `<p><strong>${phrase}</strong>接着写</p>`);
+    assert.equal(render("`**" + phrase + "**接着写`"), `<p><code>**${phrase}**接着写</code></p>`);
+  }
+  assert.equal(render("**注意：**这一步"), "<p><strong>注意：</strong>这一步</p>");
+  assert.equal(render("请看**“高优先级”**的任务"), "<p>请看<strong>“高优先级”</strong>的任务</p>");
+  assert.equal(render("**注意：**这一步。**“高优先级”**的。"),
+    "<p><strong>注意：</strong>这一步。<strong>“高优先级”</strong>的。</p>");
+  assert.equal(render("`**注意：**这一步` 和 **正常** *text*"),
+    "<p><code>**注意：**这一步</code> 和 <strong>正常</strong> <em>text</em></p>");
+  assert.equal(render("\\*\\*注意：\\*\\*这一步"), "<p>**注意：**这一步</p>");
+  assert.match(render("```text\n**注意：**这一步\n```"), />\*\*注意：\*\*这一步\n<\/code>/);
+  assert.match(render("[**注意：**这一步](周报.md)"), /<strong>注意：<\/strong>这一步<\/a>/);
+});
+
+test("chat links resolve the actual encoded destinations emitted by Markdown", () => {
+  const encoded = render("[编号](周报%231%26附件.md)").match(/<a href="([^"]+)"/)?.[1];
+  assert.equal(resolveAgainst(undefined, encoded ?? ""), "周报#1&附件.md");
+  const html = render("[周报](周报.md) [空格](<一 周.md>) [绝对](/tmp/周%20报.md) [盘符](C:\\报告\\周报.md)");
+  assert.deepEqual([...html.matchAll(/<a href="([^"]*)"/g)].map(m => resolveAgainst(undefined, m[1])),
+    ["周报.md", "一 周.md", "/tmp/周 报.md", "C:\\报告\\周报.md"]);
+  assert.doesNotMatch(render("[不可用](file:///tmp/周报.md) [不可用](data:text/plain,abc)"), /href="(?:file|data):/);
 });
 
 test("suggestion outlines keep sections, items and indented details apart from ordinary Markdown", () => {
@@ -97,4 +123,32 @@ test("math-aware rendering never changes the original message value", () => {
   const before = input;
   const html = render(input);
   assert.equal(input, before); assert.match(html, /class="katex/); assert.match(html, /print/);
+});
+
+test("remote Markdown images offer their host and description without loading", () => {
+  const text = "![查看示意图](https://images.example.test/private/path.png?ref=fixture)";
+  const html = render(text);
+  assert.doesNotMatch(html, /<img\b|private\/path|ref=fixture/);
+  assert.match(html, /<button\b/);
+  assert.match(html, /images\.example\.test/);
+  assert.match(html, /查看示意图/);
+});
+
+test("disabled Markdown images stay plain text", () => {
+  const html = renderToStaticMarkup(React.createElement(Markdown, {
+    text: "![说明](https://images.example.test/pixel.png)", disableImages: true, fail() {},
+  }));
+  assert.match(html, /说明/);
+  assert.doesNotMatch(html, /<img\b|<button\b|images\.example\.test/);
+});
+
+test("a report from another agent is laid out to read: nothing in it runs, loads or opens a file", () => {
+  const text = "**检查** [文件](./readme.md) [绝对](/Users/demo/a.md) [网址](https://example.org)\n\n![示意](./a.png) ![远程](https://example.org/a.png)\n\n```card\n<p>hi</p>\n```\n\n```card\n<p>unfinished";
+  const shown = renderToStaticMarkup(React.createElement(Markdown, { text, readOnly: true, fail() {} }));
+  assert.match(shown, /<strong>检查<\/strong>/);
+  assert.deepEqual([...shown.matchAll(/<a [^>]*href="([^"]*)"/g)].map(m => m[1]), ["https://example.org"]);
+  assert.ok(shown.includes("文件") && shown.includes("绝对") && shown.includes("示意") && shown.includes("远程"));
+  assert.doesNotMatch(shown, /<iframe|<img|加载图片|查看卡片|可交互卡片/);
+  assert.match(shown, /&lt;p&gt;hi&lt;\/p&gt;/, "a card is there as its source");
+  assert.match(render(text), /可交互卡片/, "the conversation's own cards still run");
 });

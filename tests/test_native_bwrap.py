@@ -338,12 +338,16 @@ def test_linux_host_once_and_return_to_namespace(native, tmp_path, tier):
 def test_native_linux_persistent_bash(native):
     root = Path(native.workdir)
     (root / "sub").mkdir()
+    native.persistent_bash_timeout = 5
 
     async def scenario():
         reg = registry(native)
         try:
             r = await reg.execute("bash", {"command": "cd sub; export ASTRA_TEST_SESSION=yes"})
             assert not r["error"], r
+            payload = "n" * 10240
+            r = await reg.execute("bash", {"command": f"test -t 0 && printf %s '{payload}'"})
+            assert not r["error"] and r["output"] == payload
             r = await reg.execute("bash", {"command": 'printf "%s | %s" "$PWD" "$ASTRA_TEST_SESSION"'})
             assert r["output"].strip() == str(root / "sub") + " | yes", r
             native.close_persistent_bash()

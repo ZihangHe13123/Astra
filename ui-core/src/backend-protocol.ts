@@ -16,6 +16,7 @@ const errorTypes = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "
 type Envelope = {
   type?: string; event_id?: string; cursor?: number; replayable?: boolean; replayed?: boolean; sequence?: number; generation?: string;
   request_id?: unknown; retryable?: unknown; process_id?: unknown; task?: unknown; call_id?: string; calls?: unknown;
+  owner_task?: string;
 };
 
 /**
@@ -38,6 +39,27 @@ function journaledTaskId(event: Envelope): string | undefined {
 const finalTaskStatuses = new Set(["completed", "failed", "cancelled", "interrupted", "done_verified"]);
 export function terminalTaskStatus(status: unknown): boolean {
   return typeof status === "string" && finalTaskStatuses.has(status);
+}
+
+/** File reports and delegate events carry the storage scope of the branch in session_id.
+ * Only the main branch can be identified by the logical name alone. */
+export function sessionStorageScope(name: string, branch = "main", storage?: string): string | undefined {
+  return storage || (branch === "main" ? name : undefined);
+}
+
+/** Older hosts did not identify the owner. Only bind a legacy card for a known foreground call. */
+export function withApprovalOwner<T extends { type: string; owner_task?: string; channel?: string }>(
+  request: T, task: { id?: string; status?: string } | null | undefined, currentCall: boolean,
+): T {
+  if (request.owner_task !== undefined || request.channel || !currentCall || !task?.id ||
+      !["pending", "running", "cancelling"].includes(task.status ?? "")) return request;
+  return { ...request, owner_task: task.id };
+}
+
+/** A replayed terminal can precede the current approval when /resume reused its task id. */
+export function approvalEnded(request: Envelope, taskId: string | undefined, before?: number): boolean {
+  return !!taskId && request.owner_task === taskId
+    && (before === undefined || request.cursor === undefined || request.cursor < before);
 }
 
 /** A command acknowledgement does not own the task still running beside it. */
@@ -82,12 +104,18 @@ export class EventDeliveryState {
   private settled = new Set<string>();
   /** The newest journal cursor applied to each run and task: a replayed older event cannot undo a newer one. */
   private latest = new Map<string, number>();
+  private taskEnds = new Map<string, number>();
+  private lastStart?: TaskStart;
+  private approvalFloor = 0;
   /** Newest opening or receipt for each provider id. A later batch may reuse an id. */
   private toolBoundaries = new Map<string, number>();
   private failed = new Set<number>();
   private highWater = 0;
   private generation = "";
   private sequence = 0;
+  private generationFloor = 0;
+  private previousGapAfter = -1;
+  private ambiguousThrough = -1;
   private completedThrough = 0;
   private gapFloor: number | undefined;
 
@@ -98,6 +126,13 @@ export class EventDeliveryState {
   get hasPendingDelivery(): boolean {
     return this.failed.size > 0 || this.gapFloor !== undefined;
   }
+  /** A resume can reuse its task id, so only calls preceding the terminal cursor are unconfirmed. */
+  batchEnd(event: Envelope): number | undefined {
+    // Earlier hosts omitted the owner. Their calls follow the latest foreground start.
+    const owner = event.owner_task ?? this.lastStart?.id;
+    const end = owner ? this.taskEnds.get(owner) : undefined;
+    return end !== undefined && event.cursor! < end ? end : undefined;
+  }
   duplicate(event: Envelope): boolean {
     const control = controlRequests[event.type ?? ""];
     const entity = lifecycleEntity(event);
@@ -105,13 +140,32 @@ export class EventDeliveryState {
     // done in that case and is the only receipt that can release a busy composer.
     const terminal = event.type === "task_status" && entity !== undefined
       && terminalTaskStatus((event.task as {status?: unknown}).status);
+    // A side command can finish while the foreground is waiting for approval. For an explicitly
+    // owned card use its task boundary. Independent cards wait for their own resolution.
+    const request = event.type === "tool_approval_request" && typeof event.owner_task === "string";
+    const approval = request || event.type === "approval_resolved" || event.type === "approval_response_rejected";
+    // An owned batch can still be placed on this turn. Its terminal task record can come later
+    // on the same recovery page, while an unrelated command's done owns no such batch.
+    const ownedBatch = event.type === "tool_calls" && !!event.owner_task;
     return Boolean(event.event_id && this.seen.has(event.event_id))
       || Boolean(event.replayed && typeof event.cursor === "number"
-        && (event.cursor <= this.cursor || event.cursor < this.completedThrough && event.type !== "process_status" && !terminal))
+        && (event.cursor <= this.cursor || approval && event.cursor <= this.approvalFloor
+          || request && event.owner_task && event.cursor < Math.max(this.lastStart?.cursor ?? 0, this.taskEnds.get(event.owner_task) ?? 0)
+          || event.type === "tool_calls" && event.cursor < (this.lastStart?.cursor ?? 0)
+          || event.cursor < this.completedThrough && event.type !== "process_status" && !terminal && !approval && !ownedBatch))
       || Boolean(event.replayed && event.type === "tool_progress" && event.call_id
         && event.cursor! <= (this.toolBoundaries.get(event.call_id) ?? -1))
       || Boolean(control && typeof event.request_id === "string" && this.settled.has(`${control}:${event.request_id}`))
       || (entity !== undefined && event.cursor! < (this.latest.get(entity) ?? 0));
+  }
+  /** Reconnecting to an older journal is distinct from filling a gap observed on this connection. */
+  recoversLiveStart(cursor: number | undefined): boolean {
+    return this.gapFloor !== undefined && cursor !== undefined && cursor > this.generationFloor;
+  }
+  /** Without an opening id, the missing events may contain both a result and the next batch. */
+  ambiguousReceipt(id: string): boolean {
+    const last = this.toolBoundaries.get(id);
+    return last !== undefined && last <= this.ambiguousThrough;
   }
   gap(event: Envelope): boolean {
     if (event.replayed || !event.generation || !Number.isSafeInteger(event.sequence)) return false;
@@ -119,7 +173,19 @@ export class EventDeliveryState {
     // Newer live events may arrive before their recovery page. Keep the
     // applied cursor before the gap so those missing events are not deduped.
     if (gap && this.gapFloor === undefined) this.gapFloor = this.cursor;
-    if (this.generation !== event.generation) this.sequence = 0;
+    if (gap) {
+      // Two missing frames can hide a receipt and a reused id's next opening, even across
+      // separate gaps. A lone missed progress frame cannot hide both.
+      if (event.cursor! > this.highWater + (event.replayable ? 1 : 0)) {
+        this.ambiguousThrough = event.sequence! > this.sequence + 2 ? this.highWater : this.previousGapAfter;
+      }
+      this.previousGapAfter = this.highWater;
+    }
+    if (this.generation !== event.generation) {
+      this.sequence = 0;
+      this.generationFloor = event.cursor ?? this.highWater;
+      this.previousGapAfter = this.ambiguousThrough = -1;
+    }
     this.generation = event.generation;
     this.sequence = Math.max(this.sequence, event.sequence!);
     return gap;
@@ -138,6 +204,16 @@ export class EventDeliveryState {
     if (this.toolBoundaries.size > 4096) this.toolBoundaries.delete(this.toolBoundaries.keys().next().value!);
   }
   acknowledge(event: Envelope, success: boolean): void {
+    // A new backend cannot decide cards from the one that disconnected, even with a gap open.
+    if (success && event.type === "backend_hello") this.approvalFloor = this.highWater;
+    const task = success && journaledTaskId(event);
+    if (task && event.type === "task_started" && event.cursor! > (this.lastStart?.cursor ?? 0)) {
+      this.lastStart = { id: task, cursor: event.cursor! };
+    }
+    if (task && event.type === "task_status" && terminalTaskStatus((event.task as { status?: unknown }).status)) {
+      this.taskEnds.set(task, Math.max(this.taskEnds.get(task) ?? 0, event.cursor!));
+      if (this.taskEnds.size > 1024) this.taskEnds.delete(this.taskEnds.keys().next().value!);
+    }
     if (success && Number.isSafeInteger(event.cursor)) {
       if (event.type === "tool_result" && event.call_id) this.recordBoundary(event.call_id, event.cursor!);
       if (event.type === "tool_calls" && Array.isArray(event.calls)) {
@@ -245,7 +321,10 @@ export function createBackendEventReceiver(
     try {
       if (event.type === "tool_calls" && envelope.replayed) {
         const calls = delivery.pendingCalls(event);
-        if (calls?.length) handle({ ...event, calls });
+        const closed = delivery.batchEnd(event);
+        if (calls?.length) handle({ ...event, calls, ...(closed ? { unconfirmed: true, closed_cursor: closed } : {}) });
+      } else if (event.type === "tool_result" && !event.opening_event_id && event.call_id && delivery.ambiguousReceipt(event.call_id)) {
+        handle({ ...event, unbound: true });
       } else handle(event);
       delivery.acknowledge(envelope, true);
       if (event.type === "event_replay_complete" && !event.has_more) {

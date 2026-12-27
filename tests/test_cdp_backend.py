@@ -462,17 +462,34 @@ class TestRegisterWithBackend:
 
     @requires_native_chrome_interactive
     def test_browser_screenshot_tool_returns_verified_attachment(self, tmp_path):
-        async def _test():
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<body><h1>Visible browser content</h1></body>")
+
+        cards = []
+
+        async def approve(card):
+            cards.append(card["kind"])
+            return "once" if card["kind"] == "private_web" else "deny"
+
+        async def _test(url):
             backend = CdpBrowserBackend(find_chrome(), timeout=15)
             registry = ToolRegistry(policy=ToolPolicy(mode="permissive"))
             manager = BrowserSessionManager(path=tmp_path / "browser.db")
             register_browser_tools(registry, manager=manager, backend=backend)
+            registry.set_approval_handler(approve)
             output_path = tmp_path / "verified-browser-shot.png"
             try:
                 opened = await registry.execute(
                     "browser_open",
                     {
-                        "url": "data:text/html,<body><h1>Visible browser content</h1></body>",
+                        "url": url,
                         "extract": False,
                     },
                 )
@@ -488,10 +505,18 @@ class TestRegisterWithBackend:
                 assert payload["type"] == "image_attachment"
                 assert payload["image_paths"] == [str(output_path)]
                 assert output_path.is_file() and output_path.stat().st_size > 0
+                assert cards == ["private_web"]
             finally:
                 await backend.close_connection()
 
-        run(_test())
+        with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                run(_test(f"http://127.0.0.1:{server.server_port}/"))
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 # ---------------------------------------------------------------------------
@@ -869,3 +894,149 @@ class TestFixWslUrl:
         assert backend._fix_wsl_url("ws://127.0.0.1:9222/devtools/page/x") == (
             "ws://172.25.0.1:9222/devtools/page/x"
         )
+
+
+def test_debug_launch_omits_wildcard_address(tmp_path, monkeypatch):
+    spawn = mock.AsyncMock(side_effect=OSError("test launch stopped"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    conn = CdpConnection("fixture-chrome", user_data_dir=str(tmp_path))
+    with pytest.raises(OSError, match="test launch stopped"):
+        run(conn.start())
+    args = spawn.await_args.args
+    assert any(a.startswith("--remote-debugging-port=") for a in args)
+    assert all("0.0.0.0" not in a for a in args)
+
+
+@pytest.mark.parametrize(("host", "endpoint", "expected"), [
+    ("127.0.0.1", "ws://10.0.0.5:9222/page", None),
+    ("localhost", "ws://unrelated.test/page", None),
+    ("127.0.0.1", "ws://127.0.0.1:9222/page", "ws://127.0.0.1:9222/page"),
+    ("localhost", "ws://localhost:9222/page", "ws://localhost:9222/page"),
+    ("::1", "ws://127.0.0.1:9222/page", "ws://[::1]:9222/page"),
+    ("172.16.1.1", "ws://127.0.0.1:9222/page", "ws://172.16.1.1:9222/page"),
+    ("172.16.1.1", "ws://10.0.0.5:9222/page", None),
+])
+def test_existing_debugger_checks_returned_endpoint(host, endpoint, expected, monkeypatch):
+    from urllib.request import urlopen
+
+    monkeypatch.setattr(cdp_backend_mod, "_is_wsl", lambda: host == "172.16.1.1")
+    monkeypatch.setattr(cdp_backend_mod, "_get_windows_gateway", lambda: "172.16.1.1")
+    targets = [{"type": "page", "id": "page", "url": "https://page.test/", "webSocketDebuggerUrl": endpoint}]
+    listing = mock.Mock(spec=urlopen)
+    listing.return_value.read.return_value = json.dumps(targets).encode()
+    monkeypatch.setattr(cdp_backend_mod.urllib.request, "urlopen", listing)
+    connect = mock.AsyncMock()
+    monkeypatch.setattr(CdpConnection, "_connect_page", connect)
+    result = run(CdpBrowserBackend("/fake/chrome").connect_existing(host=host, port=9222))
+    authority = "[::1]" if host == "::1" else host
+    assert listing.call_args.args[0] == f"http://{authority}:9222/json/list"
+    if expected:
+        assert result.startswith("Connected")
+        connect.assert_awaited_once_with(expected)
+    else:
+        assert result.startswith("[Browser]")
+        connect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["attached", "mixed", "lost"])
+def test_attached_handoff_never_replaces_a_live_target(monkeypatch, mode):
+    from agent.runtime import cdp_backend
+
+    pages = []
+    url = "https://example.test/account"
+
+    class Page:
+        def __init__(self, *args, target_id="", **kwargs):
+            self.target_id = target_id or "managed"
+            self.is_connected = False
+            self.url = url
+            pages.append(self)
+
+        async def start(self):
+            self.is_connected = True
+
+        async def close(self):
+            self.is_connected = False
+
+        async def navigate(self, address, **kwargs):
+            self.url = address
+
+        async def get_url(self):
+            return self.url
+
+        async def create_page(self, address):
+            page = Page()
+            await page.start()
+            await page.navigate(address)
+            return page
+
+    monkeypatch.setattr(cdp_backend, "CdpConnection", Page)
+    monkeypatch.setattr(cdp_backend, "interactive_dependency_available", lambda: True)
+    monkeypatch.setattr(cdp_backend, "list_existing_targets", mock.AsyncMock(return_value=[{
+        "id": "personal", "url": url, "title": "account", "ws_url": "ws://127.0.0.1:9222/devtools/page/personal"
+    }]))
+
+    async def scenario():
+        backend = CdpBrowserBackend("/unused")
+        try:
+            await backend.connect_existing(port=9222, tab_id="user")
+            original = pages[0]
+            if mode == "mixed":
+                managed = await backend.ensure_connection("owned", url="https://managed.test/")
+                await backend.interactive_handoff(tab_id="owned", url="https://managed.test/")
+                assert not managed.is_connected
+            before = list(pages)
+            await backend.interactive_handoff(tab_id="user", url=url, profile_dir="different")
+            original.url = "https://example.test/after-user-input"
+            if mode == "lost":
+                await original.close()
+                with pytest.raises(RuntimeError, match="reconnect"):
+                    await backend.interactive_resume(tab_id="user", url=url)
+            else:
+                resumed = await backend.interactive_resume(tab_id="user", url=url)
+                assert original.url in resumed and original.is_connected
+                assert backend._connections["user"] is original
+            assert pages == before
+        finally:
+            await backend.close_connection()
+        assert not any(p.is_connected for p in pages)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["denied", "disconnected", "cancelled", "loaded", "timeout"])
+def test_navigation_reports_the_result_and_unsubscribes(monkeypatch, outcome):
+    async def scenario():
+        connection = CdpConnection("/unused", page_ws_url="ws://fixture")
+        waiting = []
+
+        async def send(method, params):
+            assert method == "Page.navigate"
+            waiter, = connection._event_waiters["Page.loadEventFired"]
+            waiting.append(waiter)
+            if outcome == "denied":
+                return {"frameId": "stale", "errorText": "net::ERR_NAME_NOT_RESOLVED"}
+            if outcome == "disconnected":
+                raise ConnectionError("socket unavailable")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            if outcome == "loaded":
+                waiter.set_result({})
+            return {"frameId": "current"}
+
+        monkeypatch.setattr(connection, "send", send)
+        operation = connection.navigate("https://example.test", wait_ms=1)
+        if outcome == "denied":
+            with pytest.raises(RuntimeError, match="net::ERR_NAME_NOT_RESOLVED"):
+                await operation
+        elif outcome == "disconnected":
+            with pytest.raises(ConnectionError):
+                await operation
+        elif outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+        else:
+            assert await operation == "current"
+        assert waiting[0].done() and not connection._event_waiters.get("Page.loadEventFired")
+
+    run(scenario())

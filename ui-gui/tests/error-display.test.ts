@@ -50,6 +50,19 @@ const row = (content: string, recovery?: Recovery) => renderToStaticMarkup(React
   message: { id: "e1", role: "error", content }, timeline: false, reasoning: true, expanded: new Map(), fail: () => {}, recovery }));
 const recovery: Recovery = { retry: () => {}, models: () => {}, account: () => {} };
 
+test("a 402 explains the low balance and offers account, model selection and retry", () => {
+  const raw = rejected(402);
+  assert.deepEqual(errorDisplay(raw), {
+    title: "模型账号余额不足", advice: "充值后再试，或者换一个模型。", account: true, models: true, retry: true, raw,
+  });
+  const rendered = row(raw, recovery);
+  assert.match(rendered, /模型账号余额不足/);
+  assert.match(rendered, /充值后再试，或者换一个模型。/);
+  assert.match(rendered, />检查账号<\/button>/);
+  assert.match(rendered, />换模型<\/button>/);
+  assert.match(rendered, />重试<\/button>/);
+});
+
 test("the newest failure offers what can help it; an older one only explains itself", () => {
   const latest = row(timedOut, recovery);
   assert.match(latest, /模型响应超时/);

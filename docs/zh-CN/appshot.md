@@ -10,7 +10,7 @@ macOS 和 Windows 可用快捷键把一个窗口的截图与可用界面文字�
 
 ## 安装
 
-需要交互式 Astra TUI。Windows x64 的原生辅助程序通过以下命令构建并安装：
+Astra 桌面端和交互式 TUI 都能接收截图。Windows x64 用户可运行以下命令构建并安装原生辅助程序。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_windows_computer_helper.ps1 -Configuration release -Install
@@ -24,11 +24,13 @@ macOS 需要 14+，使用 `./scripts/build_macos_computer_helper.sh` 构建并�
 
 ## 捕获与发送
 
-首次捕获前在目标 TUI 中实际按一次键。只打开终端或后台查询状态不算选定接收方。切到来源应用按 **Control+Shift+Z**，最近活跃的合格 TUI 会收到草稿占位符；添加问题后明确按 Enter 才发送。多个 TUI 活动时间相同会拒绝，而不是广播。
+在桌面端选中已连接的对话，把焦点切到桌面窗口或按一次键。使用 TUI 时，在目标终端按一次键。仅打开终端或查询后台状态不会选中接收方。
+
+切到来源应用按 **Control+Shift+Z**，截图会附到最近活跃且能接收的对话草稿中，不会自动发送。若有多个接收方的最近活动时间相同，重新选中目标后再试。检查草稿，补充问题，确认后发送。
 
 捕获绑定快捷键选中的准确可见窗口，系统设置、活动监视器和对话框不因类型被一概排除。macOS 必须有屏幕录制权限，辅助功能用于附带可读界面文字。无法读取文字时可只返回截图及原因，不扩大到整屏，也不激活来源应用。
 
-AX 覆盖标记为 `reported_ax_subtree`，不保证整页完整。安全/遮罩字段不会被展开成隐藏明文，普通静态文本缺少可选 subrole 不会丢失值。遍历上限 64 层、2,000 节点、256 KiB 及既有时间预算，可包含应用提供的屏外内容；截断会明确说明。升级辅助程序后重启 TUI，旧附件需重新捕获才能获得以前遗漏的文字。
+AX 覆盖标记为 `reported_ax_subtree`，不保证整页完整。安全/遮罩字段不会被展开成隐藏明文，普通静态文本缺少可选 subrole 不会丢失值。遍历上限 64 层、2,000 节点、256 KiB 及既有时间预算，可包含应用提供的屏外内容；截断会明确说明。升级辅助程序后重启桌面端和已打开的 TUI，旧附件需重新捕获才能获得以前遗漏的文字。
 
 本地命令包括 `/appshot status`、`enable`、`disable` 和 `/appshot shortcut Control+Shift+Z`。可编辑与待确认附件共享 4 个上限，删除未发送占位符会释放文件。后端忙时可以捕获进草稿，但提交会返回 `backend_busy` 并保留内容。
 
@@ -40,8 +42,8 @@ AX 覆盖标记为 `reported_ax_subtree`，不保证整页完整。安全/遮罩
 
 | 状态 | 处理方式 |
 | --- | --- |
-| `no_receiving_session` | 先在目标 TUI 中操作一次。 |
-| `receiving_session_ambiguous` | 再次使用预期接收的 TUI。 |
+| `no_receiving_session` | 先激活目标桌面对话或在目标 TUI 中按键。 |
+| `receiving_session_ambiguous` | 重新激活预期接收的桌面对话或 TUI。 |
 | `shortcut_conflict` | 换快捷键。 |
 | `permission_unavailable` | 检查辅助程序权限。 |
 | `source_window_unavailable` | 当前无法确定唯一可见窗口。 |

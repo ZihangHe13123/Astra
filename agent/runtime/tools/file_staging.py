@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import IO, Literal
 
 from ..approved_file_write import pin_directory
+from ..workspace_artifacts import ignore_runtime_files
 
 StageMode = Literal["rb", "xb", "ab", "audit"]
 
@@ -33,6 +34,8 @@ class FileStaging:
             if self._identity is not None and identity != self._identity:
                 raise ValueError("Transaction staging directory changed")
             self._identity = identity
+            if create:
+                ignore_runtime_files(self.directory, directory_fd=fd)
             yield fd
 
     def _name(self, path: Path, parent: int | None) -> Path | str:

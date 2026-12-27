@@ -11,13 +11,15 @@ from dataclasses import replace
 import httpx
 
 from . import codex_auth
-from .codex_wire import OutputStream, ToolStream, completed_response, input_items
+from .codex_wire import OutputStream, ToolStream, completed_response, input_items, normalize_usage
 from .llm import (LLMIdleTimeout, LLMResponseError, _RequestBudget, _RequestCapTimeout,
-                  _StreamReadTiming, _messages_for_capabilities)
+                  _StreamReadTiming, _messages_for_capabilities, _retry_after_seconds)
 from .network import active_proxy_for_url
 from .provider_errors import tls_failure_reason, transport_error_diagnostics
 from .token_estimator import estimate_messages_tokens
 from .tool_preparation import with_tool_preparation
+from .usage import report_usage
+from .utf8_text import utf8_text
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,8 @@ class CodexRequestError(LLMResponseError):
 
 
 class CodexProvider:
+    reports_usage = True
+
     def __init__(self, config, *, transport=None):
         if config.base_url.rstrip("/") != codex_auth.BASE_URL:
             raise ValueError("Codex OAuth credentials can only be used with the official Codex endpoint.")
@@ -123,11 +127,12 @@ class CodexProvider:
                                 pool=self.config.connect_timeout)
         client = httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, transport=self.transport,
             proxy=active_proxy_for_url(codex_auth.BASE_URL) if self.transport is None else None)
+        auth_client = client if self.transport is not None else None
         try:
             while True:
                 yield {"type": "_tool_preparation_reset"}
                 budget.begin_attempt()
-                data = await _request_credentials(client, budget)
+                data = await _request_credentials(auth_client, budget)
                 body = self._body(messages, tools, tool_choice, data["account_id"], omit_tool_choice)
                 response = None
                 visible = False
@@ -141,19 +146,21 @@ class CodexProvider:
                             break
                         await _close_transport(response, request_key=request_key, component="response", response=response)
                         response = None
-                        data = await _request_credentials(client, budget, rejected_token=data["access_token"])
+                        data = await _request_credentials(auth_client, budget, rejected_token=data["access_token"])
                         body = self._body(messages, tools, tool_choice, data["account_id"], omit_tool_choice)
                     assert response is not None
                     if response.status_code != 200:
                         status = response.status_code
                         if status in {429, 500, 502, 503, 504} and budget.can_attempt():
+                            delay = _retry_after_seconds(response, budget.attempts)
                             logger.warning("codex request retry request=%s attempt=%s/%s diagnostics=%s",
                                 request_key, budget.attempts, budget.max_attempts,
                                 json.dumps(transport_error_diagnostics(
                                     httpx.HTTPStatusError("retryable HTTP status", request=response.request, response=response),
                                     response=response), sort_keys=True))
                             await _close_transport(response, request_key=request_key, component="response", response=response)
-                            await budget.backoff(min(8, 2 ** (budget.attempts - 1)))
+                            response = None
+                            await budget.backoff(delay)
                             continue
                         detail = ("Run astra auth login again." if status == 401 else
                                   "Check this account's Codex access." if status == 403 else
@@ -184,6 +191,11 @@ class CodexProvider:
                         except ValueError as exc:
                             raise LLMResponseError("incomplete_response", "Invalid Codex stream event.") from exc
                         kind = event.get("type", "")
+                        if kind in {"response.completed", "response.failed", "response.incomplete", "error"}:
+                            terminal = event.get("response")
+                            if isinstance(terminal, dict):
+                                report_usage(self.config.provider, self.config.model, terminal.get("usage"),
+                                             normalize=normalize_usage)
                         tool_stream.observe(event)
                         output_stream.observe(event)
                         tool = tool_stream.calls.get(event.get("output_index"))
@@ -193,14 +205,14 @@ class CodexProvider:
                                    "call_id": tool.get("call_id", ""), "name": tool.get("name", ""),
                                    "arguments": tool.get("arguments", "")}
                         if kind in {"response.output_text.delta", "response.refusal.delta"}:
-                            delta = str(event.get("delta") or "")
+                            delta = utf8_text(str(event.get("delta") or ""))
                             if delta:
                                 timing.observe("content")
                                 content += delta
                                 visible = True
                                 yield {"type": "chunk", "content": delta}
                         elif kind == "response.reasoning_summary_text.delta":
-                            delta = str(event.get("delta") or "")
+                            delta = utf8_text(str(event.get("delta") or ""))
                             if delta:
                                 key = (event.get("output_index"), event.get("summary_index"))
                                 summaries[key] = summaries.get(key, "") + delta
@@ -218,7 +230,8 @@ class CodexProvider:
                             raise LLMResponseError("incomplete_response", "Codex reported a failed or incomplete response.")
                         elif kind == "response.completed":
                             completed = output_stream.complete(event.get("response") or {})
-                            result = completed_response(completed, account=data["account_id"], model=self.config.model)
+                            result = completed_response(completed, account=data["account_id"], model=self.config.model,
+                                                        tools=body.get("tools"))
                             tool_stream.validate(completed.get("output") or [])
                             if not result["content"].startswith(content):
                                 raise LLMResponseError("incomplete_response", "Codex final text conflicts with streamed text.")
@@ -229,7 +242,7 @@ class CodexProvider:
                                     if part.get("type") != "summary_text":
                                         continue
                                     key = (output_index, summary_index)
-                                    text = str(part.get("text") or "")
+                                    text = utf8_text(str(part.get("text") or ""))
                                     seen = summaries.get(key, "")
                                     # Final-only summaries are valid. Append missing suffixes
                                     # without printing already streamed text a second time.

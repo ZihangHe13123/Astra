@@ -48,16 +48,20 @@ def test_skill_resources_are_delivered_and_disclosed_on_demand(tmp_path):
             relative = path.relative_to(installed).as_posix()
             viewed = await registry.execute("skill_view", {"name": item["name"], "file_path": relative})
             assert not viewed["error"]
-            assert viewed["output"] == path.read_text(encoding="utf-8")
+            assert viewed["output"].encode("utf-8") == path.read_bytes()
             assert viewed["output"] not in catalog
 
         reference = installed / "references" / "debugging.md"
-        reference.write_text("Updated diagnostic instructions\n", encoding="utf-8")
-        assert store.catalog_prompt() == catalog
-        refreshed = await registry.execute("skill_view", {
-            "name": item["name"], "file_path": "references/debugging.md",
-        })
-        assert refreshed["output"] == reference.read_text(encoding="utf-8")
+        for ending in (b"\n", b"\r\n"):
+            expected = b"Updated diagnostic instructions" + ending
+            reference.write_bytes(expected)
+            assert store.catalog_prompt() == catalog
+            refreshed = await registry.execute("skill_view", {
+                "name": item["name"], "file_path": "references/debugging.md",
+            })
+            assert not refreshed["error"]
+            assert refreshed["output"].encode("utf-8") == expected
+            assert reference.read_bytes() == expected
 
     asyncio.run(check())
 

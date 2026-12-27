@@ -13,7 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_backend_task_protocol import BLANK_INTEGRATIONS
 
+from agent.mail163.config import MailNotSetUpError, load_mail_accounts
 from agent.runtime.jobs import scheduler
 from agent.runtime.jobs.store import JobStore
 from agent.runtime.react import REPEATED_CALLS_PER_TURN
@@ -123,7 +125,9 @@ models:
       max_tokens: 512
 """, encoding="utf-8")
     (home / ".env").write_text(f"JOBS_FIXTURE_API_KEY=token-{home.name}\n", encoding="utf-8")
-    return {**os.environ, "ASTRA_HOME": str(home), "ASTRA_ENV_FILE": str(home / ".env"),
+    # ASTRA_ENV_FILE does not cover the mailboxes: they are read from <checkout>/.env, which only a value
+    # set here beats. Without the blanks a job started by mail signs in to the person's own accounts.
+    return {**os.environ, **BLANK_INTEGRATIONS, "ASTRA_HOME": str(home), "ASTRA_ENV_FILE": str(home / ".env"),
             "AGENT_MODELS_FILE": str(models), "AGENT_USER_MODELS_FILE": str(home / "user-models.yaml"),
             "AGENT_SETTINGS_PATH": str(home / "settings.json"), "ASTRA_PROJECT_TRUST": "trusted",
             "AGENT_SESSION_DIR": str(home / "live-sessions"), "AGENT_TOOL_POLICY": "permissive",
@@ -136,6 +140,43 @@ def command(env, *args):
                              env=env, text=True, capture_output=True, timeout=40)
     assert process.returncode == 0, process.stderr
     return json.loads(process.stdout)
+
+
+def test_background_worker_uses_high_effort_even_when_interactive_effort_is_low(tmp_path, provider, monkeypatch):
+    from agent.cli.jobs_commands import job_model_key
+    from agent.cli.jobs_worker import run_check
+    from agent.cli.mode_preferences import read_reasoning_effort, save_reasoning_effort
+    from agent.runtime import llm
+    from agent.runtime.usage import install_usage_ledger, installed_usage_ledger
+
+    home = tmp_path / "effort"
+    for key, value in environment(home, provider).items():
+        if os.environ.get(key) != value:
+            monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)
+    store = JobStore(home)
+    job = store.add(name="test", prompt="test", original_request="test", workdir=tmp_path,
+                    next_at=1000, now=900, model=job_model_key("fixture"))
+    captured = []
+    original = llm.LLMClient
+
+    def capture(config):
+        captured.append(config.reasoning_effort)
+        return original(config)
+
+    monkeypatch.setattr(llm, "LLMClient", capture)
+    previous = installed_usage_ledger()
+    try:
+        for effort in ("max", "low"):
+            save_reasoning_effort(effort)
+            run = store.claim_due(manual_job=job["id"])
+            assert run and store.start(run["id"])
+            asyncio.run(run_check(store, run))
+            assert store.run(run["id"])["state"] == "completed"
+            assert read_reasoning_effort() == effort
+    finally:
+        install_usage_ledger(previous)
+    assert captured == ["high", "high"]
 
 
 def test_monitored_source_calls_the_provider_only_on_new_successful_observations(tmp_path, provider, monkeypatch):
@@ -526,6 +567,18 @@ def test_real_worker_offers_the_calendar_read_only_to_a_check_allowed_to_read_it
     command(env, "run", job["id"])
     tools = {tool["function"]["name"]: tool["function"] for tool in provider.requests[-1]["body"]["tools"]}
     assert "calendar" in tools and "mail" not in tools
+
+
+def test_a_job_command_does_not_see_the_checkouts_mailboxes(tmp_path, provider):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / ".env").write_text(
+        "ASTRA_MAIL_ADDRESS=me@example.invalid\nASTRA_MAIL_PASSWORD=secret\nASTRA_MAIL_IMAP_HOST=127.0.0.1\n"
+        "ASTRA_MAIL_ACCOUNTS=work\nASTRA_MAIL_WORK_ADDRESS=work@example.invalid\nASTRA_MAIL_WORK_PASSWORD=secret\n"
+        "ASTRA_MAIL_WORK_IMAP_HOST=127.0.0.1\n", encoding="utf-8")
+    assert [box.name for box in load_mail_accounts(checkout, environ={})] == ["main", "work"]
+    with pytest.raises(MailNotSetUpError):
+        load_mail_accounts(checkout, environ=environment(tmp_path / "A", provider))
 
 
 def test_real_worker_is_told_which_mail_started_its_run(tmp_path, provider):

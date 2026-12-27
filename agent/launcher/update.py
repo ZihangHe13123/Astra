@@ -12,7 +12,7 @@ from . import dependencies
 from .common import LauncherError, git, git_environment, run
 from .installation import Installation
 from .locking import exclusive, require_idle
-from .local_changes import LocalChanges
+from .local_changes import LocalChanges, require_clear_checkout
 from .services import ServiceMaintenance, pending_services
 from .transaction import Transaction, receipt
 
@@ -264,7 +264,9 @@ def _apply_transaction(install: Installation, transaction: Transaction, before: 
         if before != target:
             if check_clean(install) != before:
                 raise LauncherError("Checkout changed during update preparation.")
-            git(install.root, "-c", f"core.hooksPath={os.devnull}", "merge", "--ff-only", "--no-edit", target)
+            require_clear_checkout(install.root, local.base, local.incoming)
+            git(install.root, "-c", f"core.hooksPath={os.devnull}", "merge", "--ff-only", "--no-edit",
+                "--no-overwrite-ignore", target)
         transaction.save("code_updated")
         transaction.apply_local()
         dependencies.synchronize(install, extras, **plan)

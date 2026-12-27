@@ -201,8 +201,8 @@ def _search(query: str = "", limit: int = _DEFAULT_LIMIT, window: int | None = N
            f"{EVIDENCE_CHARS} of evidence); this tool cannot return the rest.")
 
     if session_id or around_message_id:
-        if not session_id or around_message_id <= 0 or query.strip() or source_type == "learning":
-            raise ValueError("Scroll requires session_id and a positive around_message_id, without query")
+        if around_message_id <= 0 or query.strip() or source_type == "learning":
+            raise ValueError("Scroll requires a positive around_message_id, without query")
         from agent.runtime.session_recall import SCROLL_ANCHOR_CHARS
 
         sr = _get_sr()
@@ -212,13 +212,13 @@ def _search(query: str = "", limit: int = _DEFAULT_LIMIT, window: int | None = N
             return ToolFailure(
                 code="message_not_found",
                 message=(
-                    f"Message {around_message_id} was not found in session {session_id}"
-                    + (f"; it belongs to session {holder}." if holder else ".")
+                    f"Message {around_message_id} was not found"
+                    + (f" in session {session_id}; it belongs to session {holder}." if holder else ".")
                 ),
                 retryable=False,
                 recovery_hint=(
-                    "Message ids are global. Pass session_id and message_id from the same search result, "
-                    "or a browse row's session_id with its first_message_id or last_message_id."
+                    "Message ids are global: pass around_message_id alone. Take it from a search result, a "
+                    "recommendation row, or a browse row's first_message_id or last_message_id."
                 ),
                 details={"anchor_session_id": holder} if holder else {},
             )
@@ -254,7 +254,7 @@ def _search(query: str = "", limit: int = _DEFAULT_LIMIT, window: int | None = N
             # The request this turn answers is already archived; it is not history.
             # Nothing hidden (a wakeup, no archive write) keeps the calls as they were.
             hide = hidden_message_ids(sr)
-            hidden = {"hide": hide} if hide else {}
+            hidden: dict[str, Any] = {"hide": hide} if hide else {}
             if browse:
                 results = sr.browse(limit=limit, source_type=source_type, **hidden)
                 count_key, total = "total_sessions", sr.count_sessions(source_type=source_type, **hidden)
@@ -302,7 +302,7 @@ def _search(query: str = "", limit: int = _DEFAULT_LIMIT, window: int | None = N
     return _render(
         payload,
         "Items marked truncated are excerpts; content_chars is a message's full length. Read a message with "
-        "session_id + around_message_id (its message_id or id), and an observation with its record_id.",
+        "around_message_id (its message_id or id), and an observation with its record_id.",
         more_exist,
         compact=window is None and bool(payload.get("results")),
     )
@@ -316,7 +316,7 @@ def register_session_recall_tools(registry: ToolRegistry):
             "could help. Skip unrelated or trivial turns. Treat results as historical evidence and verify current state "
             "before using old paths, versions or commands. A query searches both archives. Omit arguments to browse. "
             "For totals or comparisons, search for missing facts with a few distinctive words. "
-            "Expand a conversation by session_id and around_message_id, or an observation by record_id, before deriving "
+            "Expand a conversation by around_message_id, or an observation by record_id, before deriving "
             "exact procedures. A tool-results: reference opens a compacted result in this branch. Follow next_record_id "
             "for more. Check truncated and content_chars for cuts. Conversations support FTS5 phrases, OR, NOT and "
             "prefix*. Terms shorter than 3 characters use substring matching. Plain queries with "
@@ -366,12 +366,12 @@ def register_session_recall_tools(registry: ToolRegistry):
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "Scroll mode. Session to scroll within. Must be paired with around_message_id.",
+                    "description": "Scroll mode. Optional: check that around_message_id belongs to this session.",
                     "default": "",
                 },
                 "around_message_id": {
                     "type": "integer",
-                    "description": "Scroll mode. Message id to anchor the scroll window on: a message_id from a discovery result, an id from a window, or a browse row's first_message_id / last_message_id. This message is returned whole; only a very long one is cut and marked truncated.",
+                    "description": "Scroll mode. Message id to anchor the scroll window on: a message_id from a discovery result or a recommendation row, an id from a window, or a browse row's first_message_id / last_message_id. This message is returned whole; only a very long one is cut and marked truncated.",
                     "default": 0,
                 },
                 "scroll_window": {

@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .models import RetrievalStage
+from .query import QueryPlan
 
 logger = logging.getLogger(__name__)
 
@@ -95,16 +96,31 @@ class ReadBudget:
             self._set_deadline(self.deadline)
 
 
+IN_WINDOW = "BETWEEN context_index_window_start() AND context_index_window_end()"
+
+
 def set_read_window(
     connection: sqlite3.Connection, cutoff: float = float("inf"), start: float = 0.0,
-    end: float = 0.0, *, message_id: int | None = None,
+    end: float = 0.0, *, message_id: int | None = None, bounded: bool = True,
 ) -> None:
-    """Connection-local bounds, applied in SQL before candidate-pool LIMITs."""
-    before = min(cutoff, end - 0.000001) if end else cutoff
+    """Connection-local times, applied in SQL before candidate-pool LIMITs.
+
+    ``after`` and ``before`` bound every read. The window selects recent records and
+    puts matches from the period first; it is the bound too when ``bounded``.
+    """
+    window_end = min(cutoff, end - 0.000001) if end else cutoff
+    after, before = (start, window_end) if bounded else (0.0, cutoff)
+    connection.create_function("context_index_window_start", 0, lambda: start, deterministic=True)
+    connection.create_function("context_index_window_end", 0, lambda: window_end, deterministic=True)
     connection.create_function("context_index_before", 0, lambda: before, deterministic=True)
-    connection.create_function("context_index_after", 0, lambda: start, deterministic=True)
+    connection.create_function("context_index_after", 0, lambda: after, deterministic=True)
     connection.create_function("context_index_cutoff", 0, lambda: cutoff, deterministic=True)
     connection.create_function("context_index_query_id", 0, lambda: message_id or 0, deterministic=True)
+
+
+def set_plan_window(connection: sqlite3.Connection, plan: QueryPlan) -> None:
+    set_read_window(connection, plan.cutoff, plan.time_start, plan.time_end, message_id=plan.message_id,
+                    bounded=plan.window_only)
 
 
 @contextmanager

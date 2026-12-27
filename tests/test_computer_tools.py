@@ -1089,7 +1089,7 @@ def test_react_enforces_computer_apps_budget_after_eight_catalog_refreshes(
         agent.tool_allowlist = {"computer_apps"}
         # Keep the schema exposed to exercise the ReAct execution budget rather
         # than its earlier schema-availability optimization.
-        agent._available_tool_schemas = lambda *_args: [
+        agent._available_tool_schemas = lambda *_args, apply=True: [
             schema for schema in registry.to_openai_tools()
             if schema["function"]["name"] == "computer_apps"
         ]
@@ -1147,7 +1147,7 @@ def test_react_rejects_entire_computer_apps_batch_that_exceeds_budget(
         llm = SevenThenOverBudgetBatchLLM()
         agent = ReActAgent("agent", llm, registry, max_iterations=9)
         agent.tool_allowlist = {"computer_apps"}
-        agent._available_tool_schemas = lambda *_args: [
+        agent._available_tool_schemas = lambda *_args, apply=True: [
             schema for schema in registry.to_openai_tools()
             if schema["function"]["name"] == "computer_apps"
         ]
@@ -1230,6 +1230,58 @@ def test_computer_resume_holds_catalog_authority_through_registry_postcondition(
     assert catalog["error"] == ""
     assert catalog_entered.is_set()
     assert boundary_observations == [False]
+
+
+@pytest.mark.parametrize("boundary", ["snapshot", "after_handler", "targetless"])
+def test_cancelled_resume_keeps_user_control_and_releases_catalog(
+    registry, manager, backend, monkeypatch, boundary,
+):
+    if boundary == "targetless":
+        _targetless_handoff(registry, manager, backend)
+        args = {}
+    else:
+        register(registry, manager)
+        focus(registry)
+        args = json.loads(run(registry.execute("computer_handoff", {}))["output"])["next_observation"]["arguments"]
+    suspended = manager.suspended_target
+    reached = asyncio.Event()
+
+    async def pause():
+        reached.set()
+        await asyncio.Event().wait()
+
+    original_snapshot = manager.snapshot
+
+    async def snapshot(*args, **kwargs):
+        if not reached.is_set():
+            await pause()
+        return await original_snapshot(*args, **kwargs)
+
+    async def hook(name, _args, _tool, call_next):
+        result = await call_next()
+        if name == "computer_resume" and not reached.is_set():
+            await pause()
+        return result
+
+    if boundary == "snapshot":
+        monkeypatch.setattr(manager, "snapshot", snapshot)
+    else:
+        registry.hooks.on_around_tool(hook)
+
+    async def scenario():
+        resume = asyncio.create_task(registry.execute("computer_resume", args))
+        await asyncio.wait_for(reached.wait(), 2)
+        resume.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resume
+        catalog = await asyncio.wait_for(registry.execute("computer_apps", {}), 1)
+        assert catalog["error"] == ""
+        assert manager.handed_off and manager.suspended_target == suspended
+        assert manager.target is None and not manager.grants
+        retry = await asyncio.wait_for(registry.execute("computer_resume", args), 2)
+        assert retry["verified"] and not manager.handed_off
+
+    run(scenario())
 
 
 def test_computer_resume_snapshot_failure_aborts_publication_and_requires_fresh_catalog(
@@ -2718,11 +2770,35 @@ def test_snapshot_public_payload_retains_native_default_button_at_deep_valid_dep
     assert payload["default_button_element_ref"] == reference
 
 
-@pytest.mark.parametrize(("attribute", "expected"), [("invalid_png", "PNG"), ("wrong_mode", "0600")])
-def test_snapshot_postcondition_rejects_unsafe_artifacts(registry, manager, backend, attribute, expected):
-    setattr(backend, attribute, True)
+def test_snapshot_rejects_public_png_before_publication(registry, manager, backend):
     register(registry, manager)
     focus(registry)
+    backend.wrong_mode = True
+
+    result = run(registry.execute("computer_snapshot", {"scope": "target_window"}))
+
+    assert result["code"] == "unsafe_artifact"
+    assert "0600" in result["error"]
+    assert "fresh_output" not in result
+    assert "_private_result" not in result
+
+
+@pytest.mark.parametrize(("attribute", "expected"), [("invalid_png", "PNG"), ("wrong_mode", "0600")])
+def test_snapshot_postcondition_rejects_unsafe_artifacts(registry, manager, backend, attribute, expected, monkeypatch):
+    register(registry, manager)
+    focus(registry)
+    if attribute == "wrong_mode":
+        # The manager now checks permissions at capture. Change them afterwards
+        # to exercise the registry's independent publication check as well.
+        read = manager.read_verified_png_artifact
+
+        def change_mode_then_read(filename, **kwargs):
+            (manager.session_dir / filename).chmod(0o644)
+            return read(filename, **kwargs)
+
+        monkeypatch.setattr(manager, "read_verified_png_artifact", change_mode_then_read)
+    else:
+        setattr(backend, attribute, True)
 
     result = run(registry.execute("computer_snapshot", {"scope": "target_window"}))
 
@@ -9874,3 +9950,31 @@ def test_unlabeled_row_display_name_does_not_change_policy(registry, manager, ba
         }))
         assert result["code"] == "approval_denied"
     assert classifications == [("ordinary", frozenset()), ("ordinary", frozenset())]
+
+
+def test_fresh_screenshots_are_limited_to_one_request_even_with_reused_ids(registry, manager):
+    register(registry, manager)
+    run(manager.select("app-1", "window-1"))
+    image_counts = []
+    replayable = []
+
+    class Model:
+        async def chat_stream(self, messages, tools):
+            image_counts.append(sum(
+                part.get("type") == "image_url" for message in messages
+                if isinstance(message.get("content"), list) for part in message["content"]
+            ))
+            replayable.append(agent.context.summary_replay() is not None)
+            if len(image_counts) in (1, 2):
+                yield {"type": "tool_calls", "calls": [{
+                    "id": "same", "name": "computer_snapshot", "arguments": '{"scope":"target_window"}',
+                }], "content": "", "usage": None}
+            else:
+                yield {"type": "done", "content": "Checked", "usage": None}
+
+    agent = ReActAgent("agent", Model(), registry, max_iterations=4)
+    run(agent.reply(Msg(content=[ContentBlock.text("Check twice")])))
+    assert image_counts == [0, 1, 1]
+    assert replayable == [True, False, False]
+    assert agent.context.summary_replay() is None
+    assert "iVBOR" not in json.dumps(agent.context.messages)

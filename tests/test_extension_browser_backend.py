@@ -254,3 +254,47 @@ def test_close_message_tells_an_opened_tab_from_a_users_tab(tmp_path):
             assert transport.calls[-1][0]=='close'
             if not opened: assert 'stays open' in closed['output']
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("fail_once", [False, True])
+def test_extract_uses_disposable_extension_tabs_and_keeps_attachments(tmp_path, fail_once):
+    from agent.runtime.browser_session import BrowserSessionManager
+    from agent.runtime.tools.browser import register_browser_tools
+    from agent.runtime.tools.registry import ToolRegistry
+
+    class Fixture(Transport):
+        def __init__(self):
+            super().__init__()
+            self.opened, self.closed = [], []
+
+        async def request(self, operation, *, tab_id=None, args=None):
+            if operation == "open":
+                self.opened.append(args["url"])
+                return {"tabId": len(self.opened), "url": args["url"]}
+            if operation == "snapshot" and tab_id != 7:
+                if fail_once and tab_id == 1:
+                    raise RuntimeError("snapshot failed")
+                url = self.opened[tab_id - 1]
+                return {"url": url, "text": f"text of {url} " + "details " * 70}
+            if operation == "close":
+                self.closed.append(tab_id)
+                return {"status": "closed"}
+            return await super().request(operation, tab_id=tab_id, args=args)
+
+    async def scenario():
+        transport = Fixture()
+        backend = ExtensionBrowserBackend(transport=transport)
+        await backend.connect_existing(target_tab_id="7")
+        registry = ToolRegistry()
+        register_browser_tools(registry, manager=BrowserSessionManager(path=tmp_path / "browser.db"), backend=backend)
+        for index in range(2):
+            url = f"https://93.184.216.34/page{index}"
+            result = await registry.execute("browser_extract", {"url": url})
+            if fail_once and not index:
+                assert result["error"] and not result["output"]
+            else:
+                assert not result["error"] and f"text of {url}" in result["output"]
+        assert transport.closed == [1, 2]
+        assert (await backend.interactive_state())[0] == transport.url
+
+    asyncio.run(scenario())

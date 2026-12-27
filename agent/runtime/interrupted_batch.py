@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 
 def recover_tool_batch(context: AgentContext, tasks: TaskStore | None, *, mark: bool = False) -> bool:
-    """Called once on open. Desktop/channels hold this same lease; the CLI only borrows it."""
+    """Repair only the opened branch, while holding its session writer lease."""
     if tasks is None or not context.session_path:
         return False
     try:
@@ -22,7 +22,7 @@ def recover_tool_batch(context: AgentContext, tasks: TaskStore | None, *, mark: 
         return False
     scope = context.session_scope
     if mark:
-        tasks.recover_interrupted(session_id=scope)
+        tasks.recover_interrupted(session_id=scope, session_path=context.session_path)
     if not context.messages:
         return False
     run_id = tasks.last_started_task_id(scope)

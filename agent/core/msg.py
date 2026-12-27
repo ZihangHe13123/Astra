@@ -1,5 +1,6 @@
 """Msg — 统一消息协议"""
 
+import base64
 import copy
 import json
 import uuid
@@ -38,6 +39,20 @@ class ContentBlock:
         if source_path:
             data["source_path"] = source_path
         return cls(type="image_url", data=data)
+
+    @classmethod
+    def local_image(cls, data: bytes, mime: str, source_path: str, *, detail: str = "auto") -> "ContentBlock":
+        """Prefer the actual file signature when a supported extension is misleading."""
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif data.startswith((b"GIF87a", b"GIF89a")):
+            mime = "image/gif"
+        elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            mime = "image/webp"
+        encoded = base64.b64encode(data).decode("ascii")
+        return cls.image_url(f"data:{mime};base64,{encoded}", detail=detail, source_path=source_path)
 
     @classmethod
     def appshot_context(cls, source: dict, projection: dict) -> "ContentBlock":

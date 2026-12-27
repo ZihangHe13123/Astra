@@ -20,6 +20,12 @@ CONSOLIDATION_USAGE = (
     "/memory consolidation [off|review|auto|now|model <key>|model none|"
     "allow <destination_id>|revoke|reasoning off|high|standing-review]"
 )
+RECENT_USAGE = "/memory recent [on|off]"
+# Shown once, when the owner first speaks in the personal conversation.
+RECENT_CHAT_NOTICE = (
+    "个人对话和微信现在会互相附上最近 24 小时的聊天摘录，这样你在一边说过的事，Lyra 在另一边也知道。"
+    "摘录会发给两边各自当前用的模型。不需要的话，用 /memory recent off 关闭。"
+)
 MEMORY_USAGE = (
     "Usage:\n"
     "  /memory\n"
@@ -40,6 +46,7 @@ MEMORY_USAGE = (
     "  /memory proposals        # changes proposed by consolidation\n"
     "  /memory accept <n|all>\n"
     "  /memory dismiss <n|all>\n"
+    f"  {RECENT_USAGE}  # recent chat shared between the personal conversation and WeChat\n"
     f"  {CONSOLIDATION_USAGE}\n  {WIKI_USAGE}"
 )
 
@@ -127,6 +134,24 @@ def _consolidation_command(
     return "\n".join(results), ""
 
 
+def recent_chat_status() -> str:
+    from agent.cli.memory_consolidation_preferences import load_recent_chat
+
+    return "近况互看：" + ("已开启，个人对话和微信会互相附上最近 24 小时的聊天摘录。" if load_recent_chat()
+                      else "已关闭，个人对话和微信不会互相附上聊天摘录。")
+
+
+def _recent_command(args: list[str]) -> tuple[str, str]:
+    from agent.cli.memory_consolidation_preferences import save_recent_chat
+
+    choice = args[0].lower() if args else ""
+    if len(args) > 1 or choice not in {"", "on", "off"}:
+        return "", f"Usage: {RECENT_USAGE}"
+    if choice:
+        save_recent_chat(choice == "on")
+    return recent_chat_status() + ("之前附过的摘录在你下次说话时作废。" if choice == "off" else ""), ""
+
+
 def _core_migration_command(store: MemoryStore, args: list[str],
                             scheduler: "ConsolidationScheduler | None") -> tuple[str, str]:
     if args not in (["migrate"], ["migrate", "apply"], ["restore"], ["restore", "apply"]):
@@ -173,10 +198,12 @@ def execute_memory_command(
             if wiki is None:
                 wiki = WikiScheduler(store.path, configured_session_recall_path(), sessions_dir())
             return commands.execute(wiki, args[1:])
+        if action == "recent":
+            return _recent_command(args[1:])
         if action == "core":
             return _core_migration_command(store, args[1:], consolidation)
         if action in {"status", "list"}:
-            status = store.status(session_id)
+            status = f"{store.status(session_id)}\n{recent_chat_status()}"
             return status + (f"\n{consolidation.status()}" if consolidation is not None else ""), ""
         if action in {"proposals", "accept", "dismiss", "consolidation"}:
             return _consolidation_command(store, action, args[1:], consolidation)

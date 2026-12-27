@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent.runtime.kimi import is_kimi_endpoint
 from agent.runtime.paths import state_path
 from .models import ModelProfile
 
@@ -49,6 +50,11 @@ ROUTES = (
                     "https://api.minimax.cn/v1", "MINIMAX_API_KEY"),
     ConnectionRoute("minimax-global", "MiniMax", "API / M Plan · Global (platform.minimax.io)",
                     "https://api.minimax.io/v1", "MINIMAX_GLOBAL_API_KEY"),
+    # Two platforms whose keys do not mix: a membership key (sk-kimi-...) and a pay-as-you-go key.
+    ConnectionRoute("kimi-code", "Kimi", "Kimi Code membership · key from the Kimi Code console",
+                    "https://api.kimi.com/coding/v1", "KIMI_API_KEY"),
+    ConnectionRoute("kimi", "Kimi", "API · billed per token (platform.kimi.com)",
+                    "https://api.moonshot.cn/v1", "MOONSHOT_API_KEY"),
     ConnectionRoute("openrouter", "OpenRouter", "API", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     ConnectionRoute("custom", "Custom OpenAI-compatible", "Enter base URL", "", "LLM_API_KEY"),
 )
@@ -181,6 +187,30 @@ def minimax_endpoint_profile(
     )
 
 
+def kimi_endpoint_profile(
+    base_url: str,
+    *,
+    api_key_env: str,
+    api_key_resolver: Callable[[], str] | None,
+    provider_id: str,
+    label: str,
+) -> ModelProfile:
+    """Describe Kimi chat models without a bundled profile; a listing gives each one's context length."""
+    from agent.runtime.kimi import CONTEXT_LIMIT, KIMI_EFFORTS, MAX_OUTPUT_TOKENS
+
+    return ModelProfile(
+        base_url=base_url,
+        context_limit=CONTEXT_LIMIT,
+        max_tokens=MAX_OUTPUT_TOKENS,
+        api_key_env=api_key_env,
+        api_key_resolver=api_key_resolver,
+        catalog_provider=provider_id,
+        provider_label=label,
+        capabilities=frozenset({"streaming", "tools", "reasoning", "thinking-required", "vision"}),
+        reasoning_levels=KIMI_EFFORTS,
+    )
+
+
 def record_profile(provider_id: str, record: dict) -> ModelProfile:
     if record.get("route_id") == "claude-code":
         from agent.runtime.claude_code_provider import BASE_URL, claude_command
@@ -237,6 +267,15 @@ def record_profile(provider_id: str, record: dict) -> ModelProfile:
             capabilities=frozenset({"streaming", "tools", "reasoning", "vision"}),
             reasoning_levels=GEMINI_4_LEVELS,
         )
+    # By host, so that Custom with a global Kimi address (api.kimi.ai, api.moonshot.ai) gets it as well.
+    if is_kimi_endpoint(record["base_url"]):
+        return kimi_endpoint_profile(
+            validate_base_url(record["base_url"]),
+            api_key_env=record.get("api_key_env", ""),
+            api_key_resolver=lambda: str(record.get("api_key", "")),
+            provider_id=provider_id,
+            label=str(record["label"]),
+        )
     return ModelProfile(
         base_url=validate_base_url(record["base_url"]), context_limit=32_768,
         api_key_env=record.get("api_key_env", ""),
@@ -291,7 +330,7 @@ def save_connection(provider_id: str, record: dict) -> None:
             data["review_destination_generation"] = uuid4().hex
         data.update(version=1, connection=record)
 
-    update_preferences(connections_path() / f"{provider_id}.json", save)
+    update_preferences(connections_path() / f"{provider_id}.json", save, keep_unreadable=False)
 
 
 def connection_routes_event() -> list[dict]:

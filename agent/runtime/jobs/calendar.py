@@ -118,7 +118,9 @@ def _clock(value: str) -> str:
 def set_quiet_hours(home: Path, window: dict | None) -> dict | None:
     if window is not None:
         window = {"start": _clock(window["start"]), "end": _clock(window["end"])}
-    update_preferences(Path(home) / "jobs" / PREFERENCES_FILE, lambda data: data.__setitem__("quiet_hours", window))
+    # The file holds nothing else.
+    update_preferences(Path(home) / "jobs" / PREFERENCES_FILE, lambda data: data.__setitem__("quiet_hours", window),
+                       keep_unreadable=False)
     return quiet_hours(home)
 
 
@@ -133,4 +135,7 @@ def quiet_until(window: dict | None, now: float, tz: str = "") -> float | None:
     if not inside:
         return None
     day = local.date() if minute < end else local.date() + timedelta(days=1)
-    return datetime(day.year, day.month, day.day, end // 60, end % 60, tzinfo=local.tzinfo).timestamp()
+    # During a repeated hour the first occurrence of the end can already
+    # be in the past. Defer to the end in the same occurrence as now.
+    return datetime(day.year, day.month, day.day, end // 60, end % 60,
+                    tzinfo=local.tzinfo, fold=local.fold if minute < end else 0).timestamp()

@@ -21,12 +21,14 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from contextlib import ExitStack
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
 from ...sandbox.windows_job import WindowsJob
+from ...sandbox.wsl import wsl_distribution
 from ..bounded_artifacts import positive_int_env
-from ..process_env import hidden_process_creationflags
+from ..process_env import hidden_process_creationflags, inherited_environment
 
 try:
     import httpx
@@ -63,7 +65,7 @@ from ..network import active_proxy_for_url
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
 from .approval import normalized_origin
-from ..public_fetch import PageTLSContext, fetch_page_text, private_url_origins
+from ..public_fetch import NonTextPage, PageTLSContext, fetch_page_text, page_wire_url, private_url_origins
 from .registry import ToolDef, ToolRegistry
 from .image_search import register_image_search
 from .search_image_reader import load_search_image
@@ -296,6 +298,11 @@ def _resolve_browser_extract_argv(command: str | None = None) -> tuple[tuple[str
         return _legacy_extract_argv(legacy_command), kind
 
     if sys.platform == "win32":
+        if wsl_distribution() is None:
+            raise ValueError(
+                "No browser extractor is set up: the built-in one runs in WSL, which has no usable distribution on this "
+                "computer. BROWSER_EXTRACT_ARGV can name another one."
+            )
         return _DEFAULT_WSL_EXTRACT_ARGV, "builtin"
     return _DEFAULT_POSIX_EXTRACT_ARGV, "builtin"
 
@@ -335,7 +342,7 @@ def create_browser_extract_fn(command: str | None = None):
             process_argv = command_argv
             process_kwargs = {}
             if command_kind == "legacy_windows":
-                child_env = os.environ.copy()
+                child_env = inherited_environment()
                 # The closing CMD quote is also consumed by the target's
                 # Windows argv parser: double terminal backslashes before it.
                 trailing_backslashes = len(url_text) - len(url_text.rstrip("\\"))
@@ -477,7 +484,10 @@ def deepseek_tools_configured() -> bool:
     return bool(os.getenv("DEEPSEEK_API_KEY", "").strip())
 
 
-async def _public_url_problem(url: str) -> str:
+_PROXY_DNS_RANGE = ipaddress.ip_network("198.18.0.0/15")
+
+
+async def _public_url_problem(url: str, *, browser: bool = False) -> str:
     """Return "" for a safe public URL, otherwise why it is rejected.
 
     "scheme": not a full http(s) URL. "unresolved": the host name did not
@@ -485,7 +495,7 @@ async def _public_url_problem(url: str) -> str:
     Every non-empty answer is a rejection; the names only pick the wording.
     """
     try:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlparse(page_wire_url(url))
     except ValueError:
         return "scheme"
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -514,8 +524,33 @@ async def _public_url_problem(url: str) -> str:
                 return "private"
         if not addresses:
             return "unresolved"
+        # Only a name resolved entirely through a proxy's fake-IP pool gets
+        # this exception. Numeric URLs and the static fetcher stay unchanged.
+        if browser and all(address in _PROXY_DNS_RANGE for address in addresses):
+            return ""
 
     return "" if all(address.is_global for address in addresses) else "private"
+
+
+async def page_permission(args: dict, *, timeout: float = 3, browser: bool = False) -> dict | None:
+    url = str(args.get("url") or "")
+    try:
+        check = _public_url_problem(url, browser=True) if browser else _public_url_problem(url)
+        problem = await asyncio.wait_for(check, timeout=timeout)
+    except TimeoutError:
+        # The browser handles unresolved names. Static fetch still pins its destination.
+        return None
+    if problem != "private":
+        return None
+    return {"kind": "private_web", "scope": "private-web:" + normalized_origin(url),
+            "operation": "Read a private network page", "target": url,
+            "reason": "This address can access local or private network services",
+            "detail": "Approval covers this origin only; redirects to another origin require separate permission."}
+
+
+def grant_page(args: dict, request: dict, decision: str):
+    token = private_url_origins.set(private_url_origins.get() | {normalized_origin(str(args.get("url") or ""))})
+    return lambda: private_url_origins.reset(token)
 
 
 async def _is_safe_public_url(url: str) -> bool:
@@ -523,10 +558,41 @@ async def _is_safe_public_url(url: str) -> bool:
     return not await _public_url_problem(url)
 
 
+class _WebText(str):
+    """Carry only received text, never echoed arguments, errors or local cache paths."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, text: str, *parts: str):
+        result = super().__new__(cls, text)
+        result.parts = parts
+        return result
+
+
+class _PartialWebText(_WebText, PartialResult):
+    pass
+
+
+def _public_parts(text: str) -> tuple[str, ...]:
+    return text.parts if isinstance(text, _WebText) and not private_url_origins.get() else ()
+
+
+def _public_peer(response, proxy_url: str | None) -> bool:
+    # A search service can run locally. A proxy's address says nothing about its destination.
+    if proxy_url:
+        return False
+    try:
+        peer = response.extensions["network_stream"].get_extra_info("server_addr")
+        return bool(peer and ipaddress.ip_address(peer[0]).is_global)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 class _TransportError(str):
     """A request error message that also records whether trying again can help."""
 
     retryable: bool = False
+    non_text: bool = False
     status: int | None = None
 
 
@@ -558,6 +624,7 @@ def _transport_error(exc: BaseException) -> _TransportError:
     # httpx timeouts carry no text; name the exception instead of losing the cause.
     error = _TransportError(str(exc) or type(exc).__name__)
     error.retryable = _is_transient_error(exc)
+    error.non_text = isinstance(exc, NonTextPage)
     return error
 
 
@@ -612,9 +679,15 @@ class SearchProviderState:
 
 
 def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | None = None, *,
-                       background_guard: Callable[[], str] | None = None) -> SearchProviderState:
-    """注册联网工具"""
+                       background_guard: Callable[[], str] | None = None,
+                       send_guard: Callable[[], str] | None = None) -> SearchProviderState:
+    """Register web tools. A send guard checks each hop without changing the web access policy."""
+    async def check_hop(_request) -> None:
+        check_request()  # Redirects included.
+
     def check_request() -> None:
+        if send_guard is not None and (httpx is None or send_guard()):
+            raise PermissionError("Background check stopped")
         # A single tool can issue several requests (provider fallback, retries, page redirects).
         if background_guard is not None and (httpx is None or background_guard()):
             raise PermissionError("Background research stopped")
@@ -652,6 +725,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     search_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
     url_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
     shared_clients = {}
+    public_response = ContextVar("public_search_response", default=False)
     atexit.register(_close_httpx_clients_sync, shared_clients)
     # ── helpers ────────────────────────────────────────────────────
 
@@ -692,6 +766,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         }
         if proxy_url:
             kwargs["proxy"] = proxy_url
+        if send_guard is not None:
+            kwargs["event_hooks"] = {"request": [check_hop]}
         return kwargs
 
     async def _http_get(
@@ -718,6 +794,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     **_client_kwargs(max(search_timeout, url_timeout), proxy_url)
                 )
             resp = await shared_clients[client_key].get(url, timeout=timeout)
+            public_response.set(_public_peer(resp, proxy_url))
             if hasattr(resp, "raise_for_status"):
                 resp.raise_for_status()
             if require_same_origin:
@@ -786,6 +863,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 timeout=timeout,
             )
             response.raise_for_status()
+            public_response.set(_public_peer(response, proxy_url))
             return response.json(), None
         except Exception as exc:
             return None, _transport_error(exc)
@@ -820,6 +898,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             timeout=timeout,
             follow_redirects=False,
         )
+        public_response.set(_public_peer(response, proxy_url))
         return response.status_code, response.text
 
     async def _deepseek_post(endpoint: str, payload: dict, timeout: int) -> tuple[dict | None, str | None]:
@@ -906,8 +985,10 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         except Exception:
             return _html_to_text(body)
 
-    def _looks_like_spa_or_antibot(body: str, text: str) -> bool:
-        if len(text) < 120:
+    def _looks_like_spa_or_antibot(body: str, text: str, minimum: int = 120) -> bool:
+        # Han characters carry more text per character than the Latin
+        # prose these heuristics target. Keep explicit size limits literal.
+        if len(text) < minimum and len(text) + 2 * len(re.findall(r"[㐀-鿿]", text)) < minimum:
             return True
         lower = body.lower()
         signals = (
@@ -950,15 +1031,15 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     def _format_content(url: str, text: str, max_length: int) -> str:
         header = f"Content from: {url}\n{'=' * 50}\n\n"
         if len(text) <= max_length:
-            return f"{header}{text}"
+            return _WebText(f"{header}{text}", text)
         more = (
             "call again with a larger max_length (up to 50000) or use web_extract"
             if max_length < 50000
             else "use web_extract, which saves the full text of a long page to a file"
         )
-        return PartialResult(
+        return _PartialWebText(
             f"{header}{text[:max_length]}\n\n... (truncated: the first {max_length} of "
-            f"{len(text)} characters are shown. For more, {more}.)"
+            f"{len(text)} characters are shown. For more, {more}.)", text[:max_length],
         )
 
     def _fetched_label() -> str:
@@ -986,6 +1067,12 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         return await browser_status_fn()
 
     # ── search_web ──────────────────────────────────────────────────
+
+    def _search_text(lines: list[str], start: int, partial: bool = False) -> str:
+        # The header includes the caller's query and routing preferences.
+        cls = _PartialWebText if partial else _WebText
+        parts = lines[start:] if httpx is not None and public_response.get() else ()
+        return cls("\n".join(lines).strip(), *parts)
 
     async def _inline_result_contents(urls: list[str], max_length: int) -> dict[str, str]:
         fetchable_urls = [url for url in urls if _is_inline_fetchable_url(url)]
@@ -1017,19 +1104,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return ""
         return text[:max_length] + ("..." if len(text) > max_length else "")
 
-    def _auto_prefers_exa(query: str, category: str) -> bool:
-        if category in {"science", "news"}:
-            return True
-        signals = (
-            "今日", "今天", "最新", "新闻", "研究", "论文", "报告", "公司", "行业",
-            "模型", "发布", "测评", "评价", "今日", "今天", "最新", "新闻", "研究", "论文", "报告", "公司", "行业",
-            "model", "release", "review", "today", "latest", "news", "research", "paper", "report", "company",
-            "benchmark", "market", "arxiv",
-        )
-        lowered = query.lower()
-        return any(signal in lowered for signal in signals)
-
-    def _select_search_provider(query: str, category: str, requested: str) -> tuple[str, bool]:
+    def _select_search_provider(category: str, requested: str) -> tuple[str, bool]:
         requested = (requested or "auto").strip().lower()
         configured = search_provider_state.provider if requested == "auto" else requested
         if configured not in SearchProviderState.VALID:
@@ -1042,7 +1117,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             # Named or chosen as the default only; the automatic route never picks it.
             return "deepseek", False
         exa_key, _ = resolve_exa_api_key()
-        if exa_key and _auto_prefers_exa(query, category):
+        # The caller names the kind of search; words in the query do not choose the route.
+        if exa_key and category in {"science", "news"}:
             return "exa", True
         return "searxng", True
 
@@ -1074,6 +1150,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return None, "invalid Exa response"
 
         lines = [f"Search: {query}", f"Provider: Exa ({data.get('resolvedSearchType') or exa_search_type})", ""]
+        start = len(lines)
         count = 0
         for result in results:
             if not isinstance(result, dict):
@@ -1102,7 +1179,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 break
         if count == 0:
             return f"No Exa results for '{query}'. {_NO_MATCH_NOTE}", None
-        return "\n".join(lines).strip(), None
+        return _search_text(lines, start), None
 
     async def _search_deepseek(query: str, max_results: int) -> tuple[str | None, str | None]:
         # ori_question and localization are left out: only the query leaves Astra.
@@ -1118,6 +1195,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return None, "invalid DeepSeek response"
 
         lines = [f"Search: {query}", "Provider: DeepSeek", ""]
+        start = len(lines)
         count = 0
         for result in results:
             if not isinstance(result, dict):
@@ -1149,7 +1227,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 break
         if count == 0:
             return f"No DeepSeek results for '{query}'. {_NO_MATCH_NOTE}", None
-        return "\n".join(lines).strip(), None
+        return _search_text(lines, start), None
 
     def _routes_other_than_deepseek() -> str:
         return "provider=exa or provider=searxng" if resolve_exa_api_key()[0] else "provider=searxng"
@@ -1268,10 +1346,10 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             if not unapplied:
                 return output
             head, separator, rest = output.partition("\n\n")
-            return (
+            return _WebText(
                 f"{head}\nNot applied on the {route} route: {', '.join(unapplied)}. "
                 f"{route} returns only its first results for a query; {advice}"
-                f"{separator}{rest}"
+                f"{separator}{rest}", *_public_parts(output),
             )
 
         def _exa_reply(output: str) -> str:
@@ -1280,7 +1358,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         if language == "auto":
             language = "zh" if _is_chinese(query) else "en"
 
-        selected_provider, allow_fallback = _select_search_provider(query, category, provider)
+        selected_provider, allow_fallback = _select_search_provider(category, provider)
         if selected_provider == "deepseek":
             deepseek_query = query.strip()
             if len(deepseek_query) > _DEEPSEEK_QUERY_MAX_CHARS:
@@ -1473,6 +1551,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             )
         lines.append("")
 
+        start = len(lines)
         for ans in answers[:3]:
             lines.append(f"💡 {ans}")
             lines.append("")
@@ -1519,9 +1598,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 lines.append(f"  • {sug}")
             lines.append("")
 
-        output = "\n".join(lines).strip()
-        if domain_capped:
-            output = PartialResult(output)
+        output = _search_text(lines, start, bool(domain_capped))
         _cache_set(search_cache, cache_key, output, search_cache_ttl)
         return output
 
@@ -1756,7 +1833,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     error=error or "empty HTTP response",
                 )
             content = _html_to_markdown(body)
-            if len(content) < 50 or _looks_like_spa_or_antibot(body, content):
+            if _looks_like_spa_or_antibot(body, content):
                 result = _extract_result(
                     requested_url=url,
                     backend="http",
@@ -1827,9 +1904,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     def _truncate_and_store(url: str, content: str, max_chars: int) -> tuple[str, str]:
         content = _replace_base64_images(content)
         if len(content) <= max_chars:
-            return content, ""
+            return _WebText(content, content), ""
         if background_guard is not None:
-            return content[:max_chars] + "\n[… truncated …]", ""
+            return _WebText(content[:max_chars] + "\n[… truncated …]", content[:max_chars]), ""
 
         cache_path = extract_cache_dir.resolve() / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}.md"
         stored_path = ""
@@ -1852,7 +1929,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 f"\n\nFull content saved to: {stored_path}"
                 f'\nUse read_file with {{"path": "{stored_path}", "offset": 0, "limit": 200}} to page through it.'
             )
-        return f"{head}{footer}\n\n{tail}", stored_path
+        # Keep the displayed ends even if the saved page exceeds the public text budget.
+        parts = (content, head, tail) if stored_path else (head, tail)
+        return _WebText(f"{head}{footer}\n\n{tail}", *parts), stored_path
 
     async def _attempt_extract_candidates(
         candidates: dict[int, str],
@@ -1894,6 +1973,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     if _retryable(result.get("error")) and (backend != "firecrawl" or firecrawl_configured):
                         notes[index]["retryable"] = True
                     notes[index]["plain_body"] = result.get("plain_body") or ""
+                    if getattr(result.get("error"), "non_text", False):
+                        notes[index].update(non_text=True, retryable=False)
                     continue
 
                 final_url = str(result.get("url") or pending[index])
@@ -2097,11 +2178,12 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         # An automatic extraction may fail because a search result points at a
         # moved or stale page. Recover only after the complete provider chain
         # fails, and keep both the retry count and candidate provenance visible.
-        if pending and background_guard is None and (provider or "auto").strip().lower() == "auto":
+        recoverable = [index for index in pending if not extract_notes[index].get("non_text")]
+        if recoverable and background_guard is None and (provider or "auto").strip().lower() == "auto":
             candidate_lists = await asyncio.gather(
-                *(_recovery_candidates(urls[index]) for index in pending)
+                *(_recovery_candidates(urls[index]) for index in recoverable)
             )
-            recovery_by_index = dict(zip(pending, candidate_lists))
+            recovery_by_index = dict(zip(recoverable, candidate_lists))
             for rank in range(_WEB_EXTRACT_RECOVERY_CANDIDATES):
                 round_candidates = {
                     index: candidates[rank]
@@ -2140,7 +2222,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     pending.pop(index, None)
 
             for index in pending:
-                if not recovery_by_index.get(index):
+                if index in recovery_by_index and not recovery_by_index[index]:
                     fallback_errors[index].append(
                         "search recovery: no safe alternative URLs found"
                     )
@@ -2177,7 +2259,13 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "urls": not_processed,
             }
         output = json.dumps(payload, ensure_ascii=False, indent=2)
-        return PartialResult(output) if not_processed else output
+        parts = []
+        for item in completed_results:
+            if item.get("error") or not item.get("content"):
+                continue
+            parts.append(str(item.get("title") or ""))
+            parts.extend(_public_parts(item["content"]))
+        return (_PartialWebText if not_processed else _WebText)(output, *parts)
 
     # ── fetch_url ───────────────────────────────────────────────────
 
@@ -2242,6 +2330,11 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         )
 
     def _fetch_failure(url: str, err: str | None) -> ToolFailure:
+        if getattr(err, "non_text", False):
+            return ToolFailure(
+                code="non_text_response", message=f"{err} from {url}", retryable=False,
+                recovery_hint="Use a text or HTML URL, or open the file with a reader for its format.",
+            )
         if not err:
             return ToolFailure(
                 code="empty_response",
@@ -2273,23 +2366,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         )
 
     async def _page_permission(args: dict) -> dict | None:
-        url = str(args.get("url") or "")
-        try:
-            problem = await asyncio.wait_for(_public_url_problem(url), timeout=min(3, url_timeout))
-        except TimeoutError:
-            # The bounded fetch still validates/pins the resolved address; a slow
-            # permission preview must not hang before the tool's request deadline.
-            return None
-        if problem != "private":
-            return None
-        return {"kind": "private_web", "scope": "private-web:" + normalized_origin(url),
-                "operation": "Read a private network page", "target": url,
-                "reason": "This address can access local or private network services",
-                "detail": "Approval covers this origin only; redirects to another origin require separate permission."}
-
-    def _grant_page(args: dict, request: dict, decision: str):
-        token = private_url_origins.set(private_url_origins.get() | {normalized_origin(str(args.get("url") or ""))})
-        return lambda: private_url_origins.reset(token)
+        return await page_permission(args, timeout=min(3, url_timeout))
 
     async def _fetch_url(url: str, max_length: int = 8000) -> str | ToolFailure:
         """Fetch and extract text from a URL (static HTML only)."""
@@ -2302,7 +2379,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return _fetch_failure(url, err)
 
         text = _html_to_text(body)
-        if not text or len(text) < 50:
+        if len(text) < 50 and _looks_like_spa_or_antibot(body, text, minimum=50):
             # A short JSON or plain-text body is the whole response; only
             # markup that yields almost no text points at JavaScript or a block.
             raw = _plain_body(body)
@@ -2340,6 +2417,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         static_retryable = False
         if not browser_first:
             body, err = await _cached_url_text(url)
+            if getattr(err, "non_text", False):
+                return _fetch_failure(url, err)
             if body:
                 text = _html_to_text(body)
                 if len(text) >= min_static_chars and not _looks_like_spa_or_antibot(body, text):
@@ -2446,7 +2525,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         name="search_web",
         description=(
             "通过 Exa、SearXNG 或 DeepSeek 搜索网页并返回轻量候选链接（标题、URL、摘要）。"
-            "provider=auto 会让新闻、论文、新模型和研究查询优先使用 Exa，并在 Exa/SearXNG 间故障回退；"
+            "provider=auto 时 category=news 或 science 优先使用 Exa，其余先用 SearXNG，两者间故障回退；"
             "page、engine 及 science/news 以外的 category 只在 SearXNG 生效，auto 下设置它们会改走 SearXNG；"
             "language、include_content 在 Exa 上不生效。"
             "DeepSeek 只在 provider=deepseek 或用户设为默认时使用，只用 query（最长 128 字符）和 max_results，"
@@ -2479,7 +2558,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "category": {
                     "type": "string",
                     "enum": ["general", "science", "news", "it", "images", "social media"],
-                    "description": "类别：general, science(学术), news(新闻)；其余类别仅 SearXNG 生效",
+                    "description": "类别：general；science(论文、研究、基准)；news(新闻、最新动态、新发布)；其余类别仅 SearXNG 生效",
                 },
                 "engine": {
                     "type": "string",
@@ -2504,7 +2583,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["query"],
         },
-        fn=_search_web, risk="network", approval="never", idempotent=True, parallel_safe=True,
+        fn=_search_web, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
+        public_web_text=_public_parts,
         sandboxed=True, group="web",
     ))
 
@@ -2542,7 +2622,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             "required": ["urls"],
         },
         checks_network_hops=lambda args: args.get("provider", "auto") in {"auto", "http"},
-        fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True,
+        fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
+        public_web_text=_public_parts,
         sandboxed=True,
         timeout=None,
         group="web",
@@ -2568,7 +2649,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         },
         checks_network_hops=True,
         fn=_fetch_url, risk="network", approval="never", idempotent=True, parallel_safe=True,
-        permission_check=_page_permission, permission_grant=_grant_page, permission_authoritative=True,
+        public_web_text=_public_parts,
+        permission_check=_page_permission, permission_grant=grant_page, permission_authoritative=True,
         sandboxed=True, group="web",
     ))
 

@@ -1,4 +1,5 @@
 import React from "react";
+import { localDay } from "../local-day.js";
 
 type Rule = { key: string; label: string; tool: string; created_at: string };
 
@@ -22,7 +23,7 @@ export function ApprovalRules({ fail }: { fail: (error: unknown) => void }) {
     {rules === undefined ? <p className="muted small">正在读取…</p> : !rules.length ? <p className="muted small">还没有。</p> :
       <ul className="memory-list">{rules.map(rule => <li key={rule.key} className="memory-row" data-rule={rule.key}>
         <p>{rule.label}</p>
-        <div className="memory-actions"><span className="muted small">{rule.created_at.slice(0, 10)}</span>
+        <div className="memory-actions"><span className="muted small">{localDay(rule.created_at)}</span>
           <button disabled={busy} onClick={() => { void remove(rule.key); }}>删除</button></div>
       </li>)}</ul>}
   </section>;

@@ -477,6 +477,89 @@ def test_process_cancel_stops_what_a_background_run_started(tmp_path):
     asyncio.run(run())
 
 
+@_POSIX_GROUPS
+@pytest.mark.parametrize("detached,supervised", [(False, True), (True, True), (True, False)])
+def test_background_cancel_after_parent_exit_stops_group_or_reports_open_pipes(tmp_path, detached, supervised):
+    async def run():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(timeout=10, workdir=str(tmp_path))
+        manager = register_code_tools(registry, sandbox)
+        started, late = tmp_path / "started", tmp_path / "late"
+        child = _late_writer(started, late, delay=2.0)
+        launcher = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session={detached})"
+        )
+        if supervised:
+            launched = await registry.execute("execute_python", {"code": launcher, "background": True})
+            pid = launched["execution"]["process_id"]
+        else:
+            process = manager.start(lambda output: sandbox.execute_python_stream(launcher, on_output=output),
+                                    kind="python", label="test")
+            manager.expose(process)
+            pid = process.process_id
+        try:
+            began = await _child_started(started)
+            await asyncio.sleep(0.25)  # The launcher exits without waiting for its child.
+            cancelled = await registry.execute("process_cancel", {"process_id": pid})
+            status = "unknown" if detached else "cancelled"
+            assert cancelled["execution"]["status"] == status
+            await _until(began + 2.3)
+            assert late.exists() == detached
+            info = json.loads(cancelled["output"])
+            assert ("may still be running" in info.get("stop_warning", "")) == detached
+            persisted = json.loads(manager.get(pid).manifest_path.read_text())
+            assert persisted["status"] == "cancelled"  # The launch itself was cancelled in both cases.
+            assert (info.get("stop_outcome") == "unknown") == detached
+            assert bool(persisted["result"].get("output_still_held")) == detached
+            assert manager.describe(manager.get(pid)).get("stop_warning") == info.get("stop_warning")
+        finally:
+            await manager.cancel(manager.get(pid))
+            await sandbox.close()
+    asyncio.run(run())
+
+
+@_POSIX_GROUPS
+def test_output_collection_has_a_deadline_even_after_the_launcher_is_reaped(tmp_path):
+    async def run():
+        sandbox = LocalSandbox(timeout=0.2, workdir=str(tmp_path))
+        launcher = (
+            "import subprocess, sys; print('ready', flush=True); "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1.5)'])"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", launcher, cwd=tmp_path, start_new_session=True,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        while proc.returncode is None:
+            await asyncio.sleep(0.01)
+        with pytest.raises(asyncio.TimeoutError) as stopped:
+            await sandbox._communicate_streaming(proc)
+        assert stopped.value.stdout == b"ready\n"
+        assert not stopped.value.output_still_held
+        await sandbox.close()
+    asyncio.run(run())
+
+
+@_POSIX_GROUPS
+def test_reaped_launcher_with_reused_pid_never_signals_another_group(monkeypatch, tmp_path):
+    from agent.sandbox.local import _stop_process_tree
+
+    async def run():
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "print('buffered')", cwd=tmp_path, start_new_session=True,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.wait()
+        assert not proc.stdout.at_eof()
+        monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+        monkeypatch.setattr(os, "killpg", lambda *_: pytest.fail("recycled PID must not be signalled"))
+        await _stop_process_tree(proc, draining=True)
+        assert await proc.stdout.read() == b"buffered\n"
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("stop_wait,cancel_again", [(0.05, False), (60.0, True)])
 def test_cancelled_foreground_run_that_does_not_stop_in_time_stays_listed(
     stop_wait, cancel_again, tmp_path, monkeypatch,

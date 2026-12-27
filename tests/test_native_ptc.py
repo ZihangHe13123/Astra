@@ -275,3 +275,10 @@ await asyncio.sleep(30)
                 await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_native_program_preserves_multiline_literals(ptc):
+    code = 'payload = """first\n    next\n\nlast"""\nawait asyncio.sleep(0)\nreturn payload'
+    result = asyncio.run(_run(ptc, code))
+    assert not result["error"], result
+    assert json.loads(result["output"]) == "first\n    next\n\nlast"

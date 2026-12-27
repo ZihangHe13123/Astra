@@ -7,7 +7,8 @@ from agent.runtime.llm import LLMConfig
 from agent.runtime.vision_policy import parse_vision_preprocess_policy
 
 
-def test_deepseek_vision_profile_has_only_bundled_tiling_policy():
+def test_deepseek_vision_profile_has_only_bundled_tiling_policy(monkeypatch):
+    monkeypatch.setenv("QWEN_BASE_URL", "http://127.0.0.1:9/v1")
     profiles = model_profiles()
     policy = profiles["deepseek-flash"].vision_preprocess
     assert policy is not None

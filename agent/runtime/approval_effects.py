@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from urllib.parse import unquote, urlsplit
+
 from .shell_parse import find_starting_paths
 
 _READ = {
@@ -152,6 +155,16 @@ def shell(effects, cmd, inv, cwd, dialect, ns, paths):
 def python(effects, call, method, receiver, node, literal, arg, cwd, dialect, ns, paths):
     def path(expr, tree=False):
         effects.path(literal(expr), cwd, dialect, ns, paths, tree=tree)
+
+    if call in {"sqlite3.connect", "sqlite3.dbapi2.connect"}:
+        database = literal(arg(0, "database"))
+        if isinstance(database, str) and database.startswith("file:"):
+            database = unquote(urlsplit(database).path)
+            if dialect in {"cmd", "powershell"} and re.match(r"^/[A-Za-z]:/", database):
+                database = database[1:]
+        if database not in ("", ":memory:"):
+            effects.path(database, cwd, dialect, ns, paths)
+        return
 
     file_args = {
         "open",

@@ -23,6 +23,8 @@ from typing import Any
 import regex
 
 from ..computer_text import contains_credentials
+from ..shell_parse import Invocation, ParserBudgetExceeded, ShellText, inspect_shell, parser_budget, unwrap_command
+from ..shell_scripts import commands_in_workspace
 from ..unicode_guard import emoji_sequences, find_hidden_unicode
 
 LABELS = {"pay": "付款", "send": "发送", "delete": "删除", "publish": "发布"}
@@ -51,6 +53,7 @@ _VERBS = {
 _DELETE_COMMANDS = {"rm", "rmdir", "unlink", "shred", "srm", "trash", "del", "erase", "rd", "remove-item", "dropdb"}
 _PUBLISH_SUBCOMMANDS = {
     "npm": {"publish", "unpublish"}, "yarn": {"publish"}, "pnpm": {"publish"}, "cargo": {"publish"},
+    "uv": {"publish"},
     "twine": {"upload"}, "docker": {"push"}, "podman": {"push"}, "poetry": {"publish"}, "gem": {"push"},
 }
 _WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "command", "exec", "xargs", "doas"}
@@ -240,33 +243,74 @@ def shell_may_send_credentials(command: str) -> bool:
     return False
 
 
-def command_category(parts: list[str]) -> str:
-    """The category of the most consequential simple command in a shell command line, or ""."""
-    found = ""
-    for part in parts:
-        words = _words(part)
-        if not words:
-            continue
-        program = PurePath(words[0]).name.lower()
-        rest = [word.lower() for word in words[1:]]
-        sub = rest[0] if rest else ""
-        if program in _DELETE_COMMANDS or (program == "find" and "-delete" in rest):
+_GLOBAL_VALUES = {
+    "gh": {"-R", "--repo", "--hostname"},
+    "npm": {"--prefix", "-w", "--workspace", "--registry", "--userconfig"},
+    "pnpm": {"--filter", "--dir", "-C", "-F", "--registry"},
+    "yarn": {"--cwd", "--registry", "--cache-folder"},
+    "uv": {"--project", "--directory", "--config-file", "--cache-dir", "--python", "--color"},
+    "docker": {"--context", "-c", "--config", "--host", "-H", "--log-level", "-l"},
+    "podman": {"--connection", "--context", "--url", "--root", "--runroot"},
+}
+
+
+def _after_global_options(program: str, args: list[str]) -> list[str]:
+    """Skip leading switches only. A script name or an image tag is not a subcommand."""
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        option = args[index]
+        index += 1
+        if option == "--":
+            break
+        if option in _GLOBAL_VALUES[program] and index < len(args):
+            index += 1
+    return args[index:]
+
+
+def invocation_category(inv: Invocation) -> str:
+    """Classify one executable occurrence from the shared shell parser."""
+    if inv.program == "doas":  # Keep the existing bare doas prefix handling.
+        inv = unwrap_command(inv.words[1:])
+    program = inv.program.casefold().removesuffix(".exe")
+    args = inv.git.params if inv.git is not None else inv.words[1:]
+    operands = list(args)
+    if program in _GLOBAL_VALUES:
+        operands = _after_global_options(program, operands)
+        if ((program == "yarn" and operands[:1] == ["npm"])
+                or (program in {"docker", "podman"} and operands[:1] == ["image"])):
+            operands = _after_global_options(program, operands[1:])
+    rest = [word.casefold() for word in operands]
+    sub = rest[0] if rest else ""
+    if program in _DELETE_COMMANDS or (program == "find" and "-delete" in rest):
+        return "delete"
+    if program == "git":
+        if sub == "push":
+            return "publish"
+        if sub == "clean" or (sub == "reset" and "--hard" in rest) or (sub == "branch" and "-d" in rest):
             return "delete"
-        if program == "git":
-            if sub == "push":
-                found = "publish"
-            elif sub == "clean" or (sub == "reset" and "--hard" in rest) or (sub == "branch" and "-d" in rest):
-                return "delete"
-        elif program == "gh":
-            if sub == "pr" and len(rest) > 1 and rest[1] == "merge" or sub == "release" and "create" in rest:
-                found = "publish"
-            elif sub == "repo" and "delete" in rest:
-                return "delete"
-        elif sub in _PUBLISH_SUBCOMMANDS.get(program, set()):
-            found = "publish"
-        elif program in {"mail", "sendmail", "mutt", "msmtp"}:
-            found = found or "send"
-    return found
+    elif program == "gh":
+        action = _after_global_options(program, operands[1:])
+        if (sub == "pr" and action and action[0].casefold() == "merge") or (sub == "release" and "create" in rest):
+            return "publish"
+        if sub == "repo" and "delete" in rest:
+            return "delete"
+    elif sub in _PUBLISH_SUBCOMMANDS.get(program, set()):
+        return "publish"
+    elif program in {"mail", "sendmail", "mutt", "msmtp"}:
+        return "send"
+    return ""
+
+
+def command_category(parts: list[str], *, tree: ShellText | None = None) -> str:
+    """Use the checked syntax tree, including wrappers and nested commands."""
+    source = tree.source if tree is not None else "\n".join(parts)
+    try:
+        with parser_budget(source):
+            parsed = tree if tree is not None else inspect_shell(source)
+            found = {invocation_category(inv) for _, inv, _, _ in commands_in_workspace(parsed, None)}
+    except (ValueError, ParserBudgetExceeded):
+        return "unknown"
+    return next((category for category in ("delete", "publish", "send") if category in found), "")
 
 
 _DRAFT_FIELDS = {

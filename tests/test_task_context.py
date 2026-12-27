@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.context_index.query import plan_query
 from agent.runtime.memory import MemoryStore
 from agent.runtime.memory_router import MemoryRouter
@@ -109,6 +110,7 @@ def test_recovery_context_keeps_old_uncertain_tool_ahead_of_recent_successes(sto
     for index in range(12):
         step = tasks.start_step(run["id"], f"read:{index}", "tool", name=f"read_{index}")
         tasks.finish_step(step["id"])
+    simulate_backend_exit(tasks.path)
     tasks.recover_interrupted()
     tasks.prepare_resume(run["id"])
 

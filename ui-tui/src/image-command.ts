@@ -1,247 +1,128 @@
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { isImagePath } from "@astra/ui-core/image-attachments";
+import { inputChange } from "./paste-command.js";
+
 const DEFAULT_IMAGE_PROMPT = "Describe this image.";
-const IMAGE_EXTENSIONS = /\.(png|jpe?g|webp|gif)$/i;
-const WINDOWS_ABSOLUTE_PATH = /^[A-Za-z]:[\\/]/;
-const QUOTED_IMAGE_PATH = /(["'])([^"']+\.(?:png|jpe?g|webp|gif))\1/gi;
-const WINDOWS_IMAGE_PATH = /([A-Za-z]:[\s\S]*?\.(?:png|jpe?g|webp|gif))(?=[A-Za-z]:|\s|$|["'])/gi;
-const OTHER_IMAGE_PATH = /(?<!\S)([./~]?[^\s"']+[\\/][^\s"']+\.(?:png|jpe?g|webp|gif))/gi;
+const DRIVE_PATH = /^[A-Za-z]:[\\/](?![\\/])/;
+export type ImageInputAttachment = { label: string; path: string; inline?: boolean };
 
-type ImageSpan = {
-  path: string;
-  start: number;
-  end: number;
-};
-
-type ImageInputItem = {
-  path: string;
-  start: number;
-  end: number;
-};
-
-export type ImageInputAttachment = {
-  label: string;
-  path: string;
-};
-
-export function insertImageInputValue(current: string, text: string, cursor: number): {
-  value: string;
-  cursor: number;
-} {
-  const offset = Math.max(0, Math.min(cursor, current.length));
-  const before = current.slice(0, offset);
-  const after = current.slice(offset);
-  // Preserve the paste boundary before the draft parser can mistake adjacent
-  // prose for a relative path (e.g. "哈" + "/tmp/photo.png"). Ordinary typing
-  // and mixed text pastes retain their normal insertion behavior.
-  const spans = IMAGE_EXTENSIONS.test(text.trim().replace(/["']$/, "")) ? extractImagePaths(text) : [];
-  const imageOnly = spans.length > 0 && removeSpans(text, spans).trim() === "";
-  const leading = imageOnly && /\S$/.test(before) && /^\S/.test(text) ? " " : "";
-  const trailing = imageOnly && /\S$/.test(text) && /^\S/.test(after) ? " " : "";
-  const inserted = leading + text + trailing;
-  return { value: before + inserted + after, cursor: offset + inserted.length };
-}
-
-function parsePathAndPrompt(text: string): { path: string; prompt: string } | null {
-  const match = text.match(/^("([^"]+)"|'([^']+)'|(\S+))(?:\s+([\s\S]*))?$/);
-  if (!match) return null;
-  return {
-    path: match[2] ?? match[3] ?? match[4] ?? "",
-    prompt: (match[5] ?? DEFAULT_IMAGE_PROMPT).trim() || DEFAULT_IMAGE_PROMPT,
+/** Inspect one insertion, never scan the rest of the draft for things that look like paths. */
+export function pastedImages(text: string, workspace: string): string[] {
+  const value = text.trim();
+  if (!/\.(?:png|jpe?g|webp|gif)["']?$/i.test(value) || /[\r\n\0]/.test(text)) return [];
+  const exists = (path: string) => {
+    if (!isImagePath(path)) return false;
+    try {
+      return Boolean(statSync(path.startsWith("~/") ? resolve(homedir(), path.slice(2))
+        : resolve(workspace, path), { throwIfNoEntry: false })?.isFile());
+    } catch { return false; }
   };
+  let paths: string[];
+  if (/^["']/.test(value)) {
+    paths = [];
+    let rest = value;
+    while (rest) {
+      const match = rest.match(/^(?:"([^"]+)"|'([^']+)')(?:\s+|$)/);
+      if (!match) return [];
+      paths.push(match[1] ?? match[2]);
+      rest = rest.slice(match[0].length);
+    }
+  } else {
+    // Explorer may paste multiple absolute drive paths with no separator.
+    if (exists(value)) return [value];
+    paths = DRIVE_PATH.test(value) ? value.split(/(?<=\.(?:png|jpe?g|webp|gif))\s*(?=[a-z]:[\\/])/i)
+      : value.split(/(?<=\.(?:png|jpe?g|webp|gif))\s+/i);
+  }
+  return paths.every(exists) ? paths : [];
 }
 
-export function parseImageInput(text: string): { path: string; prompt: string } | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-
-  if (trimmed.startsWith("/image")) {
-    const payload = trimmed.slice("/image".length).trim();
-    return parsePathAndPrompt(payload);
+export function insertImageInputValue(
+  current: string, text: string, cursor: number, attachments: ImageInputAttachment[], workspace: string,
+) {
+  const paths = current.trimStart().startsWith("/") ? [] : pastedImages(text, workspace);
+  if (!paths.length) {
+    const offset = Math.max(0, Math.min(cursor, current.length));
+    if (offset === current.length && !/^\s/.test(text) && attachments.some(a => current.endsWith(a.label))) {
+      text = " " + text;
+    }
+    return { value: current.slice(0, offset) + text + current.slice(offset), cursor: offset + text.length, attachments };
   }
 
-  const parsed = parsePathAndPrompt(trimmed);
-  if (!parsed) return null;
-  if (!IMAGE_EXTENSIONS.test(parsed.path)) return null;
-  const explicitPath =
-    parsed.prompt === DEFAULT_IMAGE_PROMPT
-    || /^["']/.test(trimmed)
-    || WINDOWS_ABSOLUTE_PATH.test(parsed.path)
-    || parsed.path.startsWith(".")
-    || parsed.path.includes("/")
-    || parsed.path.includes("\\");
-  if (!explicitPath) return null;
-  return parsed;
+  // At a caret inside a sentence, the file belongs between those words.
+  // Drops at the edge of the draft still use the attachment strip.
+  const inline = cursor > 0 && cursor < current.length;
+  let number = 1;
+  const added = paths.map(path => {
+    let label;
+    do { label = `[Image #${number++}]`; } while (current.includes(label));
+    return { label, path, ...(inline ? {inline: true} : {}) };
+  });
+  const prefix = attachments.filter(a => !a.inline).map(a => a.label).join(" ");
+  const at = inline ? cursor : current.startsWith(prefix) ? prefix.length : 0;
+  const labels = added.map(a => a.label).join(" ");
+  const inserted = inline ? labels : (at ? " " : "") + labels + (!at && current ? " " : "");
+  const value = current.slice(0, at) + inserted + current.slice(at);
+  return { value, cursor: inline ? at + inserted.length : value.length,
+    attachments: [...attachments, ...added].sort((a, b) => value.indexOf(a.label) - value.indexOf(b.label)) };
 }
 
-export function formatImageInputDisplay(text: string): string | null {
-  const attachments = extractImagePaths(text);
-  if (attachments.length === 0) return null;
-
-  let prompt = removeSpans(text, attachments).trim();
-  prompt = prompt.replace(/\s+/g, " ");
-  prompt = prompt.replace(/^\/image\b/i, "").trim();
-  const labels = attachments.map((_attachment, index) => `[Image #${index + 1}]`).join(" ");
-  return prompt ? `${prompt}\n${labels}` : labels;
-}
-
-export function normalizeImageInputValue(text: string): {
-  displayText: string;
-  attachments: ImageInputAttachment[];
-} | null {
-  const spans = extractImagePaths(text);
-  if (spans.length === 0) return null;
-  return updateImageInputValue(text, []);
-}
-
-export function updateImageInputValue(
-  text: string,
-  currentAttachments: ImageInputAttachment[],
-): {
-  displayText: string;
-  attachments: ImageInputAttachment[];
-} {
-  const cleanedText = removeBrokenImageLabels(text, currentAttachments);
-  const spans = extractImagePaths(cleanedText);
-  const items = [
-    ...extractExistingImageLabels(cleanedText, currentAttachments),
-    ...spans.map((span) => ({ path: span.path, start: span.start, end: span.end })),
-  ].sort((a, b) => a.start - b.start);
-
-  if (items.length === 0) {
-    return { displayText: cleanedText, attachments: [] };
+export function reconcileImageInput(
+  previous: string, value: string, attachments: ImageInputAttachment[],
+) {
+  if (!attachments.length) return { displayText: value, attachments };
+  const change = inputChange(previous, value);
+  for (const { label, inline } of attachments) {
+    const start = previous.indexOf(label);
+    const end = start + label.length;
+    if (start < 0 || change.start < start || change.previousEnd > end || value.includes(label)) continue;
+    // An edit inside the placeholder removes that attachment, never the inserted text.
+    const before = previous.slice(0, start);
+    const after = previous.slice(end);
+    if (change.inserted || inline) value = before + change.inserted + after;
+    else value = after.startsWith(" ") ? before + after.slice(1) : before.replace(/ $/, "") + after;
+    break;
   }
-
-  let promptBase = removeSpans(cleanedText, spans);
-  for (const attachment of currentAttachments) {
-    promptBase = promptBase.split(attachment.label).join(" ");
-  }
-
-  const prompt = normalizePrompt(promptBase);
-  const attachments = items.map((item, index) => ({
-    label: `[Image #${index + 1}]`,
-    path: item.path,
-  }));
-  const labels = attachments.map((attachment) => attachment.label).join(" ");
-  return {
-    displayText: prompt ? `${labels} ${prompt}` : labels,
-    attachments,
-  };
-}
-
-export function shouldNormalizeImageInputValue(
-  text: string,
-  currentAttachments: ImageInputAttachment[],
-): boolean {
-  if (extractImagePaths(text).length > 0) return true;
-  return currentAttachments.some((attachment) => isBrokenImageLabel(text, attachment));
+  return { displayText: value, attachments: attachments.filter(a =>
+    value.includes(a.label) && value.indexOf(a.label) === value.lastIndexOf(a.label)) };
 }
 
 export function resolveImageInputSubmitText(text: string, attachments: ImageInputAttachment[]): string {
-  let result = text;
-  for (const attachment of attachments) {
-    result = result.split(attachment.label).join(attachment.path);
-  }
-  return result.replace(/\s+/g, " ").trim();
+  const paths = new Map(attachments.map(a => [a.label, a.path]));
+  return text.replace(/\[Image #\d+\]/g, label => paths.get(label) ?? label);
 }
 
-export function normalizeMultilineInputValue(text: string): string {
-  return text
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .join(" / ");
+/** Decide whether a leading slash denotes an image message or a command.
+ * The backend is responsible for resolving any standalone path at submission. */
+export function parseImageInput(text: string): { path: string; prompt: string } | null {
+  const trimmed = text.trim();
+  const explicit = /^\/image(?:\s|$)/i.test(trimmed);
+  const payload = explicit ? trimmed.slice(6).trim() : trimmed;
+  const match = payload.match(/^(?:"([^"]+)"|'([^']+)'|(\S+))(?:\s+([\s\S]*))?$/);
+  if (!match) return null;
+  const path = match[1] ?? match[2] ?? match[3];
+  if (!explicit && !isImagePath(path)) {
+    return /^\/[^\s/]+\//.test(payload) && isImagePath(payload) ? { path: payload, prompt: DEFAULT_IMAGE_PROMPT } : null;
+  }
+  if (!explicit && match[4] && !match[1] && !match[2] && !/[\\/]/.test(path)) return null;
+  return { path, prompt: match[4]?.trim() || DEFAULT_IMAGE_PROMPT };
 }
 
-function extractImagePaths(text: string): ImageSpan[] {
-  const found: ImageSpan[] = [];
-  const occupied: Array<[number, number]> = [];
-
-  for (const match of text.matchAll(QUOTED_IMAGE_PATH)) {
-    const path = match[2] ?? "";
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    found.push({ path, start, end });
-    occupied.push([start, end]);
-  }
-
-  for (const match of text.matchAll(WINDOWS_IMAGE_PATH)) {
-    const path = match[1] ?? "";
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlapsAny(start, end, occupied)) continue;
-    found.push({ path, start, end });
-    occupied.push([start, end]);
-  }
-
-  for (const match of text.matchAll(OTHER_IMAGE_PATH)) {
-    const path = match[1] ?? "";
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    if (overlapsAny(start, end, occupied)) continue;
-    found.push({ path, start, end });
-    occupied.push([start, end]);
-  }
-
-  return found.sort((a, b) => a.start - b.start);
-}
-
-function extractExistingImageLabels(
-  text: string,
-  attachments: ImageInputAttachment[],
-): ImageInputItem[] {
-  const items: ImageInputItem[] = [];
-  for (const attachment of attachments) {
-    let start = text.indexOf(attachment.label);
-    while (start >= 0) {
-      items.push({ path: attachment.path, start, end: start + attachment.label.length });
-      start = text.indexOf(attachment.label, start + attachment.label.length);
+export function formatImageInputDisplay(text: string, paths: string[] = []): string | null {
+  if (!paths.length) return null;
+  const prefix = paths.join(" ");
+  if (text !== prefix && !text.startsWith(prefix + " ")) {
+    let display = "", start = 0;
+    for (const [index, path] of paths.entries()) {
+      const offset = text.indexOf(path, start);
+      if (offset < 0) return null;
+      display += text.slice(start, offset) + `[Image #${index + 1}]`;
+      start = offset + path.length;
     }
+    return display + text.slice(start);
   }
-  return items;
-}
-
-function removeBrokenImageLabels(text: string, attachments: ImageInputAttachment[]): string {
-  let result = text;
-  for (const attachment of attachments) {
-    if (result.includes(attachment.label)) continue;
-    const partial = findBrokenImageLabel(result, attachment);
-    if (partial) {
-      result = result.split(partial).join(" ");
-    }
-  }
-  return result.replace(/\s+/g, " ").trim();
-}
-
-function isBrokenImageLabel(text: string, attachment: ImageInputAttachment): boolean {
-  return !text.includes(attachment.label) && findBrokenImageLabel(text, attachment) !== "";
-}
-
-function findBrokenImageLabel(text: string, attachment: ImageInputAttachment): string {
-  for (let length = attachment.label.length - 1; length >= "[Image #".length; length -= 1) {
-    const partial = attachment.label.slice(0, length);
-    if (text.includes(partial)) return partial;
-  }
-  return "";
-}
-
-function normalizePrompt(text: string): string {
-  return text
-    .trim()
-    .replace(/\s+/g, " ")
-    .replace(/^\/image\b/i, "")
-    .trim();
-}
-
-function overlapsAny(start: number, end: number, spans: Array<[number, number]>): boolean {
-  return spans.some(([spanStart, spanEnd]) => !(end <= spanStart || start >= spanEnd));
-}
-
-function removeSpans(text: string, spans: ImageSpan[]): string {
-  let result = "";
-  let last = 0;
-  for (const span of spans) {
-    result += text.slice(last, span.start);
-    last = span.end;
-  }
-  return result + text.slice(last);
+  const prompt = text.slice(prefix.length + 1);
+  const labels = paths.map((_, index) => `[Image #${index + 1}]`).join(" ");
+  return prompt ? `${prompt}\n${labels}` : labels;
 }

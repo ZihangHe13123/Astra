@@ -7,9 +7,11 @@ on the host so explicitly mounted Windows and WSL paths remain accessible.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import difflib
 import fnmatch
+import io
 import json
 import logging
 import os
@@ -29,7 +31,7 @@ from typing import NamedTuple, TypeVar
 
 from ..approved_file_write import BoundFile, Change, publish
 from ..bounded_artifacts import positive_int_env
-from ..protected_files import installation_paths, protected_kind, safety_keys
+from ..protected_files import installation_paths, is_git_metadata, protected_kind, safety_keys
 from ..unicode_guard import guarded_excerpt, render_hidden_unicode_preview, sensitive_approval_text
 from ..paths import state_path
 from ..tool_execution import PartialResult
@@ -134,6 +136,19 @@ def _search_glob_matches(relative_parts: tuple[str, ...], glob_filter: str) -> b
     return _glob_segments_match(relative_parts, segments)
 
 
+def _decode_search_text(raw: bytes, *, complete: bool = True) -> str:
+    """Search UTF-8 first, then GBK/GB18030. A bounded preview may end inside a character."""
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            if complete:
+                return raw.decode(encoding)
+            return codecs.getincrementaldecoder(encoding)().decode(raw, final=False)
+        except UnicodeDecodeError:
+            continue
+    # Preserve searchable text on either side of malformed bytes.
+    return raw.decode("utf-8-sig", errors="replace")
+
+
 def _content_near_miss_suggestions(
     search: Path,
     needle: str,
@@ -192,7 +207,7 @@ def _content_near_miss_suggestions(
             continue
         if b"\x00" in raw[:8192]:
             continue
-        content_lower = raw.decode("utf-8", errors="replace").lower()
+        content_lower = _decode_search_text(raw, complete=len(raw) >= st.st_size).lower()
         hits = sum(1 for gram in grams if gram in content_lower)
         if hits >= threshold:
             suggestions.append(str(relative))
@@ -533,7 +548,7 @@ def _is_unc_path(path: Path) -> bool:
     if os.name != "nt":
         return False
     raw = str(path)
-    return raw.startswith(("\\\\", "//"))
+    return raw.startswith(("\\\\", "//")) and not re.match(r"^[\\/]{2}[?.][\\/][a-zA-Z]:[\\/]", raw)
 
 
 def _unc_share_key(path: Path) -> tuple[str, str] | None:
@@ -670,6 +685,56 @@ class FilesystemPolicy:
     def _requested_candidate(self, path: str) -> Path:
         return Path(os.path.normpath(self._raw_candidate(path)))
 
+    def network_request(self, path: str, *, write: bool, operation: str) -> dict | None:
+        """Describe an ungranted UNC operand using lexical operations only."""
+        if os.name != "nt":
+            return None
+        target = self._requested_candidate(path)
+        if not _is_unc_path(target) or any(
+            not root.requires_approval and (not write or root.mode == "rw") and self._contains(root.path, target)
+            for root in self._effective_roots()
+        ):
+            return None
+        access = "write" if write else "read"
+        action = "修改" if write else "读取"
+        summary = f"{operation} · {action}网络路径 {guarded_excerpt(str(target), limit=1200)}"
+        return {
+            "kind": "filesystem", "access": access, "operation": operation, "scope_kind": "path",
+            "scope": f"filesystem:{access}:{os.path.normcase(str(target))}",
+            "target": str(target), "targets": [str(target)], "outside_workspace": True,
+            "workspace": str(self.workspace), "human_only": True, "choices": ["once", "deny"],
+            "approval_title": "确认访问网络路径", "approval_summary": summary, "guard_summary": summary,
+            "approval_boundary": "仅限本次调用。批准后才会连接共享目录并检查实际目标。",
+            "reason": "解析网络路径可能连接远程主机或启动 WSL。", "arguments": {},
+        }
+
+    def network_preflight(self, tool: ToolDef, args: dict) -> dict[str, dict]:
+        if os.name != "nt":
+            return {}
+        paths = [args.get("path")]
+        if tool.group == "git":
+            from .git import _path_tokens
+            files = args.get("files")
+            if isinstance(files, str):
+                paths.extend(_path_tokens(files))
+            elif isinstance(files, list):
+                paths.extend(files)
+            paths.extend(args.get(key) for key in ("url", "remote", "target", "commit"))
+        elif tool.name in {"read_image", "inspect_image_metadata"}:
+            from .image import image_operand
+            raw = args.get("path")
+            if not isinstance(raw, str) or not raw:
+                return {}
+            request = self.network_request(image_operand(raw), write=False, operation=tool.name)
+            return {raw: request} if request else {}
+        elif tool.group != "files" and tool.name != "str_replace_editor":
+            return {}
+        elif tool.name in {"commit_file_write", "write_file_chunk", "abort_file_write"} and tool.policy_targets:
+            paths = [path for path, _ in tool.policy_targets(args)]
+        write = tool.risk == "write" and not (tool.name == "str_replace_editor" and args.get("command") == "view")
+        return {path: request for path in paths if isinstance(path, str) and path
+                and (request := self.network_request(path, write=write, operation=tool.name))}
+
     def _effective_roots(self) -> list[FilesystemRoot]:
         call = approval_policy.current()
         local = call.file_grants.get(self) if call is not None else None
@@ -692,6 +757,11 @@ class FilesystemPolicy:
                 if self._contains(item.path, candidate):
                     return item
             return None
+        # An exact resolved grant cannot be outranked by any configured
+        # root. Do not connect to unrelated shares to look for aliases.
+        for item in roots:
+            if not item.requires_approval and os.path.normcase(str(item.path)) == os.path.normcase(str(candidate)):
+                return item
         relevant_shares = {
             share
             for share in (
@@ -758,6 +828,8 @@ class FilesystemPolicy:
 
     def permission_request(self, path: str, *, write: bool, operation: str) -> dict | None:
         """Return a frontend-safe request for every workspace-external path."""
+        if request := self.network_request(path, write=write, operation=operation):
+            return request
         requested = self._requested_candidate(path)
         target = self._candidate(path)
         matching_root = self._matching_root(target, requested=requested)
@@ -934,14 +1006,16 @@ def register_file_tools(
 ):
     """Register host file tools.
 
-    The filesystem policy owns access. The selected backend identifies Native
-    reads whose returned data must be registered for subsequent network approval.
+    The filesystem policy owns access. Host files can contain private text
+    regardless of which backend runs commands.
     Only workspace startup may sweep staged writes. Delegates and scheduled
     checks can share a directory with an active writer.
     """
     access = policy or FilesystemPolicy.load(workdir, config_path)
-    def native_read(_args):
-        return capabilities_of(getattr(sandbox, "current", sandbox)).direct_workspace is not None
+
+    def private_read(_args):
+        return (registry.approval_tier == "auto"
+                or capabilities_of(getattr(sandbox, "current", sandbox)).direct_workspace is not None)
 
     # M2 review P2: expose the resolved policy so runtime path bookkeeping can
     # unify tool-reported paths with the capture-chain identity.
@@ -1344,7 +1418,6 @@ def register_file_tools(
                     raise UnicodeDecodeError("utf-8", probe, probe.index(b"\x00"), probe.index(b"\x00") + 1, "NUL byte")
                 # final=False accepts an otherwise-valid UTF-8 sequence cut by
                 # the probe boundary, while still rejecting malformed bytes.
-                import codecs
                 codecs.getincrementaldecoder("utf-8")("strict").decode(probe, final=False)
                 handle.seek(start_byte if byte_offset is not None else 0)
 
@@ -1553,7 +1626,6 @@ def register_file_tools(
         final_byte = b""
         utf8_valid = True
         try:
-            import codecs
             decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
             with full.open("rb") as handle:
                 _check_read_handle(full, handle)
@@ -1934,9 +2006,12 @@ def register_file_tools(
                         continue
                     if b"\x00" in raw[:8192]:
                         continue
-                    text = raw.decode("utf-8", errors="replace")
+                    text = _decode_search_text(raw)
                     shown = _tool_path(fp)
-                    for lineno, line in enumerate(text.splitlines(), 1):
+                    # Match read_file's LF offsets. Form feeds and Unicode line
+                    # separators are part of the text, even before a regex hit.
+                    for lineno, line in enumerate(io.StringIO(text, newline="\n"), 1):
+                        line = line.removesuffix("\r\n").removesuffix("\n")
                         if compiled.search(line):
                             if len(results) >= max_results:
                                 # One more match exists, so the list really is cut short.
@@ -2073,12 +2148,26 @@ def register_file_tools(
         count = content.count(match_old)
         if count == 0 and "\r\n" in content and "\r\n" not in old:
             match_old = old.replace("\n", "\r\n")
-            replacement = new.replace("\n", "\r\n")
             count = content.count(match_old)
         elif count == 0 and "\r\n" not in content and "\r\n" in old:
             match_old = old.replace("\r\n", "\n")
-            replacement = new.replace("\r\n", "\n")
             count = content.count(match_old)
+        if count == 1 and match_old.startswith("\n"):
+            # An LF anchor can match the second byte of CRLF directly. Take
+            # the whole terminator even when the replacement deletes it.
+            start = content.index(match_old)
+            if start and content[start - 1] == "\r":
+                match_old = "\r" + match_old
+        if count == 1 and "\n" in new:
+            # A one-line match has no newline to translate. Use the matched
+            # line's terminator, or the preceding one at unterminated EOF.
+            newline = content.find("\n", content.index(match_old))
+            if newline < 0:
+                newline = content.rfind("\n")
+            if newline >= 0:
+                replacement = new.replace("\r\n", "\n")
+                if newline > 0 and content[newline - 1] == "\r":
+                    replacement = replacement.replace("\n", "\r\n")
         fuzzy_span: tuple[int, int] | None = None
         if count == 0:
             # Fuzzy fallback: find closest whitespace-normalized match
@@ -2185,10 +2274,15 @@ def register_file_tools(
         planned = _plan_edit(full, old, new, expected_sha256)
         if isinstance(planned, ToolFailure):
             return planned
+        return _publish_edit(full, prepared, planned, _task_id)
+
+    def _publish_edit(
+        full: Path, prepared: PreparedWrite | None, planned: PlannedEdit, task_id: str,
+    ) -> str | ToolFailure:
         raw, existing_mode, before_sha256, match_old, replacement, encoded, has_bom, content = planned
         temporary: Path | None = None
         checkpoint = _capture_checkpoint(
-            [full], operation="edit_file", task_id=_task_id
+            [full], operation="edit_file", task_id=task_id
         )
         checkpoint_id = ""
         try:
@@ -2376,20 +2470,30 @@ def register_file_tools(
             return permission_check("Insert into file", write=True)(args)
         return None
 
-    def _insert_text(content: str, insert_line: int, new_str: str) -> str:
+    def _plan_insert(full: Path, insert_line: int, new_str: str) -> PlannedEdit:
         if not isinstance(insert_line, int) or isinstance(insert_line, bool):
             raise ValueError("insert_line must be an integer")
-        newline = "\r\n" if "\r\n" in content else "\n"
-        logical_lines = content.replace("\r\n", "\n").split("\n")
-        if insert_line < 0 or insert_line > len(logical_lines):
-            raise ValueError(
-                f"Invalid insert_line: {insert_line}. "
-                f"It must be within [0, {len(logical_lines)}]."
-            )
-        inserted_lines = new_str.replace("\r\n", "\n").split("\n")
-        return newline.join(
-            logical_lines[:insert_line] + inserted_lines + logical_lines[insert_line:]
-        )
+        raw = full.read_bytes()
+        mode = stat.S_IMODE(full.stat().st_mode)
+        content = raw.decode("utf-8-sig")
+        total = content.count("\n") + 1
+        if insert_line < 0 or insert_line > total:
+            raise ValueError(f"Invalid insert_line: {insert_line}. It must be within [0, {total}].")
+        # Preserve existing bytes on both sides. Only the inserted lines
+        # take the adjacent terminator (the first one for an insertion at 0).
+        offset = 0
+        for _ in range(min(insert_line, total - 1)):
+            offset = content.index("\n", offset) + 1
+        end = offset - 1 if offset else content.find("\n")
+        newline = "\r\n" if end > 0 and content[end - 1] == "\r" else "\n"
+        inserted = new_str.replace("\r\n", "\n").replace("\n", newline)
+        if insert_line == total:
+            updated = content + newline + inserted
+        else:
+            updated = content[:offset] + inserted + newline + content[offset:]
+        has_bom = raw.startswith(b"\xef\xbb\xbf")
+        encoded = updated.encode("utf-8-sig" if has_bom else "utf-8")
+        return PlannedEdit(raw, mode, hashlib.sha256(raw).hexdigest(), content, updated, encoded, has_bom, content)
 
     async def _str_replace_editor(
         command: str,
@@ -2471,10 +2575,9 @@ def register_file_tools(
                     recovery_hint="View the file before inserting into it.",
                     details={"path": str(full)},
                 )
-            raw = full.read_bytes()
-            before_sha256 = hashlib.sha256(raw).hexdigest()
+            prepared = check_dispatch([path])
             try:
-                content = raw.decode("utf-8-sig")
+                planned = _plan_insert(full, insert_line, new_str)
             except UnicodeDecodeError as exc:
                 return ToolFailure(
                     code="file_not_utf8",
@@ -2483,11 +2586,9 @@ def register_file_tools(
                     recovery_hint="Convert the file to UTF-8 before editing it.",
                     details={"path": str(full), "error": str(exc)},
                 )
-            updated = _insert_text(content, insert_line, new_str)
-            if content:
-                result = await _edit_file(path, content, updated, before_sha256, _task_id)
-            else:
-                result = await _write_file(path, updated, True, before_sha256, _task_id)
+            # The insertion was already formatted for its exact location.
+            # A whole-file replacement would change unrelated line endings.
+            result = _publish_edit(full, prepared, planned, _task_id)
             if isinstance(result, ToolFailure):
                 return result
             return f"The file {full} has been edited successfully."
@@ -2988,7 +3089,11 @@ def register_file_tools(
         return safety_keys(installation_paths(*registry.safety_config_paths))
 
     def classify(path: str, target: Path, settings) -> str | None:
-        return protected_kind(access._requested_candidate(path), target, settings)
+        logical = access._requested_candidate(path)
+        kind = protected_kind(logical, target, settings)
+        if kind is None and is_git_metadata(logical, target):
+            return "protected_instruction_file"
+        return kind
 
     def transaction_version(transaction: FileWriteTransaction) -> tuple:
         return (transaction.write_id, transaction.next_sequence, transaction.bytes_written,
@@ -3164,12 +3269,7 @@ def register_file_tools(
                     ))
                 data = result.encoded
             elif command == "insert":
-                raw = file.path.read_bytes()
-                content = raw.decode("utf-8-sig")
-                updated = _insert_text(content, args["insert_line"], args["new_str"])
-                data = updated.encode("utf-8")
-                if content and raw.startswith(b"\xef\xbb\xbf"):
-                    data = b"\xef\xbb\xbf" + data
+                data = _plan_insert(file.path, args["insert_line"], args["new_str"]).encoded
             else:
                 raise ValueError("Unknown protected file operation")
             changes.append(Change(file, operation, data, mode))
@@ -3210,13 +3310,27 @@ def register_file_tools(
     async def _checkpoint_list(limit: int = 20) -> str:
         return json.dumps(checkpoints.list(limit), ensure_ascii=False)
 
-    async def _checkpoint_restore(checkpoint_id: str) -> str:
+    async def _checkpoint_restore(checkpoint_id: str, _task_id: str = "") -> str:
+        pending = None
+        applied: dict[Path, str] = {}
+
         def check_manifest(plan: RestorePlan) -> bool:
+            nonlocal pending
             checked = active_write.get()
             if checked and checked.manifest_version != plan.manifest_sha256:
                 raise ValueError("Checkpoint manifest changed after preflight")
             items = plan.files
             prepared = check_dispatch([str(entry.get("requested") or entry["path"]) for _, entry, _ in items])
+            # Both ordinary and approved restores publish from this validated
+            # plan. Capture before publication, then finalize only on success.
+            pending = _capture_checkpoint([target for target, _, _ in items],
+                                          operation="checkpoint_restore", task_id=_task_id)
+            if pending is not None and (len(pending.files) != len(items) or
+                                        any(data is not None and len(data) > checkpoints.max_file_bytes
+                                            for _, _, data in items)):
+                # A smaller current quota must not turn a batch into a partial undo.
+                pending = None
+            applied.update((target, entry.get("before_sha256", "")) for target, entry, _ in items)
             if not prepared:
                 return False
             changes = []
@@ -3227,7 +3341,9 @@ def register_file_tools(
                 changes.append((target, data, mode))
             checked_publish(prepared, changes)
             return True
-        return json.dumps(checkpoints.restore(checkpoint_id, publish_checked=check_manifest), ensure_ascii=False)
+        result = checkpoints.restore(checkpoint_id, publish_checked=check_manifest)
+        result["undo_checkpoint_id"] = _finalize_checkpoint(pending, applied)
+        return json.dumps(result, ensure_ascii=False)
 
     registry.register(ToolDef(
         name="read_file",
@@ -3284,7 +3400,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_read_file, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Read file", write=False),
         permission_grant=permission_grant,
@@ -3312,7 +3428,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_stat_file,
         ptc_observation=True,
         risk="read",
@@ -3478,7 +3594,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_search_files, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search directory", write=False),
         permission_grant=permission_grant,
@@ -3516,7 +3632,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_search_text, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search file contents", write=False),
         permission_grant=permission_grant,
@@ -3606,7 +3722,7 @@ def register_file_tools(
             "required": ["command", "path"],
             "additionalProperties": False,
         },
-        private_read_check=lambda args: args.get("command") == "view" and native_read(args),
+        private_read_check=lambda args: args.get("command") == "view" and private_read(args),
         fn=_str_replace_editor,
         manual_approval_check=manual_write_check("str_replace_editor"),
         permission_finalizer=finish_write,
@@ -3710,7 +3826,8 @@ def register_file_tools(
         name="checkpoint_restore",
         description=(
             "Restore one Agent-only checkpoint only when every affected file still "
-            "matches the exact post-change hash. Refuses to overwrite later user edits."
+            "matches the exact post-change hash. Refuses to overwrite later user edits. "
+            "Use the returned undo_checkpoint_id, when present, to reverse the restore."
         ),
         parameters={
             "type": "object",

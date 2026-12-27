@@ -422,7 +422,7 @@ G0 还要从实际解析器和动态配置提取完整参数、别名与有效�
 | F42 | `/vision-tiles` | 模型/图像设置：on/off/status，区分已保存偏好和当前模型支持 | G5 |
 | F43 | `/context-index` | 记忆设置：on/off/session/all/status/why 及 feedback 的记录选择和反馈 | G5 |
 | F44 | `/mcp` | 集成页展示服务、连接和工具状态，沿用现有配置方式 | G5 |
-| F45 | `/yolo` | 权限模式入口：toggle/on/off/status，忙碌和等待审批时可操作 | G3 |
+| F45 | `/yolo` | 完全访问开关：toggle/on/off/status，忙碌和等待审批时可操作 | G3 |
 | F46 | `/permissions` | 权限页：查看、allow/deny/mode 等实际支持参数与作用域 | G3 |
 | F47 | `/reload` | 运行时菜单热重载，明确影响代码/人格/技能/模型的范围 | G5 |
 | F48 | `/reconnect` | 运行时菜单重新连接后端，展示中断影响，恢复成功后解除错误状态 | G3 |

@@ -102,7 +102,8 @@ def test_same_workspace_delegate_preserves_parent_and_sibling_writes(tmp_path, p
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "timed_out", "cancelled", "switch"])
-def test_delegate_owns_unfinished_write_until_exit_or_session_end(tmp_path, process_manager, outcome):
+def test_delegate_owns_unfinished_write_until_exit_or_session_end(tmp_path, process_manager, outcome, monkeypatch):
+    monkeypatch.setenv("ASTRA_PROJECT_TRUST", "1")
     async def scenario():
         child = tmp_path / "worker"
         config = child / ".astra"

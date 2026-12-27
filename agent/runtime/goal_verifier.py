@@ -17,6 +17,8 @@ from typing import Any
 from .goal_checks import label as check_label, receipt_lines
 
 
+# How a goal round starts; the archive holds the first and a resumed one as user messages.
+GOAL_ROUND_PREFIX = "[goal round "
 DEFAULT_MAX_MESSAGES = 14
 DEFAULT_MAX_CHARS = 9000
 _PER_MESSAGE_CHARS = 1200
@@ -220,7 +222,7 @@ def decide_goal_continuation(goal: dict[str, Any], verdict: dict[str, Any]) -> s
     if not objective:
         return None
     lines = [
-        f"[goal round {goal.get('round', 0)}/{goal.get('max_rounds', 0)} — auto-continue]",
+        f"{GOAL_ROUND_PREFIX}{goal.get('round', 0)}/{goal.get('max_rounds', 0)} — auto-continue]",
         f"Session goal: {objective}",
     ]
     criteria = str(goal.get("criteria") or "").strip()
@@ -249,7 +251,7 @@ def build_goal_resume_message(goal: dict[str, Any]) -> str:
     if not objective:
         raise ValueError("Goal objective must not be empty")
     lines = [
-        f"[goal round {goal.get('round', 0)}/{goal.get('max_rounds', 0)} — resume]",
+        f"{GOAL_ROUND_PREFIX}{goal.get('round', 0)}/{goal.get('max_rounds', 0)} — resume]",
         f"Session goal: {objective}",
     ]
     criteria = str(goal.get("criteria") or "").strip()
@@ -279,7 +281,7 @@ def build_goal_start_message(goal: dict[str, Any]) -> str:
     if not objective:
         raise ValueError("Goal objective must not be empty")
     lines = [
-        f"[goal round 0/{goal.get('max_rounds', 0)} — start]",
+        f"{GOAL_ROUND_PREFIX}0/{goal.get('max_rounds', 0)} — start]",
         f"Session goal: {objective}",
     ]
     criteria = str(goal.get("criteria") or "").strip()

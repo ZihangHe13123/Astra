@@ -798,3 +798,29 @@ def test_source_message_index_migration_preserves_readonly_chains(world):
     with reopened._connection() as db:
         assert name in query_plan(db)
     assert world.lookup() == indexed
+
+
+@pytest.mark.parametrize("kind", ["turn", "proposal", "unverified"])
+def test_explicit_session_rename_retains_only_verified_archive_links(world, monkeypatch, kind):
+    from agent.cli import sessions
+    from agent.runtime.session_store import SessionStore
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", world.paths.sessions)
+    path = sessions.session_path(world.scope)
+    SessionStore(path).save({"messages": [{"role": "user", "content": OLD}]})
+    if kind == "proposal":
+        world.revised()
+    else:
+        record = world.front("A first instrument cabinet")
+        mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+        world.front("A revised instrument cabinet", old=record.record_id, days=1, message=mid)
+        if kind == "unverified":
+            with world.archive._get_conn() as db:
+                db.execute("UPDATE messages SET content=content||' changed' WHERE id=?", (world.mid,))
+    valid = kind != "unverified"
+    assert bool(world.lookup().notes) == valid
+    sessions.rename_session(world.scope, "renamed")
+    assert world.archive.get_or_create_session("renamed") == world.sid
+    assert world.archive.get_or_create_session(world.scope) != world.sid
+    assert bool(world.lookup().notes) == valid
+    assert ("later_memory" in world.search()) == valid

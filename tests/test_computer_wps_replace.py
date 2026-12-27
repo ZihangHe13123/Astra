@@ -293,7 +293,7 @@ def test_wps_replace_approval_and_saved_paragraph_changes(
         return
     assert not result["error"], result
     assert len(asked) == approvals + 1 and asked[-1]["kind"] == "computer_write"
-    assert asked[-1]["choices"] == ["once", "session", "deny"]
+    assert asked[-1]["choices"] == ["once", "deny"]
     assert sum(name == "act" for name, _ in backend.calls) == acted + 1
     if case in {"unrelated_doc", "not_approved_copy"}:
         return
@@ -324,9 +324,11 @@ def test_wps_replace_approval_and_saved_paragraph_changes(
     else:
         assert evidence["paragraph_changes"] == {"status": "no_baseline"}
     # A valid Save readback releases the one-replacement-at-a-time guard.
+    approvals = len(asked)
     snap = observe("查找和替换", "dialog-id", find_dialog("changed", "again"))
     result = cu.run(registry.execute("computer_act", {"snapshot_id": snap, "actions": actions}))
     assert not result["error"], result
+    assert len(asked) == approvals + 1 and asked[-1]["choices"] == ["once", "deny"]
 
 
 @pytest.mark.parametrize(

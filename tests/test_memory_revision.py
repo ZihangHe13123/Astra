@@ -269,3 +269,61 @@ def test_only_new_conversations_receive_revised_kind_and_scope_guidance(tmp_path
     assert "revise" in props["kind"]["description"]
     assert "one-time event" in props["kind"]["description"]
     assert "lasting decisions" in props["kind"]["description"]
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    ({}, "2099-10-02"),
+    ({"valid_until": "2099-11-03T01:02:03+08:00"}, "2099-11-03T01:02:03+08:00"),
+    ({"valid_until": ""}, ""),
+])
+@pytest.mark.parametrize("entry", ["tool", "store", "repository"])
+def test_revisions_can_inherit_replace_or_remove_expiry(tmp_path, args, expected, entry):
+    store = MemoryStore(tmp_path / "memory.db")
+    tools = registry(store)
+    call(tools, "remember", kind="preference", summary="Use CSV", valid_until="2099-10-02")
+    old = active(store)
+    if entry == "tool":
+        call(tools, "revise", memory_id=old.record_id, content="Use TSV", **args)
+    elif entry == "store":
+        store.revise(old.record_id, content="Use TSV", **args)
+    else:
+        store.record_store.supersede(old.record_id, content="Use TSV", **args)
+    reopened = MemoryStore(store.path)
+    replacement = active(reopened)
+    assert (replacement.content, replacement.valid_until) == ("Use TSV", expected)
+    assert replacement.supersedes_id == old.record_id
+    assert reopened.record_store.get(old.record_id).valid_until == replacement.valid_from
+    assert bool(reopened.visible_records("", 5_000_000_000)) == (not expected)
+
+
+def test_correction_and_invalid_expiry_do_not_accidentally_reactivate_expired_memory(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="Use CSV", valid_until="2000-01-01")
+    corrected = store.correct_record(old.record_id, content="Use TSV", expected_content=old.content,
+                                     retained_by="explicit-user-correction")
+    assert corrected.valid_until == old.valid_until and not store.memory_index()
+    result = asyncio.run(registry(store).execute("memory", {
+        "action": "revise", "memory_id": corrected.record_id, "content": "Use XLSX", "valid_until": "bad",
+    }))
+    assert result["error"]
+    assert active(MemoryStore(store.path)) == corrected
+
+
+@pytest.mark.parametrize("expiry", ["", "2099-12-31"])
+def test_outside_revision_shows_explicit_expiry_or_removal_before_write(tmp_path, expiry):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="observation", summary="Export TSV", valid_until="2099-01-01")
+    tools = registry(store, messages=[{"role": "tool", "_outside_content": "web"}])
+    cards = []
+
+    async def deny(request):
+        cards.append(request)
+        return "deny"
+
+    tools.set_approval_handler(deny)
+    result = asyncio.run(tools.execute("memory", dict(action="revise", memory_id=old.record_id,
+                                                      content="Export CSV", valid_until=expiry)))
+    assert result["code"] == "approval_denied"
+    assert cards[0]["arguments"]["valid_until"] == expiry
+    assert (expiry or "取消期限") in cards[0]["detail"]
+    assert store.record_store.list_records() == [old]

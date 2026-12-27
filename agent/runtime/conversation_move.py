@@ -83,7 +83,7 @@ def saved_history(path: Path, branch: str, workspace: str) -> str:
     store = SessionStore(path)
     if store.branch_id != branch or not store.exists:
         raise ValueError("Session or active branch changed")
-    saved = store.load(readonly=True)
+    saved = store.load(readonly=True, allow_partial=False)
     if not saved.get("messages") or not same_folder(saved.get("workspace", ""), workspace):
         raise ValueError("Missing session history or different recorded folder")
     return history_id(saved["messages"])

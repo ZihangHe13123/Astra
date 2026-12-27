@@ -1,9 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { DesktopBridge, DesktopEvent } from "../bridge.js";
+import { refusalText } from "../refusal.js";
 
 /** The bridge belongs to the app's window. This script also runs in every frame below it, and in the window that holds a page while its picture is taken; it exposes nothing there. */
 function exposeBridge() {
-  const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke(`astra:${method}`, ...args);
+  // Electron puts its own words before a refusal; the window shows only what the main process said.
+  const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke(`astra:${method}`, ...args)
+    .catch(error => { throw new Error(refusalText(`astra:${method}`, error)); });
   const bridge: DesktopBridge = {
     bootstrap: () => invoke("bootstrap"), create: options => invoke("create", options),
     sessionAction: (action, entry) => invoke("sessionAction", action, entry),

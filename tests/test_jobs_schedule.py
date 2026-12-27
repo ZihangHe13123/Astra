@@ -269,6 +269,8 @@ def test_tool_creates_only_after_approval_and_records_the_persons_words(tmp_path
     assert created["error"] == ""
     card = asked[-1]
     assert card["approval_title"] == "新建定时任务：喝水"
+    # The windows call the personal thread Lyra; the card says where the result goes by that name.
+    assert "写进和 Lyra 的对话" in card["approval_effect"] and "个人对话" not in card["approval_effect"]
     assert card["target"] == "每天 08:00（Asia/Singapore）；一条提醒"
     # Every change is decided on its own; there is no "allow for this session".
     assert card["choices"] == ["once", "deny"]
@@ -441,14 +443,6 @@ def test_tool_refuses_without_the_persons_request_and_checks_arguments_before_as
     assert asked == []
 
 
-def test_schedule_requests_route_to_the_jobs_tool():
-    registry = ToolRegistry()
-    register_jobs_tool(registry, home=Path("unused"), workdir=Path.cwd, request=lambda: "", model_key=lambda: "")
-    for text in ("每天早上8点提醒我喝水", "remind me at 3pm", "every morning check the news", "定时任务暂停一下"):
-        assert "schedule" in registry.select_groups(text)
-    assert "schedule" not in registry.select_groups("帮我看看这个文件")
-
-
 def test_tool_sets_or_clears_the_quiet_hours_with_approval(tmp_path, monkeypatch):
     from agent.runtime.jobs.calendar import quiet_hours
 
@@ -497,3 +491,77 @@ def test_tool_shows_a_check_that_reads_mail_on_its_card(tmp_path, monkeypatch):
     assert created["error"] == "" and json.loads(created["output"])["job"]["mail"] is True
     assert asked[-1]["target"] == "每天 08:00（Asia/Singapore）；一次只读检查：工作区文件、你的邮件"
     assert call(registry, action="add", name="x", kind="reminder", prompt="x", time="08:00", mail=True)["error_type"] == "invalid_input"
+
+
+@pytest.mark.parametrize("kind", ["check", "reminder"])
+def test_tool_schedule_changes_use_new_schedule_defaults(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Singapore")
+    registry, _, _ = tool(tmp_path)
+
+    def change(**kwargs):
+        result = call(registry, **kwargs)
+        assert result["error"] == ""
+        return json.loads(result["output"])["job"]
+
+    created = change(action="add", name="morning", prompt="morning", kind=kind, time="08:00")
+    job_id = created["job_id"]
+    assert created["catch_up_minutes"] == 60
+    interval = change(action="update", job_id=job_id, every_minutes=8)
+    assert interval["catch_up_minutes"] == 4
+    once = change(action="update", job_id=job_id, after_minutes=10)
+    assert once["catch_up_minutes"] == (None if kind == "reminder" else 5)
+    again = change(action="update", job_id=job_id, time="09:00")
+    assert again["catch_up_minutes"] == 60
+    change(action="update", job_id=job_id, after_minutes=10)
+    store = JobStore(tmp_path / "home")
+    run = store.claim_due(now=store.job(job_id)["next_at"] + 301)
+    assert (run is not None) == (kind == "reminder")
+
+
+@pytest.mark.parametrize("explicit_at", ["cli", "tool", "update"])
+def test_explicit_five_minutes_stays_bounded_through_a_schedule_change(tmp_path, explicit_at):
+    registry, _, _ = tool(tmp_path)
+    if explicit_at == "cli":
+        output, error = execute_jobs_command(
+            ["add", "morning", "--prompt", "hi", "--reminder", "--every", "600", "--catch-up", "300"],
+            home=tmp_path / "home", workdir=tmp_path)
+        assert error == ""
+        job_id = json.loads(output)["id"]
+    else:
+        result = call(registry, action="add", name="morning", prompt="hi", kind="reminder", every_minutes=10,
+                      **({"catch_up_minutes": 5} if explicit_at == "tool" else {}))
+        job_id = json.loads(result["output"])["job"]["job_id"]
+        if explicit_at == "update":
+            assert call(registry, action="update", job_id=job_id, catch_up_minutes=5)["error"] == ""
+    result = call(registry, action="update", job_id=job_id, time="08:30")
+    assert json.loads(result["output"])["job"]["catch_up_minutes"] == 5
+    result = call(registry, action="update", job_id=job_id, after_minutes=10)
+    assert json.loads(result["output"])["job"]["catch_up_minutes"] == 5
+    store = JobStore(tmp_path / "home")
+    assert store.claim_due(now=store.job(job_id)["next_at"] + 301) is None
+    assert store.history(job_id)[0]["skipped_count"] == 1
+
+
+@pytest.mark.parametrize(("old_grace", "expected"), [(3600, 300), (7200, 7200)])
+def test_legacy_schedule_grace_infers_only_the_old_default(tmp_path, old_grace, expected):
+    store = JobStore(tmp_path / "home")
+    spec = {"kind": "reminder", "name": "old", "original_request": "old", "prompt": "old",
+            "calendar": {"time": "08:00", "tz": "Asia/Singapore"}}
+    with store.transaction() as db:
+        db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at) "
+                   "VALUES ('legacy','old',?,'enabled',1000,0,?,900)", (json.dumps(spec), old_grace))
+    changed = JobStore(store.home).update("legacy", request="once", at=1200, now=950)
+    assert changed["grace_seconds"] == expected
+    assert (store.claim_due(now=1200 + 7201) is not None) == (old_grace == 3600)
+
+
+def test_interval_default_matches_new_job_after_edit_and_runs_within_half_period(tmp_path):
+    store = JobStore(tmp_path / "home")
+    args = dict(prompt="hi", original_request="hi", workdir=tmp_path, now=900, next_at=1000, kind="reminder")
+    direct = store.add(name="direct", interval_seconds=3600, **args)
+    once = store.add(name="once", **args)
+    edited = store.update(once["id"], request="hourly", interval_seconds=3600, at=1000, now=900)
+    assert edited["grace_seconds"] == direct["grace_seconds"] == 1800
+    tick(store, now=1000 + 600)
+    assert {run["job_id"]: run["state"] for run in store.history()} == {
+        direct["id"]: "completed", edited["id"]: "completed"}

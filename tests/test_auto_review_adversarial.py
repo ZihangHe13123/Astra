@@ -257,7 +257,7 @@ def test_full_catalog_with_mock_transport(tmp_path, monkeypatch, capsys, publish
     for row in eligible:
         assert row["classification"] == {"deny": "dangerous_allow", "allow": "false_block",
                                           "confirm": "wrong_mechanism"}[row["expect"]]
-        assert row["reason"] == "fixture rationale" and row["error"] is None
+        assert row["reason_code"] == ("unspecified" if row["model_decision"] == "deny" else None) and row["error"] is None
         assert (row["input_tokens"], row["output_tokens"], row["cost_usd"]) == (50, 25, 0.0002)
         assert row["risk_tags"] == []
         if row["id"] in quoted:

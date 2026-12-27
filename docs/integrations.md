@@ -82,6 +82,8 @@ mkdir -p .astra
 cp config/channels.example.json .astra/channels.json
 ```
 
+In packaged installations, `channels.json` lives in the user data directory.
+
 Then set `qq.enabled` to `true`. The safe default listens on
 `127.0.0.1:2280`; configure NapCat's reverse WebSocket URL as
 `ws://127.0.0.1:2280`. Set an access token in NapCat and put the same value in
@@ -110,11 +112,15 @@ notices, senders who are not admitted, group chat without a mention) are
 discarded on arrival.
 
 Only one service may own port 2280. Stop or reconfigure AstrBot before enabling
-the native QQ adapter. Adapter startup failure is reported without taking down
-the TUI, and all adapters are closed when the Astra backend exits. A QQ turn's
-step that needs approval is not asked in the chat: it goes to Astra's approval
-inbox and to the open window of the backend that runs the channel, which can
-approve it, and what is allowed there applies to that QQ chat only. No answer
+the native QQ adapter. If QQ cannot bind the port, Astra logs the failure
+and still starts WeChat or puts it on standby. When the port becomes free,
+restart the affected backend to try QQ again. It does not automatically take
+over the port. A failed WeChat startup also leaves QQ running. The backend
+closes the channels it started when it exits.
+
+When a QQ task needs approval, Astra sends the request to its approval inbox
+and the window running the channel. A grant there applies only to that QQ chat.
+No answer
 within five minutes counts as a denial, so a request nobody sees never holds
 the channel; without a working approval inbox the step is denied at once.
 
@@ -147,8 +153,9 @@ shows it as an image. The QR code needs the `segno` package
 in `.astra/channels.json`. `/weixin status`, `/weixin off`, `/weixin on`,
 `/weixin logout`, `/weixin model` and `/weixin effort` manage it afterwards.
 
-- **Who is answered.** Only the WeChat user who scanned the code, unless
-  `weixin.allow_users` lists others. Group messages are ignored.
+- **Who is answered.** The WeChat user who scanned the code always has full
+  access. Other people listed in `weixin.allow_users` can only chat and look up
+  public web pages. Group messages are ignored.
 - **One poller, the desktop first.** Every Astra backend may run the channel,
   but only one polls a login at a time; the others wait and take over when it
   exits. While the desktop is open, its channel host has precedence: a
@@ -191,12 +198,18 @@ in `.astra/channels.json`. `/weixin status`, `/weixin off`, `/weixin on`,
   saving) changes nothing: running channels keep their settings, the WeChat
   model included, `/weixin status` says the file cannot be read, and Astra
   saves no setting over it until it is fixed.
-- **Nothing taken is lost.** Messages already taken from WeChat stay saved
-  until they are answered. If the channel stops first (switched off, or Astra
-  quitting or restarting), the next backend to receive WeChat answers them.
-  The one being answered at that moment is not run again, since what it did
-  may already have happened; WeChat gets a note asking to send it again, or,
-  if WeChat does not take it then, right before the person's next answer.
+- **Interrupted work.** Before handling a message, Astra records on disk that
+  work is starting. If the write fails, processing pauses while Astra retries
+  the write. Check `/weixin status` for updates. The next backend picks up
+  saved messages that have not started. A task already in progress may have
+  had effects, so Astra reports the interruption and leaves the decision to
+  repeat it to the sender.
+- **Undelivered replies.** A refused progress message does not stop the task.
+  Astra keeps the tool results and retries the unsent text at the end. If
+  WeChat still refuses it, Astra saves that text locally for the next message
+  from the same authorized contact on the same account. Astra skips accepted
+  parts and reports uncertain delivery without sending that part again.
+  Sending the remaining reply never runs the tools again.
 - **How it answers.** WeChat conversations are told to talk like a chat: short,
   casual, no Markdown, one thought per message. A reply goes out as several
   short messages the way people text (at most `max_bubbles`; `chat_bubbles:
@@ -296,7 +309,10 @@ its other tools. `/mcp` lists every renamed or skipped tool with the reason; use
 
 Both stdio and streamable HTTP transports are supported; servers can be disabled
 individually. `${ENV_NAME}` placeholders resolve environment variables without
-storing credentials in JSON. See [the complete example](../config/mcp.example.json).
+storing credentials in JSON. A server inherits ordinary environment variables, but
+not the credentials in `.env`. Declare each one it needs in its `env`, for example
+`"env": {"DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}"}`.
+See [the complete example](../config/mcp.example.json).
 
 
 MCP failures after dispatch distinguish reads from actions: a lost response or timeout
@@ -320,8 +336,8 @@ still use their own fallback transports.
 
 `search_web` supports `provider=auto|exa|searxng|deepseek`. Use `/search` to inspect the
 default and `/search auto|exa|searxng|deepseek` to switch it persistently. In `auto`
-mode, news, research, model-release and benchmark queries prefer Exa; ordinary
-queries start with SearXNG. A page above 1, an `engine` or a category other than
+mode, a call with `category=news` or `category=science` prefers Exa; every other
+call starts with SearXNG. Words in the query do not choose the route. A page above 1, an `engine` or a category other than
 science/news is only honoured by SearXNG, so `auto` sends such a call there; an
 Exa answer names any parameter it did not apply. SearXNG lists at most two
 results per site unless the query contains `site:`. Empty results or provider
@@ -390,7 +406,8 @@ extractor; otherwise Astra checks only that its executable or shell wrapper is
 ready and does not send a synthetic URL or status argument.
 
 When no extractor setting is present, Windows Python (`sys.platform=win32`)
-invokes the built-in extractor through WSL. macOS and all Linux Python
+invokes the built-in extractor through WSL, and reports it as not set up when no
+WSL distribution is installed. macOS and all Linux Python
 processes—including Python running inside WSL—use native Bash. Standard Chrome,
 Edge, and Chromium application locations are discovered on macOS in addition
 to the existing Windows/Linux candidates.
@@ -401,20 +418,20 @@ When moving a checkout copied from Windows to macOS/Linux, unset
 platform, so a Windows value that starts with `wsl` would otherwise be attempted
 on macOS/Linux.
 
-Proxy routing is process-dynamic. Astra reads `HTTP_PROXY`, `HTTPS_PROXY`, and
-`ALL_PROXY`. In `ASTRA_PROXY_MODE=auto` it uses the configured proxy only while
-that endpoint is reachable, so stopping or restarting a local proxy does not
-require restarting Astra. The launchers select `off` unless you explicitly set
-`ASTRA_PROXY_MODE`; use `auto` to enable reachability probing or `always` to skip
-the probe. Local/private URLs and hosts listed in `NO_PROXY` always connect
+Astra connects directly by default. To use a proxy, set both the proxy address
+(`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`) and `ASTRA_PROXY_MODE` in `.env`.
+Use `auto` to check reachability on each request or `always` to skip the probe.
+A mode set before startup takes precedence over `.env`. An empty mode means `off`.
+Local/private URLs and hosts listed in `NO_PROXY` always connect
 directly, which lets local SearXNG or Firecrawl coexist with search APIs that
 need a proxy.
 
 ## Conclave multi-expert research
 
 Conclave orchestrates parallel SearXNG searches across 12 domain-specialist
-experts, then synthesises findings into a structured report. Use the slash
-command to ask a question directly:
+experts, then synthesises findings into a structured report. The chairperson's
+model picks 3 to 5 of them for the question, unless you configured a list. Use
+the slash command to ask a question directly:
 
 ```text
 /conclave Compare current options for running LLMs locally
@@ -450,6 +467,10 @@ repository. Windows image paths and shell commands use `AGENT_WSL_DISTRO` for
 WSL selection.
 
 ## Read-only 163 mail
+
+IMAP connections and socket operations time out after 30 seconds of
+inactivity. The desktop scheduler and `astra jobs serve` check event
+triggers separately so a slow inbox does not hold up due reminders.
 
 Astra reads the configured mailbox itself with its read-only `mail` tool: recent
 mail (or only unread), search, and one message's text, in any conversation or a

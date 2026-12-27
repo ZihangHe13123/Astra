@@ -26,6 +26,7 @@ _CANCEL_RESET_MESSAGE = (
     "directory and environment.]"
 )
 _STARTUP_TIMEOUT_SECONDS = 10
+_INPUT_CHUNK_CHARS = 512
 
 
 from typing import Protocol
@@ -94,6 +95,7 @@ class PersistentWslShell:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=self._workdir,
+            env=dict(os.environ),
             **self._creation_kwargs(),
         )
 
@@ -179,6 +181,28 @@ class PersistentWslShell:
             raise RuntimeError("persistent bash shell is not running")
         process.stdin.write(script.encode("utf-8"))
         await process.stdin.drain()
+
+    async def _command_word(self, command: str) -> str:
+        """Transfer long input without changing the PTY's line discipline."""
+        encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        if len(encoded) <= _INPUT_CHUNK_CHARS:
+            return encoded
+        # Canonical terminals can discard bytes past a physical line limit.
+        # Wait for each short line to be consumed, including under readline,
+        # and never evaluate a truncated command. Keep unrelated output.
+        for start in range(0, len(encoded), _INPUT_CHUNK_CHARS):
+            chunk = encoded[start:start + _INPUT_CHUNK_CHARS]
+            marker = self._marker()
+            assignment = "+=" if start else "="
+            await self._write(
+                f"__astra_cmd{assignment}{chunk} && "
+                f"builtin printf '{marker}%s\\n' \"${{#__astra_cmd}}\"\n"
+            )
+            previous, received = await self._read_until_marker(marker)
+            self._pending = previous + self._pending
+            if received != start + len(chunk):
+                raise RuntimeError("Persistent Bash input was incomplete. The command was not run.")
+        return '"$__astra_cmd"'
 
     async def _read_until_marker(
         self,
@@ -323,17 +347,14 @@ class PersistentWslShell:
                 if self._process is None or self._process.returncode is not None:
                     await self._spawn()
                 self._output_truncated = False
-                encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
-                await self._write(
-                    f"__astra_cmd=$(printf %s {encoded} | base64 -d); "
-                    f"eval \"$__astra_cmd\"; __astra_status=$?; "
-                    f"printf '\\n{marker}%s\\n' \"$__astra_status\"\n"
-                )
-                reader = self._read_until_marker(marker, unfinished)
-                if self._timeout is None:
-                    raw_output, exit_code = await reader
-                else:
-                    raw_output, exit_code = await asyncio.wait_for(reader, timeout=self._timeout)
+                async with asyncio.timeout(self._timeout):
+                    encoded = await self._command_word(command)
+                    await self._write(
+                        f"__astra_cmd=$(printf %s {encoded} | base64 -d); "
+                        f"eval \"$__astra_cmd\"; __astra_status=$?; "
+                        f"printf '\\n{marker}%s\\n' \"$__astra_status\"\n"
+                    )
+                    raw_output, exit_code = await self._read_until_marker(marker, unfinished)
                 output = self._render_output(raw_output)
                 if on_output is not None and output:
                     on_output("stdout", output)

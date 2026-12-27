@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
-import os
 import re
 import struct
 import subprocess
@@ -26,23 +25,21 @@ SUPPORTED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gi
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
-def _resolve_image_path(path: str, root: Path) -> Path:
+def image_operand(path: str) -> str:
+    """Translate Windows image arguments lexically before requesting filesystem access."""
     normalized = path.strip()
     if sys.platform == "win32":
         mnt_match = re.fullmatch(r"/mnt/([A-Za-z])(?:/(.*))?", normalized)
         if mnt_match:
             tail = (mnt_match.group(2) or "").replace("/", "\\")
             normalized = f"{mnt_match.group(1).upper()}:\\{tail}"
-        elif normalized.startswith("/"):
-            distro = (
-                os.getenv("AGENT_WSL_DISTRO", "").strip()
-                or "Ubuntu"
-            )
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", distro):
-                raise ValueError("WSL distro contains unsupported characters")
-            normalized = rf"\\wsl.localhost\{distro}" + normalized.replace("/", "\\")
+        elif normalized.startswith("/") and not normalized.startswith(("//", "/\\")):
+            normalized = rf"\\wsl.localhost\{_wsl_distro()}" + normalized.replace("/", "\\")
+    return normalized
 
-    image_path = Path(normalized).expanduser()
+
+def _resolve_image_path(path: str, root: Path) -> Path:
+    image_path = Path(image_operand(path)).expanduser()
     if not image_path.is_absolute():
         image_path = root / image_path
     try:
@@ -54,10 +51,11 @@ def _resolve_image_path(path: str, root: Path) -> Path:
 
 
 def _wsl_distro() -> str:
-    distro = (
-        os.getenv("AGENT_WSL_DISTRO", "").strip()
-        or "Ubuntu"
-    )
+    from agent.sandbox.wsl import wsl_distribution
+
+    distro = wsl_distribution()
+    if distro is None:
+        raise ValueError("This is a Linux path, and WSL has no usable distribution on this computer. Use a Windows path.")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", distro):
         raise ValueError("WSL distro contains unsupported characters")
     return distro
@@ -413,6 +411,9 @@ def register_image_tools(
     render_page: Callable[[Path], Awaitable[PageSnapshot]] | None = None,
 ):
     root = Path(workdir).resolve()
+    if sys.platform == "win32" and registry.filesystem_policy is None:
+        from .files import FilesystemPolicy
+        registry.filesystem_policy = FilesystemPolicy(root)
 
     async def _read_image(path: str, question: str = "", detail: str = "auto") -> str | ToolFailure:
         """Attach a local image, or a picture of a page as the desktop shows it, to the next multimodal model call."""

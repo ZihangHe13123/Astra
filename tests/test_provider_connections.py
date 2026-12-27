@@ -219,6 +219,93 @@ def test_failed_selection_persistence_rolls_back_runtime(tmp_path, monkeypatch):
     assert agent.context.max_prompt_tokens == 234
 
 
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("case", ["ok", "unreadable", "disk", "edit_during_probe", "edit_during_save"])
+def test_connect_persists_profile_and_selection_together(tmp_path, monkeypatch, existing, case):
+    from agent.cli.model_preferences import resolve_startup_model
+    from agent.runtime import json_preferences
+
+    models, settings = tmp_path / "user.yaml", tmp_path / "settings.json"
+    monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(models))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+    old_url, new_url = "http://localhost:8999/v1", "http://localhost:8998/v1"
+    before = f"# keep this too\nmodels:\n  fixture:\n    base_url: {old_url}\n    context_limit: 32768\n".encode()
+    edited = before + b"# external edit\n"
+    if existing:
+        models.write_bytes(before)
+    initial = b'{"broken": }' if case == "unreadable" else b'{"theme":"light","selected_model":"fixture"}'
+    settings.write_bytes(initial)
+    config = LLMConfig(model="old", base_url=old_url, api_key="local")
+    client = LLMClient(config, provider=object())
+    agent = SimpleNamespace(llm=client, context=SimpleNamespace(max_prompt_tokens=234))
+    previous_provider = client.provider
+
+    async def probe(name, profile):
+        if case == "edit_during_probe":
+            models.write_bytes(edited)
+        return connections.ConnectionProbe(True, "ok")
+
+    replace = json_preferences._replace
+
+    def save(source, target):
+        if target == settings.resolve() and case in ("disk", "edit_during_save"):
+            if case == "edit_during_save":
+                models.write_bytes(edited)
+            raise OSError("disk full")
+        replace(source, target)
+
+    monkeypatch.setattr(connections, "probe_profile", probe)
+    monkeypatch.setattr(json_preferences, "_replace", save)
+    connect = connections.create_probe_and_switch(agent, "fixture", new_url, api_key_env="")
+    if case == "ok":
+        asyncio.run(connect)
+        assert resolve_startup_model("other", "") == ("fixture", new_url)
+        assert json.loads(settings.read_bytes())["theme"] == "light"
+        assert client.config.base_url == new_url
+    else:
+        with pytest.raises(OSError):
+            asyncio.run(connect)
+        assert settings.read_bytes() == initial
+        assert client.config is config and client.provider is previous_provider
+        assert agent.context.max_prompt_tokens == 234
+        if case.startswith("edit_"):
+            assert models.read_bytes() == edited
+        elif existing:
+            assert models.read_bytes() == before
+            if case == "disk":
+                assert resolve_startup_model("other", "") == ("fixture", old_url)
+        else:
+            assert not models.exists()
+    assert not [file for file in tmp_path.iterdir() if file.name.startswith(".user.yaml-")]
+
+
+def test_profile_restore_error_keeps_recovery_copy(tmp_path, monkeypatch):
+    from pathlib import Path
+    from agent.cli.models import installing_profile, profile_snapshot
+
+    target = tmp_path / "user.yaml"
+    original = b"# old model\nmodels: {}\n"
+    target.write_bytes(original)
+    with pytest.raises(OSError, match="restore"):
+        with installing_profile("fixture", ModelProfile("http://localhost:8998/v1", 12345), profile_snapshot(target)):
+            def refuse_replace(*_):
+                raise PermissionError("fixture refusal")
+            monkeypatch.setattr(Path, "replace", refuse_replace)
+            raise OSError("settings write failed")
+    [recovery] = tmp_path.glob(".user.yaml-*")
+    assert recovery.read_bytes() == original
+
+
+def test_profile_save_rejects_non_mapping_user_file(tmp_path):
+    from agent.cli.models import save_model_profile
+
+    target = tmp_path / "user.yaml"
+    target.write_bytes(b"- existing item\n")
+    with pytest.raises(ValueError):
+        save_model_profile("fixture", ModelProfile("http://localhost:8998/v1", 12345), target)
+    assert target.read_bytes() == b"- existing item\n"
+
+
 def test_timeout_cancels_discovery(endpoint, monkeypatch):
     async def handler(request):
         await asyncio.sleep(30)

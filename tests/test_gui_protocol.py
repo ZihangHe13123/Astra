@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.context import AgentContext
 from agent.runtime.session_store import SessionStore
 from agent.ui import queries
@@ -96,6 +97,7 @@ def test_recovery_preserves_other_live_sessions(tmp_path):
     tasks = TaskStore(tmp_path / "tasks.db")
     first = tasks.start_run("one", "running here", session_id="one")
     second = tasks.start_run("two", "running elsewhere", session_id="two")
+    simulate_backend_exit(tasks.path)
     assert tasks.recover_interrupted(session_id="one") == 1
     assert tasks.get_task(first["id"])["status"] == "interrupted"
     assert tasks.get_task(second["id"])["status"] == "running"
@@ -156,3 +158,21 @@ def test_backend_reports_session_conflict_before_initializing_a_model(tmp_path, 
     assert any(e['type'] == 'error' and 'in use by another' in e.get('message', '') for e in events)
     assert not any(e['type'] in ('gui_ready', 'model_info') for e in events)
     del lease
+
+
+def test_backend_events_keep_unicode_separators_inside_one_json_line(capfd):
+    import json
+    from agent.cli.backend import _write_event
+
+    text = "left\u2028中\u2029right 😀 " + r"\u2028"
+    events = [
+        {"type": "chunk", "content": text},
+        {"type": "tool_result", "call_id": "c", "output": text, "error": ""},
+        {"type": "history", "messages": [{"role": "user", "content": text}]},
+        {"type": "desktop_permissions_result", "result": {"original": text + "\ud800"}},
+    ]
+    for event in events:
+        _write_event(event)
+    captured = capfd.readouterr().out
+    assert len(captured.splitlines()) == len(events)
+    assert [json.loads(line) for line in captured.splitlines()] == events

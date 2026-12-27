@@ -14,6 +14,7 @@ from agent.runtime.conversation_folder import listing_folder_lookup
 from agent.runtime.session_store import SessionStore
 from agent.ui.history_index import check_query_branch, history_page
 from agent.ui.delegates import delegate_history
+from agent.ui.json_lines import encode_frame
 
 
 @lru_cache(maxsize=1)
@@ -22,6 +23,10 @@ def command_catalog() -> list[dict]:
 
 
 def _session_path(name: str, mode: str = "work") -> Path:
+    if mode == "job":  # A background run, read by its own id (agent/ui/background_runs.py).
+        from agent.runtime.jobs.transcripts import session_file
+        from agent.runtime.paths import state_dir
+        return session_file(state_dir(), name)
     resolver = {"work": sessions.session_path, "bar": sessions.bar_session_path,
                 "minimal": sessions.minimal_session_path}.get(mode)
     if resolver is None:
@@ -81,11 +86,20 @@ def history(name: str, mode: str = "work", *, before: int | None = None, limit: 
     from agent.runtime.conversation_branches import ConversationBranches
 
     store = SessionStore(_session_path(name, mode))
-    if not store.exists:
+    run: dict = {}
+    if mode == "job":
+        from agent.runtime.paths import state_dir
+        from agent.ui.background_runs import run_details
+        run = {"run": run_details(state_dir(), name)}
+        limit = 1000  # A run is short, and its tools are placed among all of its messages.
+    elif not store.exists:
         raise FileNotFoundError("Session does not exist")
     result = history_page(store, before=before, limit=limit, source_ref=source_ref, branch_id=branch_id)
     for message in result["messages"]:
         message["id"] = f"{mode}:{name}:{message.pop('position')}"
+    if run:
+        from agent.ui.background_runs import run_tools
+        run["tool_results"] = run_tools(store, result["messages"])
     if "target_position" in result:
         target_position = result.pop("target_position")
         result["target_id"] = f"{mode}:{name}:{target_position}" if target_position is not None else None
@@ -95,7 +109,7 @@ def history(name: str, mode: str = "work", *, before: int | None = None, limit: 
     versions = ConversationBranches(store.logical_path).state(store.branch_id, messages=[])
     delegates = delegate_history(store)
     check_query_branch(store, branch_id)
-    return {"session_id": name, "mode": mode, **result, "delegates": delegates, "response_versions": versions}
+    return {"session_id": name, "mode": mode, **result, **run, "delegates": delegates, "response_versions": versions}
 
 
 def changes(agent, turn: int = 1, index: int | None = None, *, source: dict | None = None) -> dict:
@@ -200,10 +214,26 @@ def query(request: dict, *, agent=None) -> object:
         from agent.runtime.paths import state_dir
         from agent.ui.activity import jobs_overview
         return jobs_overview(state_dir())
+    if method == "closed_items":
+        from agent.runtime.paths import state_dir
+        from agent.ui.today import closed_items
+        return closed_items(state_dir(), limit=params.get("limit"))
+    if method in ("today", "today_task"):
+        from agent.runtime.paths import state_dir
+        from agent.ui.today import task_detail, today
+        branch = params.get("branch", "main")
+        if method == "today_task":
+            return task_detail(state_dir(), params.get("task_id", ""), delivery_id=params.get("delivery_id"), branch=branch,
+                               progress=True)
+        return today(state_dir(), period=params.get("period", "today"), before=params.get("before"), branch=branch)
     if method == "activity":
         from agent.runtime.paths import state_dir
         from agent.ui.activity import activity
         return activity(state_dir(), days=int(params.get("days", 7)))
+    if method == "background_runs":
+        from agent.runtime.paths import state_dir
+        from agent.ui.background_runs import background_runs
+        return background_runs(state_dir(), sizes=params.get("sizes") is True)
     if method == "memory":
         from agent.ui.memory_page import memory_overview
         return memory_overview(history=bool(params.get("history")))
@@ -233,7 +263,7 @@ def main() -> None:
             response = {"ok": False, "error": str(exc)}
         if serving:
             response["id"] = request.get("id") if isinstance(request, dict) else None
-        print(json.dumps(response, ensure_ascii=False), flush=True)
+        print(encode_frame(response), flush=True)
         if not serving:
             break
 

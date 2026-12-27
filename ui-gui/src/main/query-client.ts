@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
+import { readBackendLines } from "@astra/ui-core/node/backend-lines";
 import { randomUUID } from "node:crypto";
 
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
@@ -40,8 +40,7 @@ export class QueryClient {
     });
     this.child = child;
     child.stderr.resume();
-    const lines = createInterface({ input: child.stdout.setEncoding("utf8") });
-    lines.on("line", line => {
+    const lines = readBackendLines(child.stdout, line => {
       if (this.child !== child) return;
       try {
         const response = JSON.parse(line);

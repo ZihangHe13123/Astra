@@ -92,6 +92,56 @@ try {
   await dialog.locator('.memory-row.saved', { hasText: '养了一只猫' }).getByText('已忘记').waitFor();
   console.log('PASS forgetting a saved memory takes it out of use and keeps it in the history');
 
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+  run(`
+from agent.runtime.memory import MemoryStore
+store = MemoryStore()
+store.remember(kind="preference", summary="包管理器", content="用 yarn")
+store.record_store.add_proposals([({"action":"remember","kind":"preference","scope":"global",
+    "summary":"包管理器","content":"用 pnpm","reason":"preference"}, [])], model="fixture")
+`);
+  const openMemory = () => page.getByRole('button', { name: '记忆', exact: true }).click();
+  const change = dialog.locator('.memory-proposals .memory-row', { hasText: '包管理器' });
+  const accept = change.getByRole('button', { name: '采纳', exact: true });
+  await openMemory();
+  await accept.click();
+  await dialog.locator('.memory-page > [role=status]').filter({ hasText: '修订待确认' }).waitFor();
+  assert.ok(active().includes('用 yarn') && !active().includes('用 pnpm'));
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await openMemory();
+  await change.getByText(/用 yarn → 用 pnpm/).waitFor();
+  await accept.click();
+  await dialog.locator('.memory-page > [role=status]').filter({ hasText: '已保存' }).waitFor();
+  assert.ok(active().includes('用 pnpm') && !active().includes('用 yarn'));
+  await change.waitFor({ state: 'detached' });
+  console.log('PASS a conflicting proposal waits for confirmation and only the revision replaces the saved text');
+
+  // A second process can turn the same proposal number into a revision while this page stays open.
+  await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+  run(`
+from agent.runtime.memory import MemoryStore
+MemoryStore().record_store.add_proposals([({"action":"remember","kind":"preference","scope":"global",
+    "summary":"包管理器","content":"用 bun"}, [])], model="fixture")
+`);
+  await openMemory();
+  await change.getByText("记住", { exact: true }).waitFor();
+  run(`
+from agent.runtime.memory import MemoryStore
+from agent.runtime.memory_proposals import accept_proposal_result
+store = MemoryStore()
+proposal = next(p for p in store.record_store.proposals() if p.get("summary") == "包管理器")
+assert accept_proposal_result(store, proposal).outcome == "pending_revision"
+`);
+  await accept.click();
+  await dialog.locator('.memory-page > [role=status]').filter({ hasText: '已失效' }).waitFor();
+  await change.getByText(/用 pnpm → 用 bun/).waitFor();
+  assert.ok(active().includes('用 pnpm') && !active().includes('用 bun'));
+  await change.getByRole('button', { name: '不用', exact: true }).click();
+  await dialog.locator('.memory-page > [role=status]').filter({ hasText: '已忽略' }).waitFor();
+  await change.waitFor({ state: 'detached' });
+  assert.ok(active().includes('用 pnpm') && !active().includes('用 bun'));
+  console.log('PASS a stale card cannot accept a replacement proposed in another process');
+
   // The save dialog and Finder are the system's; the smoke answers for them in the main process.
   const archive = join(folder, 'export.zip');
   await app.evaluate(({ dialog, shell }, path) => {

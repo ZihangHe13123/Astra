@@ -12,6 +12,7 @@ import json
 import pytest
 
 from agent.core.msg import ContentBlock, Msg
+from agent.runtime.prompt_budget import completion_safe_limit
 from agent.runtime.react import ReActAgent
 from agent.runtime.session_store import SessionStore
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
@@ -26,6 +27,10 @@ class ScriptedVisionLLM:
     class config:
         model = "fake"
         capabilities = frozenset({"vision"})
+        # The fresh probe alone costs over 6k. It must fit after the older
+        # messages have been summarized, along with the tool definitions.
+        context_limit = 15_000
+        max_tokens = 8_192
 
     def __init__(self, calls: list[list[dict]]):
         self.script = list(calls)
@@ -64,12 +69,14 @@ def _registry(image_path) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(ToolDef(
         name="probe", description="read something", risk="read",
-        fn=lambda: "probe-output " + "x" * 24_000,
+        fn=lambda: "probe-output " + "word " * 4_800,
         parameters={"type": "object", "properties": {}},
     ))
     registry.register(ToolDef(
         name="read_image", description="attach an image", risk="read",
-        fn=lambda: json.dumps({"type": "image_attachment", "image_paths": [str(image_path)]}),
+        # Even with zero prior turns there is older material to summarize.
+        fn=lambda: json.dumps({"type": "image_attachment", "image_paths": [str(image_path)],
+                               "description": "chart " * 600}),
         parameters={"type": "object", "properties": {}},
     ))
     return registry
@@ -125,6 +132,12 @@ def _assert_history_intact(agent, session, placeholder: str, owners: int) -> Non
     assert SessionStore(session).load(readonly=True)["messages"] == json.loads(json.dumps(messages))
 
 
+def _assert_compacted_to_fit(llm, compactions):
+    limit = completion_safe_limit(llm.config.context_limit, llm.config.max_tokens)
+    assert any(event["status"] == "completed" and event["tokens_before"] >= limit > event["tokens_after"]
+               for event in compactions)
+
+
 @pytest.mark.parametrize("prior_turns", [1, 2])
 def test_user_image_turn_compacted_mid_turn_rewrites_no_other_message(tmp_path, prior_turns):
     llm = ScriptedVisionLLM([[_call("call-probe", "probe")]])
@@ -133,7 +146,7 @@ def test_user_image_turn_compacted_mid_turn_rewrites_no_other_message(tmp_path, 
     events = _turn(agent, [ContentBlock.text("What is in this chart?"), ContentBlock.image_url(PNG_URL)])
 
     assert not [event for event in events if event.get("type") == "error"]
-    assert any(event.get("status") == "completed" for event in compactions)
+    _assert_compacted_to_fit(llm, compactions)
     # The provider saw the image itself; history keeps only its placeholder.
     assert any(PNG_URL in _text(message) for message in llm.requests[0])
     assert PNG_URL not in json.dumps(agent.context.messages)
@@ -157,7 +170,7 @@ def test_tool_image_turn_compacted_after_the_image_rewrites_no_other_message(tmp
     events = _turn(agent, [ContentBlock.text("Look at chart.png for me.")])
 
     assert not [event for event in events if event.get("type") == "error"]
-    assert any(event.get("status") == "completed" for event in compactions)
+    _assert_compacted_to_fit(llm, compactions)
     assert any(PNG_URL in _text(message) for message in llm.requests[1])
     assert PNG_URL not in json.dumps(agent.context.messages)
     tool_images = [m for m in agent.context.messages if m.get("provenance") == "tool_image"]

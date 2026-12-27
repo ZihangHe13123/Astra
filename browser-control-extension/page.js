@@ -1,7 +1,7 @@
 /* Inject only into an isolated world. No page-supplied code is evaluated. */
 (() => {
   'use strict';
-  const VERSION = 19;
+  const VERSION = 20;
   if (globalThis.__astraBrowserPageVersion === VERSION) return;
   globalThis.__astraBrowserPage?.('invalidate', {});
   globalThis.__astraBrowserPageVersion = VERSION;
@@ -16,7 +16,7 @@
   let observeEditors=false;
   const observeAttr='data-astra-editor-observe', observedRoots=new Map();
   const documentIds = new WeakMap();
-  const parent = el => el.parentElement || el.getRootNode()?.host;
+  const parent = el => el.assignedSlot || el.parentElement || el.getRootNode()?.host;
   const interactive = 'a[href],button,input,textarea,select,summary,[role],[tabindex],[contenteditable]';
   let uploadEngine;
   const fileInput = el => el.tagName === 'INPUT' && el.type === 'file';
@@ -115,7 +115,9 @@
     return url.origin===location.origin || (url.protocol==='about:' && ['blank','srcdoc'].includes(url.pathname));
   }
   function visible(el) {
-    if (!el.isConnected || !el.getClientRects().length) return false;
+    return el.isConnected && el.getClientRects().length>0 && stylesVisible(el);
+  }
+  function stylesVisible(el) {
     for (let node = el; node; node = parent(node)) {
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       if (node.hasAttribute('hidden') || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
@@ -205,9 +207,11 @@
       if (!node || ++count>20000) return;
       if (node.nodeType===3) {
         // After the limit, look only far enough to learn whether visible text was left out.
-        if(!textTruncated && node.parentElement) {
+        if(!textTruncated) {
+          const container=parent(node);
           const full=node.textContent.replace(/\s+/g,' ').trim();
-          if(full && visible(node.parentElement)) {
+          // Slots use display:contents by default, so the slot itself has no layout box.
+          if(full && container && (container.tagName==='SLOT'?stylesVisible(container):visible(container))) {
             const text=full.slice(0,Math.max(0,12000-length));
             if(text){chunks.push(text);length+=text.length+1;}
             if(text.length<full.length) textTruncated=true;
@@ -236,7 +240,10 @@
       }
       const root=node.shadowRoot || node;
       if(node.shadowRoot) roots.push(root);
-      for(const child of root.childNodes) {if(count>=20000)break;walk(child,frame,depth);}
+      // Recurse through nested slots as usual, using fallback only for an empty assignment.
+      const assigned=node.tagName==='SLOT' ? node.assignedNodes() : null;
+      const children=assigned?.length ? assigned : root.childNodes;
+      for(const child of children) {if(count>=20000)break;walk(child,frame,depth);}
     }
     addDocument(document);
     if(count>=20000) limitations.push('DOM traversal truncated at 20000 nodes.');

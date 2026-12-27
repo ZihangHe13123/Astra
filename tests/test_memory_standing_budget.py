@@ -142,7 +142,9 @@ def test_full_section_saves_unmarked_and_preserves_duplicates(store, monkeypatch
             standing_source="user",
         )
         assert created and not record.metadata.get("standing") and not record.metadata.get("lifecycle_events")
-        duplicate, created = store.remember(kind="preference", summary="Private summary", standing="about_user")
+        duplicate, created = store.remember(
+            kind="preference", summary="Private summary", content=record.content, standing="about_user"
+        )
     assert duplicate == record and not created
     assert [event["event"] for event in events] == ["saved"] and store.record_store.meta(
         "standing_last_change"

@@ -641,6 +641,27 @@ def test_wps_november_25_pointer_save_as_takes_two_cards(workflow, observe_nativ
     assert source.read_bytes() == original
 
 
+@pytest.mark.parametrize(("fields", "covered"), [
+    ({"label": "保存"}, True), ({"label": "Save"}, True), ({"label": "保存", "title": "Save"}, True),
+    ({"label": "保存至云文档"}, False), ({"label": "Save and upload"}, False),
+    ({"label": "保存", "help": "替换"}, False), ({"label": "Save", "title": "运行"}, False),
+    ({"label": "保存", "help": "Export"}, False), ({"label": "保存并替换"}, False),
+])
+def test_save_as_covers_only_the_exact_new_copy_commit(workflow, backend, registry, fields, covered):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    bind_panel()
+    panel = backend.snapshot_ax_tree_override
+    button = next(c for c in panel["children"]
+                  if c.get("element_ref") == panel["standard_save_panel"]["commit_element_ref"])
+    button.update(fields)
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    result = act(state, {"type": "click", "element_ref": button["element_ref"], "save_new_copy_to": str(target)})
+    assert not result["error"], result
+    assert len(cards) == (1 if covered else 2)
+    assert all(card["choices"] == ["once", "deny"] for card in cards)
+
+
 def test_approved_save_as_covers_bound_fields_and_guarded_commit(workflow, backend, registry, monkeypatch):
     source, target, _, cards, act, open_panel, bind_panel = workflow
     assert not open_panel()["error"]

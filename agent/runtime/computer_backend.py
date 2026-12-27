@@ -11,11 +11,14 @@ import asyncio
 import errno
 import hashlib
 import inspect
+import json
+import logging
 import math
 import os
 import stat
 import struct
 import sys
+import tempfile
 import time
 import uuid
 import zlib
@@ -899,6 +902,7 @@ class ComputerSessionManager:
         expected_target_binding: ComputerSnapshotTargetBinding | None = None,
         resume_publication_id: str | None = None,
         subtree_ref: str = "",
+        fallback_snapshot: ComputerSnapshot | None = None,
     ) -> ComputerSnapshot:
         async with self._lock:
             self._require_open()
@@ -943,14 +947,32 @@ class ComputerSessionManager:
                 if text_detail is ComputerSnapshotTextDetailMode.ON
                 else None
             )
-            return await self._snapshot_with_target_recovery(
-                scope,
-                artifact,
-                text_detail=text_detail,
-                text_detail_artifact=detail_artifact,
-                expected_target_binding=expected_target_binding,
-                subtree=subtree,
-            )
+            # A speculative WPS refresh follows a verified action observation
+            # whose image may still be needed by the registry postcondition.
+            # Retain only its file, never its old input authority.
+            retained = {}
+            if fallback_snapshot is not None:
+                if (
+                    fallback_snapshot is not self._latest_snapshot
+                    or expected_target_binding is None
+                    or detail_artifact is not None
+                    or len(self._current_snapshot_artifacts) != 1
+                    or fallback_snapshot.payload.get("image_artifact") not in self._current_snapshot_artifacts
+                ):
+                    raise ComputerSessionError("stale_snapshot")
+                retained = self._current_snapshot_artifacts
+                self._current_snapshot_artifacts = {}
+            try:
+                return await self._snapshot_with_target_recovery(
+                    scope,
+                    artifact,
+                    text_detail=text_detail,
+                    text_detail_artifact=detail_artifact,
+                    expected_target_binding=expected_target_binding,
+                    subtree=subtree,
+                )
+            finally:
+                self._current_snapshot_artifacts.update(retained)
 
     async def _snapshot_once(
         self,
@@ -969,13 +991,12 @@ class ComputerSessionManager:
             preserve_active_fragment=self._fragment_declaration is not None,
         )
         post_fragment_input = self._fragment_stage_input_completed
-        inventory_before = self._snapshot_artifact_inventory() if text_detail_artifact is not None else None
-        if inventory_before is not None:
-            try:
-                self._validate_existing_snapshot_inventory(inventory_before)
-            except ComputerSessionError:
-                self._artifact_poisoned = True
-                raise
+        try:
+            inventory_before = self._snapshot_artifact_inventory()
+            self._validate_existing_snapshot_inventory(inventory_before)
+        except ComputerSessionError:
+            self._artifact_poisoned = True
+            raise
         try:
             subtree_args = {"subtree": subtree} if subtree is not None else {}
             if text_detail is ComputerSnapshotTextDetailMode.ON:
@@ -992,26 +1013,39 @@ class ComputerSessionManager:
                     artifact,
                     text_detail_artifact,
                 )
-                assert inventory_before is not None
-                self._verify_snapshot_inventory_delta(
-                    inventory_before,
-                    expected=authorities,
-                )
-                self._current_snapshot_artifacts = dict(authorities)
             else:
                 if subtree is not None:
                     snapshot = await self._backend.snapshot(target, scope, artifact, subtree=subtree)
                 else:
                     snapshot = await self._backend.snapshot(target, scope, artifact)
+                # Some backends return a text-only observation. For a plain
+                # image retain the exact file identity until this observation
+                # expires. Publication still verifies the PNG independently.
+                returned = snapshot.payload.get("image_artifact")
+                authorities = {}
+                if returned is not None:
+                    if returned != artifact.filename:
+                        raise ComputerSessionError(
+                            "unsafe_artifact",
+                            "unsafe_artifact: helper returned an artifact outside the current capture",
+                        )
+                    try:
+                        image = os.stat(artifact.filename, dir_fd=self._session_fd, follow_symlinks=False)
+                        self._validate_snapshot_artifact_stat(
+                            image, directory=os.fstat(self._session_fd), maximum=64 * 1024 * 1024, kind="PNG",
+                        )
+                    except OSError as exc:
+                        raise ComputerSessionError("unsafe_artifact", "unsafe_artifact: missing capture") from exc
+                    authorities[artifact.filename] = self._artifact_authority(image)
+            self._verify_snapshot_inventory_delta(inventory_before, expected=authorities)
+            self._current_snapshot_artifacts = authorities
         except BaseException as exc:
-            inventory_changed = False
-            if inventory_before is not None:
-                try:
-                    inventory_changed = self._snapshot_artifact_inventory() != inventory_before
-                except ComputerSessionError:
-                    inventory_changed = True
-                if inventory_changed:
-                    self._artifact_poisoned = True
+            try:
+                inventory_changed = self._snapshot_artifact_inventory() != inventory_before
+            except ComputerSessionError:
+                inventory_changed = True
+            if inventory_changed:
+                self._artifact_poisoned = True
             if post_fragment_input:
                 cleanup_task = asyncio.create_task(
                     self._terminate_fragment_after_observation_failure()
@@ -1033,15 +1067,9 @@ class ComputerSessionManager:
             ):
                 raise ComputerSessionError(
                     "unsafe_artifact",
-                    "unsafe_artifact: smart snapshot inventory changed without a verified response",
+                    "unsafe_artifact: snapshot inventory changed without a verified response",
                 ) from exc
             raise
-        returned_artifact = snapshot.payload.get("image_artifact")
-        if returned_artifact is not None and returned_artifact != artifact.filename:
-            raise ComputerSessionError(
-                "unsafe_artifact",
-                "unsafe_artifact: helper returned an artifact outside the current capture",
-            )
         self._latest_snapshot = snapshot
         self._latest_snapshot_scope = scope
         return snapshot
@@ -1081,7 +1109,7 @@ class ComputerSessionManager:
             from .macos_computer import HelperApplicationError
             if not isinstance(exc, HelperApplicationError) or exc.error.code is not ComputerErrorCode.TARGET_GONE:
                 raise
-            if expected_target_binding is not None or subtree is not None:
+            if self._artifact_poisoned or expected_target_binding is not None or subtree is not None:
                 # The native helper's opaque refs may be recreated by recovery.
                 # An approved smart request is bound to the original exact refs,
                 # so it must fail and require a new request-level approval.
@@ -2604,7 +2632,8 @@ class ComputerSessionManager:
         detail_count = sum(self._valid_detail_artifact_name(name) for name in expected)
         image_count = sum(self._valid_legacy_snapshot_artifact_name(name) for name in expected)
         if (
-            (len(expected), image_count, detail_count) not in {(1, 1, 0), (2, 1, 1)}
+            # One plain image, a plain image with its fallback, or a Smart pair.
+            (len(expected), image_count, detail_count) not in {(1, 1, 0), (2, 2, 0), (2, 1, 1)}
             or not all(self._valid_snapshot_residual_name(name) for name in expected)
         ):
             raise ComputerSessionError(
@@ -2697,7 +2726,7 @@ class ComputerSessionManager:
         ):
             raise ComputerSessionError(
                 "unsafe_artifact",
-                "unsafe_artifact: smart snapshot published an unexpected inventory delta",
+                "unsafe_artifact: snapshot published an unexpected inventory delta",
             )
 
     def _validate_existing_snapshot_inventory(
@@ -2801,6 +2830,8 @@ class ComputerSessionManager:
         descriptor plus the opened file identity and bytes, never on pathname
         containment.
         """
+        if expected_identity is None and isinstance(filename, str) and filename in self._current_snapshot_artifacts:
+            expected_identity = self._current_snapshot_artifacts[filename][:2]
         path, data, identity, digest, _ = self._read_verified_png_artifact_details(
             filename,
             max_bytes=max_bytes,
@@ -3229,14 +3260,21 @@ class ComputerSessionManager:
         for name in names:
             if name == self._CLEANUP_LOCK_NAME or not self._looks_like_session_name(name):
                 continue
-            self._cleanup_stale_session(name)
+            try:
+                self._cleanup_stale_session(name)
+            except ComputerSessionError as exc:
+                # Refuse cleanup of this directory only. A damaged orphan
+                # must never disable unrelated sessions under a trusted root.
+                self._verify_cleanup_lock_identity()
+                logging.getLogger(__name__).warning(
+                    "Skipping stale Computer Use session (%s)", exc,
+                )
 
     def _cleanup_stale_session(self, name: str) -> None:
         directory_fd: int | None = None
         lease_fd: int | None = None
         directory_locked = False
         lease_locked = False
-        has_lease = False
         try:
             before_open = os.stat(name, dir_fd=self._cache_fd, follow_symlinks=False)
             if (
@@ -3271,7 +3309,6 @@ class ComputerSessionManager:
                 if time.time() - before_open.st_mtime < self._LEGACY_STALE_SECONDS:
                     return
             else:
-                has_lease = True
                 if (
                     not stat.S_ISREG(lease_before.st_mode)
                     or lease_before.st_uid != _owner_uid()
@@ -3294,34 +3331,8 @@ class ComputerSessionManager:
                     raise
                 lease_locked = True
 
-            artifact_names = self._bounded_artifact_names(directory_fd)
-            if has_lease:
-                uncertain_residual = any(
-                    artifact_name != self._LEASE_NAME
-                    and not self._valid_snapshot_residual_name(artifact_name)
-                    for artifact_name in artifact_names
-                )
-            else:
-                uncertain_residual = any(
-                    not self._valid_legacy_snapshot_artifact_name(artifact_name)
-                    for artifact_name in artifact_names
-                )
-            if uncertain_residual:
-                raise ComputerSessionError(
-                    "unsafe_cache",
-                    "unsafe_cache: uncertain smart snapshot residual requires explicit recovery",
-                )
-            for artifact_name in artifact_names:
-                artifact = os.stat(artifact_name, dir_fd=directory_fd, follow_symlinks=False)
-                if (
-                    not stat.S_ISREG(artifact.st_mode)
-                    or artifact.st_uid != _owner_uid()
-                    or stat.S_IMODE(artifact.st_mode) != 0o600
-                    or artifact.st_nlink != 1
-                ):
-                    raise ComputerSessionError("unsafe_cache", "unsafe_cache: stale session artifact is unsafe")
-            for artifact_name in artifact_names:
-                self._remove_owned_regular_at(directory_fd, artifact_name, require_private=True)
+            self._verify_named_directory_identity(name, directory_fd)
+            self._clear_session_artifacts(directory_fd, lease_fd, stale_name=name)
             os.fsync(directory_fd)
             self._verify_named_directory_identity(name, directory_fd)
             os.rmdir(name, dir_fd=self._cache_fd)
@@ -3563,66 +3574,73 @@ class ComputerSessionManager:
             raise
 
     def _clear_owned_session_contents(self) -> None:
-        """Classify the complete inventory before removing any certain entry."""
-        try:
-            names = self._bounded_artifact_names(self._session_fd)
-        except OSError as exc:
-            raise ComputerSessionError("unsafe_cache", "unsafe_cache: cannot inspect session artifacts") from exc
-        classified = self._classify_terminal_cleanup_inventory(names)
-        for name, authority in classified:
-            self._remove_owned_regular_at(
-                self._session_fd,
-                name,
-                require_private=True,
-                expected_authority=authority,
-            )
+        self._clear_session_artifacts(self._session_fd, self._lease_fd)
 
-    def _classify_terminal_cleanup_inventory(
-        self,
-        names: list[str],
-    ) -> list[tuple[str, tuple[int, int, int, int, int, int]]]:
-        directory = os.fstat(self._session_fd)
-        classified: list[tuple[str, tuple[int, int, int, int, int, int]]] = []
-        for name in names:
-            if name != self._LEASE_NAME and not self._valid_snapshot_residual_name(name):
-                raise ComputerSessionError(
-                    "unsafe_cache",
-                    "unsafe_cache: uncertain residual blocks terminal cleanup",
+    def _clear_session_artifacts(self, directory_fd: int, lease_fd: int | None, *, stale_name: str = "") -> None:
+        """Validate the entire locked directory, then unlink only those same files.
+
+        Old sessions may contain far more than the live publication limit.
+        Spool names and identities only, so an unexpected entry anywhere can
+        still veto cleanup before the first unlink without a large RAM list.
+        """
+        directory = os.fstat(directory_fd)
+        lease = None
+        with tempfile.SpooledTemporaryFile(mode="w+", encoding="ascii", max_size=32 * 1024) as inventory:
+            with os.scandir(directory_fd) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if lease_fd is None:
+                        valid = self._valid_legacy_snapshot_artifact_name(name)
+                    else:
+                        valid = name == self._LEASE_NAME or self._valid_snapshot_residual_name(name)
+                    if not valid:
+                        raise ComputerSessionError("unsafe_cache", "unsafe_cache: uncertain residual blocks cleanup")
+                    metadata = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                    authority = self._artifact_authority(metadata)
+                    if (
+                        not stat.S_ISREG(metadata.st_mode)
+                        or metadata.st_uid != _owner_uid()
+                        or stat.S_IMODE(metadata.st_mode) != 0o600
+                        or metadata.st_nlink != 1
+                        or metadata.st_dev != directory.st_dev
+                    ):
+                        raise ComputerSessionError("unsafe_cache", "unsafe_cache: invalid cleanup artifact authority")
+                    if name == self._LEASE_NAME:
+                        if (lease_fd is None or metadata.st_size
+                                or authority != self._artifact_authority(os.fstat(lease_fd))):
+                            raise ComputerSessionError("unsafe_cache", "unsafe_cache: session lease identity changed")
+                        lease = authority
+                        continue
+                    maximum = self._MAX_DETAIL_BYTES if self._valid_detail_artifact_name(name) else 64 * 1024 * 1024
+                    if not 1 <= metadata.st_size <= maximum:
+                        raise ComputerSessionError("unsafe_cache", "unsafe_cache: invalid cleanup artifact size")
+                    if (directory_fd == self._session_fd
+                            and self._current_snapshot_artifacts.get(name, authority) != authority):
+                        raise ComputerSessionError("unsafe_cache", "unsafe_cache: snapshot authority changed")
+                    inventory.write(json.dumps((name, authority)) + "\n")
+            # Classification can be long. Recheck the root and the session
+            # entry before the first unlink, including on a renamed directory.
+            self._verify_cleanup_lock_identity()
+            self._verify_named_directory_identity(stale_name or self._find_owned_session_name(), directory_fd)
+            if lease_fd is not None:
+                current = os.stat(self._LEASE_NAME, dir_fd=directory_fd, follow_symlinks=False)
+                if lease != self._artifact_authority(current):
+                    raise ComputerSessionError("unsafe_cache", "unsafe_cache: session lease identity changed")
+            inventory.seek(0)
+            for line in inventory:
+                name, authority = json.loads(line)
+                self._remove_owned_regular_at(
+                    directory_fd, name, require_private=True, expected_authority=tuple(authority),
                 )
-            try:
-                metadata = os.stat(name, dir_fd=self._session_fd, follow_symlinks=False)
-            except OSError as exc:
-                raise ComputerSessionError(
-                    "unsafe_cache",
-                    "unsafe_cache: terminal cleanup inventory changed during classification",
-                ) from exc
-            authority = self._artifact_authority(metadata)
-            maximum = (
-                0
-                if name == self._LEASE_NAME
-                else self._MAX_DETAIL_BYTES
-                if self._valid_detail_artifact_name(name)
-                else 64 * 1024 * 1024
+        if lease is not None:
+            self._remove_owned_regular_at(
+                directory_fd, self._LEASE_NAME, require_private=True, expected_authority=lease,
             )
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != _owner_uid()
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-                or metadata.st_nlink != 1
-                or metadata.st_dev != directory.st_dev
-                or (name == self._LEASE_NAME and authority[:2] != self._artifact_authority(os.fstat(self._lease_fd))[:2])
-                or (name != self._LEASE_NAME and not 1 <= metadata.st_size <= maximum)
-                or (name == self._LEASE_NAME and metadata.st_size != maximum)
-            ):
-                raise ComputerSessionError(
-                    "unsafe_cache",
-                    "unsafe_cache: terminal cleanup artifact authority is invalid",
-                )
-            classified.append((name, authority))
-        return sorted(classified, key=lambda item: item[0] == self._LEASE_NAME)
 
     def _remove_owned_regular_artifact(self, name: str) -> None:
-        self._remove_owned_regular_at(self._session_fd, name, require_private=True)
+        self._remove_owned_regular_at(
+            self._session_fd, name, require_private=True, expected_authority=self._current_snapshot_artifacts[name],
+        )
 
     @staticmethod
     def _remove_owned_regular_at(

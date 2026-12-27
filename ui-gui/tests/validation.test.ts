@@ -46,3 +46,15 @@ test('response commands require bounded identities and verified source shape', (
     { source_ref: { index: 1, digest: 'invalid' } }, { source_ref: { index: 1, digest: 'a'.repeat(64), path: '/tmp' } },
   ]) assert.throws(() => checkedCommand({ ...regenerate, ...patch }));
 });
+
+test('an attached image must be listed once in the submitted text and cannot change the command type', () => {
+  const command = { type: "message", submission_id: "one", text: 'look\n"/tmp/图 1.png"', image_paths: ["/tmp/图 1.png"] };
+  assert.deepEqual(checkedCommand(command), command);
+  for (const image_paths of [null, "image", ["other.jpg"], ["file.txt"], ["/tmp/图 1.png", "/tmp/图 1.png"]]) {
+    assert.throws(() => checkedCommand({ ...command, image_paths }));
+  }
+  for (const path of ["https://example.com/a.jpg", "//server/share/a.jpg", "  //server/share/a.jpg"]) {
+    assert.throws(() => checkedCommand({ ...command, text: '"' + path + '"', image_paths: [path] }));
+  }
+  assert.throws(() => checkedCommand({ type: "command", cmd: "/help", image_paths: command.image_paths }));
+});

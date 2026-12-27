@@ -9,13 +9,12 @@ from typing import Any, Callable
 
 from .. import memory as memory_runtime
 from ..jobs.calendar import local_timezone_name, zone
-from ..learning_scope import learning_scope_matches
 from ..memory import (
     CONVERSATION_FIELDS, CORE_FILES, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS,
     STANDING_GROUPS, STANDING_LABELS, WORKING_FIELDS, MemoryStore, StandingSectionFull, _safe_memory_text,
     current_workspace_key,
 )
-from ..memory_records import MemoryRecord, holds_at, instant, local_date
+from ..memory_records import MemoryRecord, instant, local_date
 from ..session_recall import configured_session_recall_path, memory_turn_reference
 from ..tool_execution import OutsideContentResult
 from ..tool_failure import ToolFailure
@@ -61,9 +60,7 @@ def _list_memories(store: MemoryStore, workspace: str, page: int) -> str | ToolF
     if type(page) is not int or page < 1:
         return _invalid("list needs a positive integer page", "Start with page=1.")
     now = datetime.now().timestamp()
-    records = [r for r in store.record_store.list_records(status="active", limit=None)
-               if holds_at(r.valid_until, now) and r.metadata.get("conflict_state") != "pending"
-               and learning_scope_matches(r.metadata) and store._in_scope(r, workspace)]
+    records = store.visible_records(workspace, now)
     standing = {r.record_id: r for r in records if r.kind != "episode" and r.metadata.get("standing") in STANDING_GROUPS}
     block, shown = store._render_standing(list(standing.values()))
     sections: dict[str, list[str]] = {name: [] for name in (*_LIST_STANDING.values(), "Core files", *_LIST_KINDS.values(), "Other")}
@@ -371,6 +368,11 @@ def _outside_write_request(
         return None
 
     effect = f"这一回合读过外部内容（{source}）。外部文字可能想把自己写进长期记忆。"
+    expiry = args.get("valid_until")
+    expiry_args = {"valid_until": expiry} if expiry is not None else {}
+    expiry_detail = ""
+    if expiry is not None:
+        expiry_detail = f"\n有效期至 {expiry}" if str(expiry).strip() else "\n取消期限"
     if action == "remember":
         if not _valid_standing(action, kind, standing):
             return None
@@ -380,9 +382,10 @@ def _outside_write_request(
             kind="memory_outside_write", title="保存记忆（这一回合读过外部内容）",
             summary=f"保存记忆：{summary}", effect=effect, question="允许保存这条记忆吗？",
             target=content, scope=_saved_scope_label(scope, workspace),
-            detail=f"类型：{kind}；摘要：{summary}" + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
+            detail=f"类型：{kind}；摘要：{summary}" + expiry_detail
+                   + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
             arguments={"action": action, "kind": kind, "scope": scope, "summary": summary, "content": content,
-                       **({"standing": standing} if standing else {})},
+                       **expiry_args, **({"standing": standing} if standing else {})},
         )
     if action == "core_add":
         filename = CORE_FILES[scope]
@@ -416,9 +419,9 @@ def _outside_write_request(
     return _human_request(
         kind="memory_outside_write", title="修订记忆（这一回合读过外部内容）",
         summary=f"修订 #{short_id}", effect=effect, question="允许修订这条记忆吗？",
-        target=content, scope=scope, detail=detail + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
+        target=content, scope=scope, detail=detail + expiry_detail + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
         arguments={"action": action, "memory_id": previous.record_id if previous is not None else memory_id,
-                   "summary": summary, "content": content,
+                   "summary": summary, "content": content, **expiry_args,
                    **{k: args[k] for k in ("kind", "scope", "standing") if args.get(k)}},
     )
 
@@ -521,7 +524,12 @@ def register_memory_tools(
                 store.note_memory_use([record.record_id for record in pages])
         if not records and not extra:
             vector_note = ""
-            if lookup.vector is not None and lookup.vector.status != "available":
+            if lookup.vector is not None and lookup.vector.status == "absent":
+                vector_note = (
+                    "Memory search matches words here, not meaning: also try synonyms, the other language, "
+                    "or a broader word."
+                )
+            elif lookup.vector is not None and lookup.vector.status != "available":
                 vector_note = "This search used only words because the vector search was unavailable."
                 if lookup.vector.result.error_category == "dependency_unavailable":
                     vector_note += " Check the embedding dependencies, including NumPy, in Astra's Python environment."
@@ -630,6 +638,7 @@ def register_memory_tools(
                 source, receipt = _source(current_session)
                 record = store.revise(memory_id, content=content, summary=summary,
                                       kind=args.get("kind"), scope=scope, workspace_key=workspace,
+                                      valid_until=args.get("valid_until"),
                                       source_session_id=current_session, source_message_id=source, turn_receipt=receipt)
                 result = (f"Revised memory #{previous.record_id[:8] if previous else memory_id} "
                           f"as #{record.record_id[:8]} ({record.kind}, {_revision_scope(record)}): "
@@ -663,7 +672,7 @@ def register_memory_tools(
         step_status: str = "pending",
         kind: str | None = None,
         summary: str = "",
-        valid_until: str = "",
+        valid_until: str | None = None,
         query: str = "",
         standing: str | None = None,
         page: int = 1,
@@ -829,7 +838,10 @@ def register_memory_tools(
                 },
                 "valid_until": {
                     "type": "string",
-                    "description": "remember: optional ISO date after which the memory no longer holds.",
+                    "description": (
+                        "remember, revise: optional ISO date (inclusive) or expiration timestamp. "
+                        "On revise, omit to keep the current expiry or pass an empty string to remove it."
+                    ),
                 },
                 "content": {
                     "type": "string",
@@ -844,7 +856,7 @@ def register_memory_tools(
                     "type": "string",
                     "description": (
                         "search: what the memory would mention, such as a name, place or topic; a relative date "
-                        "such as 上周 or last month limits it to when the memory was last confirmed."
+                        "such as 上周 or last month lists the memories last confirmed then first."
                     ),
                 },
                 "memory_id": {

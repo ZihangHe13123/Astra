@@ -72,8 +72,33 @@ def _meta_time(value: object, tz: tzinfo) -> float | None:
         return None
 
 
-def _expiry_reason(item: sqlite3.Row) -> str:
-    return "done" if item["last_report_at"] is not None else "expired"
+# A check stopped because its model was not authorized. It counts toward the day, not toward the item's four.
+UNAUTHORIZED = "check_model_unauthorized"
+DISABLED = "followups_disabled"
+_WAITED = {"unauthorized": "执行模型未授权", "unavailable": "执行模型不可用"}
+
+
+def _expiry_reason(db: sqlite3.Connection, item: sqlite3.Row) -> str:
+    """"expired" says that a check looked and found nothing, so only an item that was looked at may close with it."""
+    if item["last_report_at"] is not None:
+        return "done"
+    if db.execute("""SELECT 1 FROM followup_events WHERE item_id=? AND event='check_done' AND CASE WHEN json_valid(detail)
+                     THEN json_extract(detail,'$.outcome') END!='failed'""", (item["id"],)).fetchone():
+        return "expired"
+    waited = db.execute("""SELECT reason FROM followup_events WHERE item_id=? AND event='deferred'
+                           AND reason IN ('unauthorized','unavailable') ORDER BY id DESC LIMIT 1""",
+                        (item["id"],)).fetchone()
+    return "unchecked_" + waited["reason"] if waited else "unchecked"
+
+
+def _close_expired(store: FollowupStore, db: JobConnection, item: sqlite3.Row, now: float) -> None:
+    """Close an item whose time is over. If its model never let it be checked, say so once."""
+    reason = _expiry_reason(db, item)
+    run = ""
+    if why := _WAITED.get(reason.removeprefix("unchecked_")):
+        run = store.jobs.add_followup_notice(db, item["id"], item["what"], (
+            f"没查成：{why}，所以到期前一次都没查。要继续用后台跟进，请在「定时任务」的「后台执行」里处理。"), now)
+    store.close_item(db, item["id"], reason, now, run_id=run)
 
 
 def _settle(store: FollowupStore, db: JobConnection, item: sqlite3.Row, now: float,
@@ -87,6 +112,11 @@ def _settle(store: FollowupStore, db: JobConnection, item: sqlite3.Row, now: flo
         reason = "stalled"
         db.execute("UPDATE jobs SET state='removed' WHERE id=? AND state='enabled'", (item["job_id"],))
     elif run["state"] in ("claimed", "running"):
+        return
+    elif run["state"] == "failed" and run["detail"] in {UNAUTHORIZED, DISABLED}:
+        reason = "unauthorized" if run["detail"] == UNAUTHORIZED else "disabled"
+        store.update_item(db, item["id"], {"state": "open"}, now, event="deferred", reason=reason)
+        store.jobs.settle_followup_work(db, item["job_id"])
         return
     done = item["checks_done"] + 1
     fields: dict = {"checks_done": done}
@@ -104,9 +134,9 @@ def _settle(store: FollowupStore, db: JobConnection, item: sqlite3.Row, now: flo
     published = _meta_time(meta.get("published"), tz)
     if published is not None:
         detail["lateness_s"] = now - published
-    close = ""
+    close = False
     if outcome == "reported" and meta.get("answered") is True:
-        close = "done"
+        close = True
     else:
         start, end = item["window_from"], item["window_to"]
         moved = _meta_time(meta.get("next_from"), tz)
@@ -117,34 +147,44 @@ def _settle(store: FollowupStore, db: JobConnection, item: sqlite3.Row, now: flo
         at = next_check(first_check(start, quiet, tz), done, bool(item["urgent"]), end, quiet, tz,
                         anchor_done=fields.get("anchor_done", item["anchor_done"]))
         if at is None or end < now:
-            close = "done" if outcome == "reported" else _expiry_reason(item)
+            close = True
         else:
             fields.update(state="open", plan_at=at)
     store.update_item(db, item["id"], fields, now, event="check_done", reason=reason, detail=detail)
     if close:
-        store.close_item(db, item["id"], close, now, run_id=run["id"] if run is not None else "")
+        reason = "done" if outcome == "reported" else _expiry_reason(db, item)
+        store.close_item(db, item["id"], reason, now, run_id=run["id"] if run is not None else "")
     else:
         store.jobs.settle_followup_work(db, item["job_id"])
 
 
 def fire_checks(store: FollowupStore, db: JobConnection, now: float, quiet: dict | None,
                 interaction: float | None, tz: tzinfo) -> None:
-    for item in db.execute("SELECT id,last_report_at FROM followups WHERE kind='followup' AND state='open' AND window_to<?",
+    for item in db.execute("SELECT * FROM followups WHERE kind='followup' AND state='open' AND window_to<?",
                            (now,)).fetchall():
         with store.jobs.followup_step(db, item["id"]):
-            store.close_item(db, item["id"], _expiry_reason(item), now)
+            _close_expired(store, db, item, now)
     for item in db.execute("SELECT * FROM followups WHERE kind='followup' AND state='firing'").fetchall():
         with store.jobs.followup_step(db, item["id"]):
             _settle(store, db, item, now, quiet, tz)
+    from agent.cli.followup_preferences import check_model
+
     start, end = day_bounds(now, tz)
     started = checks_started(db, start, end)
     thread_count = daily_thread_count(db, start, end)
     due = db.execute("SELECT * FROM followups WHERE state='open' AND plan_how='check' AND plan_at<=? "
                      "ORDER BY urgent DESC,window_to,plan_at,id", (now,)).fetchall()
+    model, waiting = check_model()
     for item in due:
         if item["id"] in db.failed_items:
             continue
         with store.jobs.followup_step(db, item["id"]):
+            if waiting:
+                # The item stays due, so its check starts as soon as the model may be used. One event keeps the reason.
+                if not db.execute("SELECT 1 FROM followup_events WHERE item_id=? AND event='deferred' AND reason=?",
+                                  (item["id"], waiting)).fetchone():
+                    store.event(db, item["id"], now, "deferred", waiting)
+                continue
             inactive = interaction is not None and now - interaction >= INACTIVE_SECONDS
             if inactive or started >= 5 or thread_count >= remaining_legacy(db, start, end):
                 reason = "inactive" if inactive else "cap"
@@ -154,9 +194,9 @@ def fire_checks(store: FollowupStore, db: JobConnection, now: float, quiet: dict
                     slot = check_slot(day + timedelta(days=1), quiet, tz)
                 store.update_item(db, item["id"], {"plan_at": slot}, now, event="deferred", reason=reason)
                 if slot > item["window_to"]:
-                    store.close_item(db, item["id"], _expiry_reason(item), now)
+                    _close_expired(store, db, item, now)
                 continue
-            job = store.jobs.add_followup_check(db, item, now, waiting=bool(item["waiting"]))
+            job = store.jobs.add_followup_check(db, item, now, waiting=bool(item["waiting"]), model=model)
             store.update_item(db, item["id"], {"state": "firing", "job_id": job}, now, event="check_started",
                               detail={"n": item["checks_done"] + 1, "delay_s": now - item["plan_at"]})
             started += 1

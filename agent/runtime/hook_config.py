@@ -7,12 +7,16 @@ arguments/context, annotate results, and write a local audit record.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
 from .bounded_artifacts import append_bounded_text, positive_int_env
 from .hooks import HookReject
+from .project_trust import ProjectTrust
+
+logger = logging.getLogger(__name__)
 
 
 def install_project_hooks(registry, workdir: str | Path) -> int:
@@ -20,13 +24,19 @@ def install_project_hooks(registry, workdir: str | Path) -> int:
     path = root / ".astra" / "hooks.json"
     if not path.is_file():
         return 0
+    if not ProjectTrust.for_path(root).permits(path):
+        logger.warning("Ignoring .astra/hooks.json in an untrusted project")
+        return 0
     try:
         info = root.stat()
         # resolve() alone does not fold case aliases on a case-insensitive volume.
         identity = (info.st_dev, info.st_ino) if info.st_ino else root.resolve()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        rules = raw.get("rules", []) if isinstance(raw, dict) else []
-    except (OSError, ValueError, json.JSONDecodeError):
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("rules", []), list):
+            raise ValueError("Expected a rules list")
+        rules = raw.get("rules", [])
+    except (OSError, ValueError):
+        logger.warning("Could not load .astra/hooks.json. Project hooks were not installed.")
         return 0
     valid = [item for item in rules if isinstance(item, dict) and isinstance(item.get("event"), str)]
     if not valid or not registry.hooks.register_project(identity):

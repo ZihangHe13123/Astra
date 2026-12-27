@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.runtime.context import AgentContext
+from agent.runtime.context import AgentContext, SessionSaveError
 from agent.runtime.session_store import SessionStore
 
 from agent.runtime import conversation_edits
@@ -183,8 +183,11 @@ def test_undo_uses_the_durable_outcome_if_the_save_raises(tmp_path, monkeypatch,
     if committed:
         assert conversation_edits.undo_last_exchanges(context, 1)[0]
     else:
-        with pytest.raises(OSError, match="simulated save failure"):
+        with pytest.raises(SessionSaveError, match="本地对话") as caught:
             conversation_edits.undo_last_exchanges(context, 1)
+        assert isinstance(caught.value.__cause__, OSError)
+        assert str(caught.value.__cause__) == "simulated save failure"
+        assert "simulated save failure" not in str(caught.value)
     assert context.messages == SessionStore(path).load(readonly=True)["messages"] == ([] if committed else original)
 
 

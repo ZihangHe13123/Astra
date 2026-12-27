@@ -141,6 +141,112 @@ def test_chat_scope_blocks_tools_and_automatic_owner_context_and_restores_owner(
     assert not (tmp_path / "bad.txt").exists()
 
 
+def test_weixin_contact_has_only_chat_tools_no_owner_context_or_archive(tmp_path, monkeypatch):
+    from agent.runtime.tools.access_scope import CHAT_TOOLS, tool_access_scope
+    from agent.runtime.tools.registry import ToolDef
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "AGENTS.md").write_text("OWNER_PROJECT_MARKER")
+    store = MemoryStore(tmp_path / "memory.db")
+    store.remember(kind="user_fact", summary="OWNER_MEMORY_MARKER")
+    registry = ToolRegistry()
+    for name in sorted(CHAT_TOOLS | {"write_file"}):
+        registry.register(ToolDef(name, name, {"type": "object", "properties": {}}, lambda: "ok"))
+    observed, archive = [], []
+
+    async def write(*args, **kwargs):
+        archive.append(args)
+
+    class Model:
+        async def chat_stream(self, messages, tools):
+            observed.append((agent.context.session_scope, agent.memory_store, agent.tool_allowlist,
+                             tool_access_scope.get(), json.dumps(messages), {t["function"]["name"] for t in tools}))
+            yield {"type": "done", "content": "chat", "usage": None}
+
+    agent = ReActAgent("fixture", Model(), registry, system_prompt="OWNER_PROMPT_MARKER",
+                       skill_store=SkillStore(tmp_path / "skills"), timing_log_enabled=False, memory_store=store)
+    router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path / "sessions", archive=write)
+    message = ChannelMessage("weixin", "contact", "contact", "hi")
+    asyncio.run(router.handle(message))
+    [(session, memory, allowed, ceiling, sent, tools)] = observed
+    assert session.endswith("_chat_v1")
+    assert memory is None and allowed == ceiling == tools == CHAT_TOOLS
+    assert all(marker not in sent for marker in ("OWNER_PROMPT_MARKER", "OWNER_MEMORY_MARKER", "OWNER_PROJECT_MARKER"))
+    assert not archive
+
+
+def test_weixin_owner_keeps_the_original_session_and_unrestricted_tools(tmp_path):
+    from agent.runtime.context import AgentContext
+    from agent.runtime.tools.access_scope import tool_access_scope
+
+    observed = []
+
+    class Agent:
+        context = AgentContext()
+        llm = None
+        tool_allowlist = None
+
+        async def reply_stream(self, message):
+            observed.append((message.metadata["channel_session"], self.tool_allowlist, tool_access_scope.get()))
+            yield {"type": "chunk", "content": "ok"}
+
+    router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path / "sessions")
+    asyncio.run(router.handle(ChannelMessage("weixin", "owner", "owner", "hi", local_tools=True)))
+    assert observed == [("channel_weixin_private_bd03719ff65335dd", None, None)]
+
+
+def test_weixin_contact_cannot_approve_their_own_request(tmp_path):
+    from agent.channels.config import WeixinConfig
+    from agent.channels.router import active_channel_message
+    from agent.runtime.approval_inbox import ApprovalInbox
+    from agent.runtime.context import AgentContext
+    from test_approval_decision_time import _backend
+    from test_weixin_channel import _inert_approval_adapter, until
+    from weixin_fixture import STRANGER
+
+    sent, desktop, results = [], [], []
+
+    async def send(_client, _account, peer, text):
+        sent.append((peer, text))
+
+    channel = _inert_approval_adapter(send)
+    channel.config = WeixinConfig(allow_users=(STRANGER,))
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    backend = _backend(inbox, None, desktop.append, channel="weixin", chat=channel)
+    backend["active_channel_message"] = active_channel_message
+
+    class Agent:
+        context = AgentContext()
+        llm = None
+
+        async def reply_stream(self, message):
+            results.append(await backend["request_tool_approval"]({
+                "request_id": "contact", "tool": "fetch_url", "approval_title": "访问内网", "choices": ["once", "deny"],
+            }))
+            yield {"type": "chunk", "content": "ok"}
+
+    async def scenario():
+        router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path / "sessions")
+        turn = asyncio.create_task(router.handle(ChannelMessage("weixin", STRANGER, STRANGER, "查看内网")))
+        try:
+            await until(lambda: "contact" in backend["approval_deadlines"], "approval ready")
+            assert any(e["type"] == "tool_approval_request" and e["request_id"] == "contact" for e in desktop)
+            accepted = await channel._answered_approval({
+                "from_user_id": STRANGER, "message_id": "vote", "create_time_ms": 1800000004500,
+                "item_list": [{"type": 1, "text_item": {"text": "同意"}}],
+            })
+            assert not accepted and not sent
+            assert inbox.get("contact").state == "pending" and not turn.done()
+            assert backend["resolve_tool_approval"]("contact", "deny")
+            await asyncio.wait_for(turn, 2)
+            assert results == ["deny"] and inbox.get("contact").state == "denied"
+        finally:
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_a_receipt_settles_only_the_action_with_its_echo(monkeypatch):
     from websockets.asyncio.client import connect
     monkeypatch.delenv("ASTRA_QQ_ACCESS_TOKEN", raising=False)

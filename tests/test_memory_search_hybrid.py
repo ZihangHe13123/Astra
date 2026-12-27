@@ -25,6 +25,7 @@ from tests.test_memory_search import _setup
 QUERY = "porcelain cup"
 CONTENT = "The porcelain cup is on the shelf."
 WORDS_ONLY = "This search used only words because the vector search was unavailable."
+NEVER_INDEXED = "Memory search matches words here, not meaning"
 
 
 class Encoder:
@@ -125,8 +126,18 @@ def test_incremental_index_retimes_only_offsetless_memories(archive, monkeypatch
     assert index(archive) == 1
     result, lookup, _ = asyncio.run(search(archive.registry, "2024-03-06 ceramic drinkware"))
     assert not lookup.lexical.result.relevance
-    assert local.record_id[:8] in result["output"] and absolute.record_id[:8] not in result["output"]
+    # In Honolulu only the offsetless memory is from 03-06, so it comes first.
+    assert -1 < result["output"].find(local.record_id[:8]) < result["output"].find(absolute.record_id[:8])
     assert index(archive) == 0
+
+
+def test_a_partial_match_from_the_named_day_is_listed_before_a_full_match_from_another(archive, monkeypatch):
+    monkeypatch.setenv("ASTRA_MEMORY_SEARCH_MODE", "lexical")
+    then = "2024-03-06T10:00:00+00:00"
+    partial = add(archive, "The porcelain vase is chipped.", valid_from=then, last_confirmed_at=then)
+    full = add(archive)
+    result, _, _ = asyncio.run(search(archive.registry, "2024-03-06 porcelain cup"))
+    assert -1 < result["output"].find(partial.record_id[:8]) < result["output"].find(full.record_id[:8])
 
 
 def other_registry(archive, *, workspace="repo-a", hindsight=None):
@@ -213,10 +224,21 @@ def test_vector_failure_preserves_lexical_output_and_explains_an_empty_search(
     assert lookup.relaxed is not None and lookup.fusion is None
     absent, _, _ = asyncio.run(search(archive.registry, "amber lantern"))
     assert "No saved memory mentions" in absent["output"]
-    assert WORDS_ONLY in absent["output"] and not absent["error"]
+    # Without an index nothing failed: the note says how to search, not that something is broken.
+    note, other = (NEVER_INDEXED, WORDS_ONLY) if failure == "missing" else (WORDS_ONLY, NEVER_INDEXED)
+    assert note in absent["output"] and other not in absent["output"] and not absent["error"]
     if failure == "no_numpy":
         assert "NumPy" in absent["output"]
         assert any(stage.error_category == reason for stage in lookup.vector.result.stages)
+
+
+def test_a_computer_without_an_embedding_model_is_not_told_that_something_failed(archive, monkeypatch):
+    add(archive, "The porcelain saucer is on the shelf.")
+    monkeypatch.setattr(embedder, "_instance", None)
+    found, lookup, _ = asyncio.run(search(archive.registry))
+    assert "porcelain saucer" in found["output"] and lookup.vector is not None and lookup.vector.status == "absent"
+    empty, _, _ = asyncio.run(search(archive.registry, "amber lantern"))
+    assert NEVER_INDEXED in empty["output"] and "unavailable" not in empty["output"]
 
 
 def test_successful_empty_vector_search_still_scores_and_shows_unindexed_lexical_matches(archive, monkeypatch):
@@ -283,12 +305,11 @@ def test_cross_project_and_expired_records_are_filtered_in_both_lanes(archive):
     assert expired.record_id[:8] not in foreign_response["output"]
 
 
-def test_vector_only_keeps_identifiers_and_quoted_anchors(archive, monkeypatch):
+def test_vector_only_keeps_identifiers_and_quoted_anchors(archive):
     allowed = add(archive, "收货用 RX-407，mahogany 木盒放前台，玻璃杯另放。")
     same_quote = add(archive, "收货用 SX-304，mahogany 木盒拆开再放。")
     same_id = add(archive, "收货用 RX-407，纸箱放前台，玻璃杯另放。")
     assert index(archive) == 3
-    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MIXED_ANCHORS", "on")
     for query, other in (("RX-407 morning 交接细节", same_id), ('"mahogany" morning 交接细节', same_quote)):
         response, lookup, _ = asyncio.run(search(archive.registry, query))
         assert allowed.record_id[:8] in response["output"]

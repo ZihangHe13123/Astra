@@ -1806,6 +1806,8 @@ def _validate_cooperative_request_payload(operation: str, payload: Mapping[str, 
                 keys.add("focused_dialog_relations")
             if payload.get("sheet_roles") is True:
                 keys.add("sheet_roles")
+                if payload.get("nested_save_panel_overwrite") is True:
+                    keys.add("nested_save_panel_overwrite")
         _require_exact_payload(payload, keys, operation)
         _validate_reference(payload["takeover_ref"], "takeover_ref")
         return

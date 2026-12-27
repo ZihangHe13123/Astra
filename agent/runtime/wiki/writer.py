@@ -650,7 +650,9 @@ class WikiScheduler:
                 continue
             if snapshot.wiki.presented is not None and page not in snapshot.wiki.presented:
                 continue
-            prior = snapshot.heads[page].metadata["page"]
+            # Confirm the address shown to the model, which may have withdrawn
+            # material removed. check_heads still validates the full stored record.
+            prior = snapshot.wiki.pages[page]["versions"][-1]
             error = version_error(op, prior)
             if not error:
                 continue

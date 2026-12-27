@@ -77,7 +77,7 @@ def test_cli_scores_all_thirteen_worlds_with_the_shared_planner_and_isolated_sta
     assert cross_month["sent"] == "2026-11-30 10:00 周一"
     [month_end] = [msg for _,_,body,_ in scripted.calls for msg in body["new_messages"]
                    if msg["text"] == "月底前要把签证材料交给中介"]
-    assert (month_end["sent"], month_end["place"]) == ("2026-12-04 09:30 周五", "个人对话")
+    assert (month_end["sent"], month_end["place"]) == ("2026-12-04 09:30 周五", "和 Lyra 的对话")
     assert output.with_suffix(".md").is_file()
 
 

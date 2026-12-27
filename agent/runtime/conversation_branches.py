@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .message_source import message_source_ref
+from .message_source import PERSON_WITHIN_TURN, message_source_ref
 from .session_journal import session_journal
 
 if TYPE_CHECKING:
@@ -82,13 +82,27 @@ def branch_state_absent(path: str | Path) -> bool:
     return False
 
 
+def conversation_scopes(path: str | Path) -> tuple[str, str]:
+    """The scope of a conversation's main version, and what the scope of each of its other versions starts with."""
+    logical = _logical(path)
+    identity = hashlib.sha256(str(logical.resolve()).encode()).hexdigest()[:16]
+    return logical.stem, f"branch_{identity}_"
+
+
+def first_run(path: str | Path) -> str:
+    """The run a saved conversation began with, which tells it from any other wherever it is kept. Empty before that."""
+    try:
+        with open(_logical(path).with_suffix(".jsonl"), "rb") as journal:
+            return str(json.loads(journal.readline())["run_id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
 def branch_scope(path: str | Path, branch_id: str) -> str:
     checked_branch_id(branch_id)
-    logical = _logical(path)
     if branch_id == "main":
-        return logical.stem
-    identity = hashlib.sha256(str(logical.resolve()).encode()).hexdigest()[:16]
-    return f"branch_{identity}_{branch_id}"
+        return _logical(path).stem
+    return conversation_scopes(path)[1] + branch_id
 
 
 def _text(message: dict) -> str:
@@ -192,7 +206,7 @@ def _targets(messages: list[dict]) -> list[tuple[int, int]]:
         if isinstance(meta, dict) and meta.get("type") == "reasoning_context":
             return False
         provenance = message.get("provenance")
-        if provenance in {"delegate", "notification", "tool_image", "user_question_answer"}:
+        if provenance in {"delegate", "notification", "tool_image"} | PERSON_WITHIN_TURN:
             return False
         if not provenance and _text(message).lstrip().startswith(("[SYSTEM-DELIVERED SUBAGENT RESULT", "[通知 ")):
             return False
@@ -378,7 +392,7 @@ class ConversationBranches:
         store = SessionStore(self.logical_path, branch_id=branch_id)
         if not store.exists:
             raise FileNotFoundError("Conversation branch does not exist")
-        return store.load(readonly=True)
+        return store.load(readonly=True, allow_partial=False)
 
     def checkpoint(self, version_id: str) -> dict:
         manifest = self._read()
@@ -513,7 +527,8 @@ class ConversationBranches:
                 group_id, original_id = uuid.uuid4().hex, uuid.uuid4().hex
                 original = copy.deepcopy(data)
                 original["messages"] = original["messages"][:reply + 1]
-                original.update(runtime_context_projection={}, plan_projection={}, system_prompt_projection={}, last_prompt_tokens=0)
+                original.update(runtime_context_projection={}, plan_projection={}, recent_chat_projection={},
+                                system_prompt_projection={}, last_prompt_tokens=0)
                 self._freeze(original_id, original)
                 original_choice = {"group_id": group_id, "version_id": original_id}
                 manifest["groups"][group_id] = {"id": group_id, "user_text": _text(messages[anchor])[:1000],
@@ -554,7 +569,8 @@ class ConversationBranches:
             candidate_id, version_id = uuid.uuid4().hex, uuid.uuid4().hex
             seed = copy.deepcopy(data)
             seed["messages"] = normalized_seed
-            seed.update(runtime_context_projection={}, plan_projection={}, system_prompt_projection={}, last_prompt_tokens=0)
+            seed.update(runtime_context_projection={}, plan_projection={}, recent_chat_projection={},
+                        system_prompt_projection={}, last_prompt_tokens=0)
             head = self._head_path(candidate_id)
             journal = session_journal(head)
             with journal.lock:
@@ -644,7 +660,7 @@ class ConversationBranches:
             normalized = self._prompt_prefix(data, index)
             data.update(messages=normalized, last_prompt_tokens=0, idle_summary=None,
                         runtime_context_projection={}, standing_memory_projection={}, plan_projection={},
-                        system_prompt_projection={})
+                        recent_chat_projection={}, system_prompt_projection={})
             identity = uuid.uuid4().hex
             path = self._head_path(identity)
             journal = session_journal(path)

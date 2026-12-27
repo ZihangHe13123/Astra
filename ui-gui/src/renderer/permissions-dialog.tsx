@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
 import type { SessionState } from "@astra/ui-core/session-state";
-import type { PermissionReply, PermissionRequest, Purpose, SandboxMode } from "../permissions-protocol.js";
+import type { PermissionReply, PermissionRequest, Purpose, ReviewScope, SandboxMode } from "../permissions-protocol.js";
 import { Modal } from "./controls.js";
 import { ApprovalRules } from "./approval-rules.js";
 import { PermissionEditor } from "./permission-editors.js";
 import { ReviewSettings } from "./permission-review.js";
-import { approvalTierChoices } from "./approval-tier.js";
+import { approvalTierChoices, approvalTierDescription } from "./approval-tier.js";
 
 const sandboxNames = { native: "Native", docker: "Docker", local: "Local", auto: "等待首次执行" };
 
@@ -23,6 +23,7 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
   const [reviewOpen, setReviewOpen] = useState(false);
   const [modelListRefresh, setModelListRefresh] = useState(0);
   const [preview, setPreview] = useState<PermissionReply["preview"]>();
+  const [scopes, setScopes] = useState<Partial<Record<Purpose, ReviewScope>>>({});
   const previewRequest = useRef(0);
   const [drafts, setDrafts] = useState<Record<string, boolean>>({});
   const [discard, setDiscard] = useState<(() => void) | null>(null);
@@ -102,11 +103,19 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
     if (dirty) setDiscard(() => next); else next();
   };
   const clearPreview = () => { previewRequest.current++; setPreview(undefined); };
-  const showPreview = async (purpose: Purpose, longScripts = false) => {
+  const scopeOf = (purpose: Purpose): ReviewScope => {
+    const row = data.review?.purposes[purpose];
+    return scopes[purpose] ?? {longScripts: !!row?.longScripts, handoff: !!row?.handoff};
+  };
+  // A preview belongs to the parts it was made for, so choosing others closes it.
+  const chooseScope = (purpose: Purpose, value?: ReviewScope) => {
+    clearPreview(); setScopes(current => ({...current, [purpose]: value}));
+  };
+  const showPreview = async (purpose: Purpose) => {
     if (!data.scope) return;
     clearPreview(); setReviewOpen(true);
     const seq = previewRequest.current;
-    const res = await call({action:"preview", purpose, scope:data.scope, longScripts});
+    const res = await call({action:"preview", purpose, scope:data.scope, ...scopeOf(purpose)});
     if (res?.preview && seq === previewRequest.current) setPreview(res.preview);
   };
   const chooseTier = async (option: typeof approvalTierChoices[number]) => {
@@ -115,7 +124,7 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
     const reply = await apply({action:"tier", scope:data.scope, value:option.tier});
     if (!reply || reply.error || reply.warning) return;
     if (option.tier === "auto" && !reply.review?.purposes.auto.consented) {
-      setReviewOpen(true); setNotice("正式审查外发待确认，请预览接收方和数据范围。");
+      setReviewOpen(true); setNotice("还没允许把内容发送给审查模型，请先预览接收方和数据范围。");
     } else if (dirty) setNotice("审批档位已切换，未保存的草稿已保留。");
     else close();
   };
@@ -129,19 +138,24 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
         <button onClick={() => { setDiscard(null); discard(); }}>放弃草稿并继续</button></div></div>}
     {local && (!state || state.status === "disconnected") && <div className="permission-body">
       <span className="permission-path">{escapeApprovalDisplayText(contextLabel)}</span><button onClick={connect}>连接此会话以管理权限</button></div>}
-    {local && data.scope && <p className="muted small permission-path">{data.sessionLabel || "当前会话"} · {data.sandbox?.workspace}</p>}
-    <h3>工具审批</h3><div className="choice-grid">{approvalTierChoices.map(option =>
+    {local && ready && <div className="permission-context muted small">
+      <span className="permission-path">{data.scope ? `${data.sessionLabel || "当前会话"} · ${data.sandbox?.workspace}` : ""}</span>
+      <span>{lastRead && `${lastRead} 读取`}<button type="button" className="text-button" aria-label="刷新权限设置" disabled={busy} onClick={() => {
+        setNotice("");
+        void reload().then(next => { if (next) setModelListRefresh(value => value + 1); });
+      }}>刷新</button></span></div>}
+    <h3>工具审批</h3><div className="choice-grid three">{approvalTierChoices.map(option =>
       <button key={option.tier} disabled={!ready || busy || (local && !data.tierAllowed)} aria-pressed={tier === option.tier} className={tier === option.tier ? "selected" : ""}
-        onClick={() => void chooseTier(option)}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
+        onClick={() => void chooseTier(option)}><strong>{option.label}</strong><small>{approvalTierDescription(option, data.noCard?.enabled)}</small></button>)}</div>
+    {local && data.scope && data.noCard && <label className="permission-no-card">
+      <span><strong>自动审批不弹确认卡</strong><small>{data.noCard.enabled ? "审查模型拒绝或缺少必要授权时直接拒绝。部分只读操作审查出错时会请你确认。" : "带风险标签、拿不准或抽查到的操作会请你确认。"}
+        适用于本机所有使用自动审批的会话，包括微信。从下一次审批起生效，正在等待的审批不变。</small></span>
+      <input type="checkbox" role="switch" className="switch" aria-label="自动审批不弹确认卡" checked={data.noCard.enabled} disabled={!ready || busy}
+        onChange={e => void apply({action:"no_card", scope:data.scope!, version:data.noCard!.version, value:e.target.checked})}/></label>}
     {local && <>
       {(busy || notice) && <p role="status" className="permission-notice">{busy ? "正在应用设置…" : notice}</p>}
       {(!ready || !data.scope || readFailed) && <p className="muted small">{!ready ? "等待当前会话后端连接" :
         readFailed ? (data.scope ? "读取失败，当前显示最近一次读取的状态。" : "尚未取得设置。") : "正在读取权限设置"}</p>}
-      {lastRead && <small>最近读取 {lastRead}</small>}
-      <button type="button" className="text-button" disabled={!ready || busy} onClick={() => {
-        setNotice("");
-        void reload().then(next => { if (next) setModelListRefresh(value => value + 1); });
-      }}>重新读取设置</button>
       {sandbox && <details className="permission-group"><summary>执行沙箱 · {sandboxNames[sandbox.active]}{sandboxSuffix}</summary>
         <div className="permission-body"><div>当前后端 <strong>{sandboxNames[sandbox.active]}{sandboxSuffix}</strong> · 启动偏好 <strong>{sandbox.saved ? sandboxNames[sandbox.saved] : "启动配置"}</strong></div>
           <div className="permission-boundary">{sandbox.detail.map((line, i) => <div key={i}>{line}</div>)}</div>
@@ -162,12 +176,12 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
         </div></details>}
       {data.scope && data.review && <ReviewSettings review={data.review} tier={tier} scope={data.scope} disabled={!ready || busy}
         call={call} apply={apply} onDirty={markDraft} open={reviewOpen} setOpen={setReviewOpen} modelListRefresh={modelListRefresh}
-        preview={preview} setPreview={clearPreview} showPreview={showPreview}/>}
+        preview={preview} setPreview={clearPreview} showPreview={showPreview} scopeOf={scopeOf} chooseScope={chooseScope}/>}
       {data.scope && (["rules", "policy"] as const).map(section => <PermissionEditor key={section} section={section}
         summary={section === "rules" ? (data.ruleCount ?? 0) + " 条" : [
           data.hasEnvironment && "含环境说明", (data.policyCount ?? 0) + " 条偏好",
-          data.review?.purposes.auto.sendsPolicy && "正式审查发送", data.review?.purposes.shadow.sendsPolicy && "shadow 发送",
-          !data.review?.purposes.auto.sendsPolicy && !data.review?.purposes.shadow.sendsPolicy && "策略文本外发关闭",
+          data.review?.purposes.auto.sendsPolicy && "发送给正式审查", data.review?.purposes.shadow.sendsPolicy && "发送给影子审查",
+          !data.review?.purposes.auto.sendsPolicy && !data.review?.purposes.shadow.sendsPolicy && "不发送给审查模型",
         ].filter(Boolean).join(" · ")}
         scope={data.scope!} review={data.review} call={call} apply={apply} disabled={!ready || busy} onDirty={markDraft} showPreview={showPreview}/>)}
       {data.scope && <ApprovalRules fail={fail}/>}

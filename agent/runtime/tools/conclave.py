@@ -28,7 +28,6 @@ def _persist_discussion_transcript(result, directory: str | Path | None = None) 
         "# Conclave 研讨会逐字稿",
         "",
         f"- 问题：{result.question}",
-        f"- 意图：{result.intent}",
         f"- 专家：{', '.join(result.experts_selected)}",
         f"- 耗时：{result.duration_ms / 1000:.1f}s",
         "",
@@ -78,6 +77,75 @@ def _parse_search_results(output: str) -> list[dict[str, str]]:
     return findings
 
 
+class ConclaveSearch:
+    """One panel's search route and failure information, for both command and tool calls."""
+
+    def __init__(self, registry: ToolRegistry):
+        self.registry = registry
+        self.last_error = ""
+
+    async def search(self, expert, query: str, limit: int):
+        name, engine, category, guidance = expert
+        category_name = (
+            "science" if category == "学术论文"
+            else "news" if category == "新闻资讯"
+            else "it" if category in {"代码仓库", "技术问答"}
+            else "general"
+        )
+        # Use the already-configured web provider waterfall (including Exa,
+        # proxy routing, cache and bounded timeouts) instead of requiring a
+        # separate localhost SearXNG service just for Conclave.
+        search_tool = self.registry.get("search_web")
+        if search_tool is None:
+            raise RuntimeError("search_web is not registered")
+        response = await self.registry.execute(
+            "search_web",
+            {
+                "query": f"{query} {guidance}",
+                "max_results": limit,
+                "provider": "auto",
+                "language": "auto",
+                "category": category_name,
+                "engine": engine,
+            },
+        )
+        if response.get("error"):
+            self.last_error = str(response["error"])
+            raise RuntimeError(self.last_error)
+        findings = _parse_search_results(str(response.get("output") or ""))
+        if not findings:
+            logger.warning("Conclave expert returned no sources name=%s", name)
+        return findings
+
+    def failure(self, total_sources: int, stats: dict[str, int]) -> ToolFailure | None:
+        searches = stats.get("search_calls", 0)
+        if not searches or total_sources:
+            return None
+        failed = stats.get("search_failures", 0)
+        if failed == searches:
+            return ToolFailure(
+                code="conclave_search_failed",
+                message=(
+                    f"Conclave found no sources: all {searches} searches failed"
+                    + (f" (last error: {self.last_error[:300]})" if self.last_error else "")
+                    + "."
+                ),
+                retryable=False,
+                recovery_hint=(
+                    "Call search_web once with the question to see whether web search works. If it does "
+                    "not, answer from other evidence and say that the panel could not search."
+                ),
+            )
+        # A successful provider response can still have no usable results.
+        return ToolFailure(
+            code="conclave_no_sources",
+            message=(f"Conclave found no usable sources in {searches} searches"
+                     + (f" ({failed} failed)" if failed else "") + "."),
+            retryable=False,
+            recovery_hint="Try broader terms with search_web or ask for source material before drawing conclusions.",
+        )
+
+
 def register_conclave_tools(
     registry: ToolRegistry,
     llm_getter: Callable[[], Any] | None = None,
@@ -102,7 +170,7 @@ def register_conclave_tools(
                 Conclave configuration.
         """
         from ..conclave.config import ConclaveConfig
-        from ..conclave.core import Conclave, INTENT_ROUTES, unique_source_count
+        from ..conclave.core import Conclave, unique_source_count
         from ..conclave.llm import chairperson_chat
 
         config = ConclaveConfig.load()
@@ -127,40 +195,7 @@ def register_conclave_tools(
             if active_llm is not None
             else None
         )
-        search_errors: list[str] = []
-
-        async def search_with_runtime_provider(expert, query: str, limit: int):
-            name, engine, category, guidance = expert
-            category_name = (
-                "science" if category == "学术论文"
-                else "news" if category == "新闻资讯"
-                else "it" if category in {"代码仓库", "技术问答"}
-                else "general"
-            )
-            # Use the already-configured web provider waterfall (including Exa,
-            # proxy routing, cache and bounded timeouts) instead of requiring a
-            # separate localhost SearXNG service just for Conclave.
-            search_tool = registry.get("search_web")
-            if search_tool is None:
-                raise RuntimeError("search_web is not registered")
-            response = await registry.execute(
-                "search_web",
-                {
-                    "query": f"{query} {guidance}",
-                    "max_results": limit,
-                    "provider": "auto",
-                    "language": "auto",
-                    "category": category_name,
-                    "engine": engine,
-                },
-            )
-            if response.get("error"):
-                search_errors.append(str(response["error"]))
-                raise RuntimeError(str(response["error"]))
-            findings = _parse_search_results(str(response.get("output") or ""))
-            if not findings:
-                logger.warning("Conclave expert returned no sources name=%s", name)
-            return findings
+        provider = ConclaveSearch(registry)
 
         async def stream_progress(event: dict) -> None:
             if _progress is None:
@@ -199,7 +234,7 @@ def register_conclave_tools(
                     message=str(event.get("expert") or ""),
                 )
 
-        runtime_search = search_with_runtime_provider if registry.get("search_web") else None
+        runtime_search = provider.search if registry.get("search_web") else None
         cross_discussion = (
             config.cross_discussion
             if discussion is None
@@ -218,6 +253,11 @@ def register_conclave_tools(
             max_parallel_experts=config.max_parallel_experts,
         )
 
+        total_sources = unique_source_count(result.findings)
+        failure = provider.failure(total_sources, result.stats)
+        if failure:
+            return failure
+
         if cross_discussion and (
             result.discussion_contributions or result.cross_discussion
         ):
@@ -228,28 +268,11 @@ def register_conclave_tools(
             except OSError as exc:
                 logger.warning("Conclave transcript persistence failed error=%s", exc)
 
-        intent_label = INTENT_ROUTES.get(result.intent, ("全面调研", []))[0]
-        total_sources = unique_source_count(result.findings)
         searches = int(result.stats.get("search_calls", 0))
         failed_searches = int(result.stats.get("search_failures", 0))
-        if searches and failed_searches == searches and not total_sources:
-            # A synthesis written from no evidence at all is not a research result.
-            return ToolFailure(
-                code="conclave_search_failed",
-                message=(
-                    f"Conclave found no sources: all {searches} searches failed"
-                    + (f" (last error: {search_errors[-1][:300]})" if search_errors else "")
-                    + "."
-                ),
-                retryable=False,
-                recovery_hint=(
-                    "Call search_web once with the question to see whether web search works. If it does "
-                    "not, answer from other evidence and say that the panel could not search."
-                ),
-            )
         lines = [result.synthesis.rstrip(), "", "---"]
         lines.append(
-            f"*{intent_label} · {len(result.experts_selected)} 位专家 · "
+            f"*{len(result.experts_selected)} 位专家 · "
             f"{total_sources} 条来源 · "
             f"{searches} 次检索"
             + (f"（其中 {failed_searches} 次失败）" if failed_searches else "")
@@ -266,8 +289,8 @@ def register_conclave_tools(
         name="conclave",
         description=(
             "Run a multi-expert research panel (Conclave) to investigate a question. "
-            "The panel picks 3 to 5 experts from keywords in the question (or uses the user's "
-            "configured list of up to 8) from a pool covering Google, Bing, "
+            "The chairperson's model picks 3 to 5 experts for the question (or the user's "
+            "configured list of up to 8 is used) from a pool covering Google, Bing, "
             "GitHub, arXiv, academic papers, Chinese sources (知乎/百度/B站), Wikipedia, "
             "news, StackOverflow, and Reddit. Each expert runs at least two distinct searches "
             "through the configured web provider, deduplicates evidence, and writes an independent "

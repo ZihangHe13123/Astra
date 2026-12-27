@@ -10,6 +10,7 @@
     "check:bundle": "node scripts/check-bundle.mjs",
     "start": "tsx src/index.tsx",
     "dev": "tsx src/index.tsx",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
     "preview:layout": "tsx src/layout-preview.tsx",
     "preview:lyra": "tsx src/lyra-preview.tsx"
   },

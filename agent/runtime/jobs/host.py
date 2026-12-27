@@ -12,7 +12,6 @@ import asyncio
 import logging
 import os
 import threading
-import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -55,19 +54,13 @@ class JobsHost:
         return self
 
     def _ticking(self) -> None:
-        looked = 0.0
+        self.triggers.start(self._look_seconds)
         while not self._stop.is_set():
-            if time.monotonic() - looked >= self._look_seconds:
-                looked = time.monotonic()
-                try:
-                    self.triggers.look()
-                except Exception:
-                    logger.exception("job triggers failed")
             try:
                 tick(self.store)
             except Exception:
                 logger.exception("scheduled jobs tick failed")
-            self._stop.wait(self._tick_seconds)
+            self.triggers.wait(self._tick_seconds)
 
     async def _pushing(self) -> None:
         while True:
@@ -79,6 +72,7 @@ class JobsHost:
 
     async def close(self) -> None:
         self._stop.set()
+        self.triggers.close()
         if self._pushes is not None:
             self._pushes.cancel()
             with suppress(asyncio.CancelledError):

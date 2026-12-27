@@ -39,7 +39,7 @@ def candidate(key, text, *, source="session", rank=0, tier=0, timestamp=None):
 
 
 def test_resume_query_uses_recent_goal_but_independent_question_does_not():
-    plan = plan_query("继续昨天的修改", NOW, recent_text="Astra 修复数据库锁超时", task_text="完善事务恢复")
+    plan = plan_query("继续昨天的", NOW, recent_text="Astra 修复数据库锁超时", task_text="完善事务恢复")
     assert plan.intent == "resume"
     assert "数据库" in plan.query and "事务恢复" in plan.query
     assert plan.time_start == datetime(2026, 9, 7, tzinfo=UTC).timestamp()
@@ -48,6 +48,24 @@ def test_resume_query_uses_recent_goal_but_independent_question_does_not():
     independent = plan_query("解释 Python 生成器", NOW, recent_text="Astra 数据库")
     assert "数据库" not in independent.query
     assert not independent.include_recent
+
+
+@pytest.mark.parametrize("text", [
+    "继续", "好，那就继续吧", "接着做", "进度怎么样了", "上次做到哪了", "接着刚才那个做", "continue", "please resume",
+])
+def test_a_message_that_only_asks_to_go_on_is_about_the_work_in_hand(text):
+    plan = plan_query(text, NOW, task_text="完善事务恢复", recent_text="Astra 修复数据库锁超时")
+    assert plan.intent == "resume" and plan.include_recent
+    assert "事务恢复" in plan.query and "数据库" in plan.query
+    assert not plan_query(text, NOW).query
+
+
+@pytest.mark.parametrize("text", [
+    "进度条的颜色怎么改", "怎么恢复出厂设置", "Redis 怎么恢复", "继续优化记忆召回", "how to show a progress bar",
+])
+def test_a_topic_next_to_a_resume_word_is_searched_as_asked(text):
+    plan = plan_query(text, NOW, task_text="完善事务恢复", recent_text="Astra 修复数据库锁超时")
+    assert plan.query == text and plan.intent == "lookup" and not plan.include_recent
 
 
 def test_relevance_can_use_four_slots_without_activity_filler():
@@ -96,12 +114,12 @@ def test_near_duplicates_do_not_displace_complementary_evidence():
     assert any(row.identity == "c" for row in rows)
 
 
-def test_time_window_and_cold_start_are_deterministic():
+def test_time_window_puts_its_records_first():
     recent = candidate("today", "Astra notes")
     yesterday = candidate("yesterday", "Astra retry constraints", timestamp=NOW.timestamp() - 86400)
     plan = plan_query("昨天 Astra 的限制", NOW)
     rows = select_rows(SourceResult("available", relevance=(recent, yesterday)), SourceResult("absent"), plan)
-    assert [row.identity for row in rows] == ["yesterday"]
+    assert [row.identity for row in rows] == ["yesterday", "today"]
 
 
 def test_explicit_recent_desktop_recall_is_not_restricted_to_repository():
@@ -179,7 +197,7 @@ def test_native_records_keep_a_project_memory_to_its_project(tmp_path):
     assert reader.open(locator, 0).items == ()
     assert found("repo-a") == [record.record_id]
 
-def test_native_record_date_filter_precedes_pool_limit(tmp_path):
+def test_native_record_date_order_precedes_pool_limit(tmp_path):
     store = MemoryStore(path=tmp_path / "memory.db", core_dir=tmp_path / "core")
     yesterday = store.add_record(kind="observation", content="Astra prior recovery constraint")
     newer = [store.add_record(kind="observation", content=f"Astra newer observation {i}") for i in range(45)]
@@ -190,7 +208,7 @@ def test_native_record_date_filter_precedes_pool_limit(tmp_path):
                    ("2026-09-07T10:00:00+00:00", yesterday.record_id))
     reader = RecordSource(store.path)
     result = reader.recommend(plan_query("昨天 Astra", NOW), WorkspaceIdentity("astra", "", "astra"), frozenset())
-    assert [item.identity for item in result.relevance] == [yesterday.record_id]
+    assert result.relevance[0].identity == yesterday.record_id
     assert len(newer) > 40
     with sqlite3.connect(store.path) as db:
         db.execute("UPDATE memory_records SET valid_until = ? WHERE id = ?",

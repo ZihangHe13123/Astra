@@ -84,10 +84,10 @@ calm
     assert "\n\n\n" not in prompt
 
 
-def test_public_profile_is_the_only_advertised_persona(monkeypatch, tmp_path):
+def test_only_public_lyra_personas_are_advertised(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
     name, prompt, state = startup_persona()
-    assert set(selectable_prompt_profiles()) == {"lyra"}, "channel versions are not offered on their own"
+    assert set(selectable_prompt_profiles()) == {"lyra", "lyra-chief"}, "channel versions are not offered on their own"
     assert name == DEFAULT_PROMPT_PROFILE == state.persona_id == "lyra"
     assert prompt == DEFAULT_SYSTEM_PROMPT
     assert "You are Lyra" in prompt

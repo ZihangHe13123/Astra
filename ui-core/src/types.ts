@@ -53,6 +53,13 @@ export type ContextCompactionEvent = {
   tokens_after?: number;
   target_tokens?: number;
   method?: "none" | "cleanup" | "summary" | "truncate";
+  /** What the summary was written from. `reason` says why it was not the conversation itself. */
+  summary?: {
+    source: "conversation" | "excerpt" | "none";
+    reason?: string;
+    prompt_tokens?: number;
+    cached_tokens?: number;
+  };
   dropped_steps?: number;
   cleared_results?: number;
 };
@@ -137,6 +144,10 @@ export type PyEvent =
   | { type: "reasoning"; content: string }
   | {
       type: "tool_result";
+      /** Identity of the tool_calls event. Older hosts provide only a call id. */
+      opening_event_id?: string;
+      /** Client-side only. A gap makes a legacy id insufficient to identify the opening. */
+      unbound?: boolean;
       name: string;
       call_id?: string;
       output: string;
@@ -155,7 +166,7 @@ export type PyEvent =
       details?: Record<string, unknown>;
       artifact_ref?: string;
     }
-  | { type: "tool_calls"; calls?: ToolCallInfo[] }
+  | { type: "tool_calls"; calls?: ToolCallInfo[]; owner_task?: string; unconfirmed?: boolean; closed_cursor?: number }
   | {
       type: "tool_progress";
       call_id: string;
@@ -231,6 +242,8 @@ export type PyEvent =
   | {
       type: "tool_approval_request";
       request_id: string;
+      /** Empty for an independent request. Older hosts omit this property. */
+      owner_task?: string;
       call_id?: string;
       tool_name: string;
       risk: string;
@@ -301,6 +314,7 @@ export type PyEvent =
       state: "approved" | "denied" | "cancelled" | "orphaned" | "timed_out";
       decision?: "once" | "task" | "session" | "always" | "deny" | "";
     }
+  | { type: "approval_grant_result"; request_id: string; session_id?: string; effective: "always" | "session"; message: string }
   | {
       type: "approval_response_rejected";
       code?: string;
@@ -333,17 +347,19 @@ export type PyEvent =
   | { type: "connection_result"; request_id: string; provider_id?: string; error: string; notice?: string }
   | { type: "connection_auth"; request_id: string; verification_uri: string; user_code: string; expires_in: number }
   | ({ type: "turn_changes" } & TurnChangesEventData)
-  | { type: "done" }
+  | { type: "done"; request_id?: string; owner_task?: string }
   | { type: "backend_hello"; protocol_version: number }
   | { type: "restart_ready"; request_id: string; session: string; replayed?: boolean }
   | { type: "restart_status"; request_id: string; state: string; message: string }
   | { type: "wakeup_status"; plan: Record<string, unknown>; message: string }
-  | { type: "peer_message"; direction: "in" | "out"; peer: string; task_id: string; state: string; text: string }
+  | { type: "peer_message"; direction: "in" | "out"; peer: string; task_id: string; state: string; text: string;
+      note?: string; truncated?: boolean; delivery_id?: string }
   | { type: "background_wakeup"; state: "started" | "limited"; message: string }
   | { type: "memory_notice"; event: "saved" | "revised" | "forgotten" | "standing"; memory_id: string; summary: string; kind: string; scope: string; previous_id?: string; origin?: "consolidation"; standing?: string; previous_standing?: string }
   | { type: "memory_notice"; event: "proposed"; count: number; summary: string }
   | { type: "memory_notice"; event: "wiki_command"; message: string }
   | { type: "memory_notice"; event: "wiki"; count: number; summary: string }
+  | { type: "attachment_notice"; message: string }
   /** Today's model usage went over the person's daily budget (once a day). */
   | { type: "usage_notice"; message: string; day: string }
   // The background review and its configured destination. A command answer adds message or error.
@@ -364,6 +380,8 @@ export type PyEvent =
   | {
       type: "error";
       message: string;
+      request_id?: string;
+      owner_task?: string;
       recoverable?: boolean;
       code?: string;
       retryable?: boolean;
@@ -378,7 +396,7 @@ export type PyEvent =
   | { type: "model_info"; model: string; model_key?: string;
       usage_today?: { tokens: number; cost: number | null; currency: string;
         budget: { daily_tokens?: number; daily_cost?: number }; over_budget: boolean }; served_model?: string; reasoning_effort?: "low" | "high" | "xhigh" | "max" | null; code_mode?: "native" | "code" | "both"; personas?: { name: string; description: string }[]; models?: (string | ModelInfo)[]; providers?: ProviderInfo[]; connection_routes?: ConnectionRoute[]; recent_models?: string[]; provider_errors?: Record<string, string>; total_tokens: number; prompt_tokens: number; completion_tokens: number; cache_hit_tokens?: number; cache_miss_tokens?: number; context_pct: number; context_used?: number; context_limit: number; show_reasoning?: boolean }
-  | { type: "session_info"; name: string; messages: number; branch_id?: string; workspace?: string; folder_notice?: string }
+  | { type: "session_info"; name: string; messages: number; branch_id?: string; storage_scope?: string; workspace?: string; folder_notice?: string }
     | { type: "cache_status"; cache_hit_tokens: number; cache_miss_tokens: number }
 
   | { type: "mode_info"; mode: RuntimeMode; ephemeral: boolean; bar_session?: string; minimal_session?: string; local_session?: string; memory_enabled: boolean; tools_enabled: boolean; learning_enabled: boolean }
@@ -400,7 +418,7 @@ export type PyEvent =
       sessions: { name: string; messages: number; current: boolean; workspace?: string | null; workspace_source?: string }[];
       workspace?: string;
     }
-  | { type: "history"; messages: { id?: string; role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; approval_sources?: string[]; duration_ms?: number; artifact_path?: string; output_truncated?: boolean; call_id?: string; arguments?: string | Record<string, unknown>; after_message?: string; batch_id?: string }[] }
+  | { type: "history"; messages: { id?: string; role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; storage_scope?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; approval_sources?: string[]; duration_ms?: number; artifact_path?: string; output_truncated?: boolean; call_id?: string; arguments?: string | Record<string, unknown>; after_message?: string; batch_id?: string }[] }
   | { type: "working_memory"; session_id: string; session_name?: string; branch_id?: string; memory: WorkingMemory }
   | ({ type: "generation_stats" } & GenerationStats)
   | ({ type: "generation_progress" } & GenerationProgress)
@@ -433,6 +451,7 @@ export type StartupInfo = {
 
 export interface TaskInfo {
   id: string;
+  request_id?: string;
   status: string;
   input_text?: string;
   step_count?: number;
@@ -528,8 +547,8 @@ export interface WorkingMemory {
 export type TuiCommand =
   | ({type: "rewind"; request_id: string} & RewindScope & RewindAction)
   | { type: "restart_ack"; request_id: string }
-  | { type: "message"; text: string; appshots?:never }
-  | { type: "message"; text: string; appshots:Array<{label:string;manifest_path:string}>; submission_id:string; appshot_session_id:string; appshot_broker_id:string }
+  | { type: "message"; text: string; image_paths?: string[]; appshots?:never }
+  | { type: "message"; text: string; image_paths?: string[]; appshots:Array<{label:string;manifest_path:string}>; submission_id:string; appshot_session_id:string; appshot_broker_id:string }
   | {type:'submission_status'; submission_id:string}
   | { type: "image"; path: string; prompt: string }
   | { type: "command"; cmd: string }
@@ -554,6 +573,7 @@ export interface ChatMessage {
 
 export type InputSubmission = {
   text: string;
+  imagePaths?: string[];
   appshots: Array<{label:string; manifest_path:string}>;
   submissionId?: string;
   appshotSessionId?: string;

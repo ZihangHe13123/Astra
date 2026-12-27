@@ -23,11 +23,12 @@ struct MenuKeyEquivalent: Equatable {
                 key = character.lowercased()
             }
         }
-        if key == nil, let v = value("AXMenuItemCmdVirtualKey") as? NSNumber, v.intValue > 0 {
-            key = menuNameForVirtualKey(v.intValue)
-        }
-        guard let key, let raw = (value("AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
+        guard let raw = (value("AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
               raw >= 0, raw & ~15 == 0 else { return nil }
+        if key == nil, let v = value("AXMenuItemCmdVirtualKey") as? NSNumber, v.intValue > 0 {
+            key = menuNameForVirtualKey(v.intValue, command: raw & 8 == 0)
+        }
+        guard let key else { return nil }
         var modifiers: [String] = []
         if raw & 8 == 0 { modifiers.append("command") }
         if raw & 1 != 0 { modifiers.append("shift") }

@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from agent.runtime.process_env import mark_agent_environment
+from agent.runtime.process_env import is_credential_name, keep_credential, mark_agent_environment
 
 
 _PROXY_ENV_KEYS = (
@@ -30,6 +30,8 @@ def load_project_env(project_root: str | Path) -> None:
     Ordinary process variables keep their normal higher precedence, but the
     key in the project .env is refreshed on every launch so a stale parent
     shell cannot silently authenticate the new backend with an old secret.
+    Credentials from the .env stay in this process: started programs do not
+    inherit them (see keep_credential).
     """
     # Mark this runtime before optional imports or subprocess initialization.
     # AI_AGENT preserves an outer harness such as Codex; ASTRA_AGENT records
@@ -85,12 +87,17 @@ def load_project_env(project_root: str | Path) -> None:
         "CLAUDE_API_KEY",
         "MINIMAX_API_KEY",
         "MINIMAX_GLOBAL_API_KEY",
+        "KIMI_API_KEY",
+        "MOONSHOT_API_KEY",
         "LLM_API_KEY",
         "EXA_API_KEY",
     ):
         key = values.get(key_name)
         if key is not None:
             os.environ[key_name] = str(key).strip()
+    for name in values:
+        if name in os.environ and is_credential_name(name):
+            keep_credential(name, os.environ[name])
 
 
 def enter_workspace() -> None:

@@ -1,5 +1,6 @@
 import React from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import type { WorkingMemory, WorkingStepStatus } from "../types.js";
 import { useTheme } from "../theme-context.js";
 import { workingProgress } from "@astra/ui-core/working-memory";

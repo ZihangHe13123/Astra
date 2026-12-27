@@ -87,7 +87,7 @@ def close_project(home, now):
 def make_offer(home, provider, now=None):
     now = time.time() if now is None else now
     assert propose(home, now)["assistance"] == "ready"
-    provider.reply = json.dumps(dict(action="suggest", summary=SUMMARY, material=MATERIAL))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary=SUMMARY, material=MATERIAL))
     run = claim(home, now)
     result = worker(home, run)
     assert result["state"] == "completed" and result["detail"] == "suggest", result["detail"]
@@ -132,7 +132,7 @@ def test_shared_theme_without_personal_messages_or_private_details(home, archive
     assert packet["weekly"] and len({s["project"] for s in packet["sources"]}) == 2
     assert run_plan(home, script, now=now+1)["skipped"] == "no_new_messages"
     assert len(script.requests) == 1
-    provider.reply = json.dumps(dict(action="suggest", summary="跨平台检查清单", material="核对换行符、路径和编码，再分别验证安装与升级。"))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary="跨平台检查清单", material="核对换行符、路径和编码，再分别验证安装与升级。"))
     run = claim(home, now)
     assert worker(home, run)["detail"] == "suggest"
     [request] = provider.requests
@@ -290,7 +290,7 @@ def test_promotion_keeps_original_material_sources_until_delivery(home, provider
     memory = MemoryStore(home.jobs.home / "memory.db")
     record, _ = memory.remember(kind="preference", summary="校招优先本地岗位")
     assert propose(home, now, memories=[record.record_id])["assistance"] == "ready"
-    provider.reply = json.dumps(dict(action="suggest", summary=SUMMARY, material=MATERIAL))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary=SUMMARY, material=MATERIAL))
     run = claim(home, now)
     assert worker(home, run)["detail"] == "suggest"
     msg = home.record_message("personal", "校招今天就要截止了", at=now+1)
@@ -449,7 +449,7 @@ def test_project_suggestion_rechecks_selected_versions_on_open(home, archive, pr
     prefs.set_preference("assistance-projects", "on")
     archive("archive", "安排下次跨平台验证", now)
     assert run_plan(home, project_planner(), now=now)["assistance"] == "ready"
-    provider.reply = json.dumps(dict(action="suggest", summary="验证顺序", material="分别检查路径、换行、权限，再做干净安装。"))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary="验证顺序", material="分别检查路径、换行、权限，再做干净安装。"))
     run = claim(home, now)
     worker(home, run)
     assert suggestions.listing(home.jobs.home)
@@ -572,7 +572,7 @@ def test_project_updates_merge_into_one_goal_and_isolated_worker_reads_original_
         assert sorted(r[0] for r in db.execute("SELECT state FROM assistance")) == ["ready", "silent"]
     run = claim(home, now+1)
     original = os.environ["AGENT_SESSION_DIR"]
-    provider.reply = json.dumps(dict(action="suggest", summary="系统验证清单", material="先处理换行符，再逐一检查安装和启动。"))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary="系统验证清单", material="先处理换行符，再逐一检查安装和启动。"))
     with monkeypatch.context() as child:
         for k, v in worker_environment(home.jobs, run).items():
             if os.getenv(k) != v:
@@ -590,7 +590,7 @@ def test_project_progress_after_snooze_cancels_followup(home, archive, provider)
     archive("a", "跨平台验证又遇到了问题", now)
     assert run_plan(home, project_planner(), now=now)["assistance"] == "ready"
     run = claim(home, now)
-    provider.reply = json.dumps(dict(action="suggest", summary="检查路径", material="在两个平台上分别运行安装程序并核对环境变量。"))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary="检查路径", material="在两个平台上分别运行安装程序并核对环境变量。"))
     worker(home, run)
     due = suggestions.feedback(home.jobs, run["id"], "weekend", now)["due"]
     archive("a", "问题已经解决了", now+300)
@@ -620,7 +620,7 @@ def test_project_revocation_during_planning_cannot_commit_or_advance(home, archi
 def test_executor_cannot_publish_identifiers_or_verbatim_private_excerpts(detail):
     from agent.runtime.followups.preparation import result_text
     data = {"project": [{"text": "内部团队正在筹划的新产品暂时不允许向外部公开"}]}
-    reply = {"action": "suggest", "summary": "跨平台验证", "material": "检查文件名的大小写，并核对换行符。" + detail}
+    reply = {"action": "suggest", "missing": [], "summary": "跨平台验证", "material": "检查文件名的大小写，并核对换行符。" + detail}
     assert result_text(reply, data) == ""
 
 
@@ -638,3 +638,25 @@ def test_no_project_plan_without_real_owner_or_with_running_task(home, archive):
     script = Script(try_omitting_the_task)
     assert run_plan(home, script, now=now)["assistance"] == "invalid_project"
     assert not home.jobs.jobs()
+
+
+@pytest.mark.parametrize("overnight", [False, True])
+def test_promoted_suggestion_ages_from_promotion_not_original_run(home, provider, overnight):
+    from agent.runtime.jobs.calendar import set_quiet_hours
+
+    identity = make_offer(home, provider)
+    now = time.time()
+    if overnight:
+        local = datetime.fromtimestamp(now, local_zone())
+        set_quiet_hours(home.jobs.home, {"start": local.strftime("%H:%M"),
+                                       "end": (local + timedelta(hours=13)).strftime("%H:%M")})
+    with home.jobs.transaction() as db:
+        db.execute("UPDATE runs SET created_at=?,finished_at=? WHERE id=?", (now - DAY, now - DAY + 1, identity))
+    msg = home.record_message("personal", "校招今天就要截止了", at=now + 1)
+    script = Script({"help": dict(action="promote", goal="安排校招投递", step="确定投递顺序并草拟问题",
+                                  evidence=[1, msg])})
+    assert run_plan(home, script, now=now + 2)["assistance"] == "promoted"
+    delivery = now + 3 + (13 * 3600 if overnight else 0)
+    messages, desktop = deliver(home, delivery)
+    assert [message["run_id"] for message in messages] == [identity]
+    assert len(desktop) == 1 and deliver(home, delivery + 1) == ([], [])

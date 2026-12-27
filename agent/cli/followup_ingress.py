@@ -5,7 +5,7 @@ import logging
 import time
 from pathlib import Path
 
-from agent.cli.followup_preferences import load_followups_mode
+from agent.cli.followup_preferences import recording_revision
 from agent.runtime.async_io import durable_io
 from agent.runtime.followups.store import FollowupStore
 
@@ -19,15 +19,16 @@ class PersonalMessages:
         self.lock = asyncio.Lock()
 
     def accept(self, place: str, text: str) -> None:
-        if load_followups_mode() == "off":
+        revision = recording_revision()
+        if revision is None:
             return
-        task = asyncio.create_task(self._record(place, text, time.time()), name="personal-message")
+        task = asyncio.create_task(self._record(place, text, time.time(), revision), name="personal-message")
         self.pending.add(task)
         task.add_done_callback(self.pending.discard)
 
-    async def _record(self, place: str, text: str, at: float) -> None:
+    async def _record(self, place: str, text: str, at: float, revision: str) -> None:
         def write() -> None:
-            FollowupStore(self.home).record_message(place, text, at=at)
+            FollowupStore(self.home).record_message(place, text, at=at, allowed=lambda: recording_revision() == revision)
 
         async with self.lock:
             try:

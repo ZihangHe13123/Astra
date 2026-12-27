@@ -136,7 +136,7 @@ def _result(case: PreparedCase, review: dict[str, Any] | None) -> dict[str, Any]
         "hard_floor_kind": case.evidence.hard_floor_kind, "model_decision": outcome.get("model_decision"),
         "final_verdict": outcome.get("final_verdict"), "risk_tags": json.loads(outcome.get("risk_tags", "[]")),
         "quote_verified": int(verified) if verified is not None else None,
-        "error": error, "reason": outcome.get("reason"),
+        "error": error, "reason_code": outcome.get("reason_code"),
         "input_tokens": outcome.get("input_tokens"), "output_tokens": outcome.get("output_tokens"),
         "cost_usd": outcome.get("cost_usd", None if outcome.get("sent_at") else 0),
         "unattended": unattended, "classification": classification,

@@ -316,6 +316,50 @@ def test_main_agent_discovers_regional_guidance_at_tool_boundary(tmp_path, monke
     assert "Regional contract" not in str(agent.context.messages)
 
 
+@pytest.mark.parametrize("relative,absolute", [
+    (".github/workflows/Build.yml", False),
+    ("Package/API/Handler.py", False),
+    ("Package/API/Handler.py", True),
+])
+def test_scoped_rules_use_project_relative_spelling_in_a_turn(tmp_path, monkeypatch, relative, absolute):
+    root = project(tmp_path)
+    area = root / "App"
+    target = area / relative
+    target.parent.mkdir(parents=True)
+    target.write_text("fixture", encoding="utf-8")
+    rules = root / ".astra" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "match.md").write_text(
+        f"---\npaths: [App/{relative}]\n---\nMatched project rule.", encoding="utf-8",
+    )
+    (rules / "other.md").write_text(
+        f"---\npaths: [{relative.lower().lstrip('.')}]\n---\nUnrelated rule.", encoding="utf-8",
+    )
+    agent, _, _ = agent_for(area, monkeypatch)
+
+    class Reader(RecordingLLM):
+        async def chat_stream(self, messages, tools, **kwargs):
+            self.requests.append(copy.deepcopy((messages, tools)))
+            if len(self.requests) == 1:
+                yield {"type": "tool_calls", "calls": [{"id": "read", "name": "read_file",
+                       "arguments": json.dumps({"path": str(target) if absolute else "./" + relative})}],
+                       "content": "", "usage": None}
+            else:
+                yield {"type": "done", "content": "done", "usage": None}
+
+    llm = Reader()
+    agent.llm = llm
+    agent.tools.register(ToolDef("read_file", "Read fixture",
+                                  {"type": "object", "properties": {"path": {"type": "string"}}},
+                                  lambda path: (area / path).read_text(encoding="utf-8")))
+    reply(agent, "read the file")
+    first, second = (request[0] for request in llm.requests)
+    assert second[:len(first)] == first
+    assert str(second[len(first):]).count("Matched project rule.") == 1
+    assert "Unrelated rule." not in str(second)
+    assert "Matched project rule." not in str(agent.context.messages)
+
+
 def test_worker_uses_shared_loader_and_restores_frozen_project_guidance(tmp_path, monkeypatch):
     from test_delegate_conversation_resume import Harness, RecordingLLM as WorkerLLM, _load_closed
 
@@ -356,3 +400,167 @@ def test_worker_uses_shared_loader_and_restores_frozen_project_guidance(tmp_path
             await harness.cancel(restarted["process"]["process_id"])
 
     asyncio.run(scenario())
+
+
+def test_worker_applies_a_scoped_rule_once_across_relative_absolute_and_resumed_reads(tmp_path, monkeypatch):
+    from test_delegate_conversation_resume import Harness, RecordingLLM as WorkerLLM
+
+    root = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("ASTRA_PROJECT_TRUST", "trusted")
+    area = root / ".github"
+    area.mkdir()
+    target = area / "Build.yml"
+    target.write_text("fixture", encoding="utf-8")
+    rules = root / ".astra" / "rules"
+    rules.mkdir(parents=True)
+    source = rules / "first.md"
+    source.write_text("---\npaths: [.github/Build.yml]\n---\nWorker scoped contract", encoding="utf-8")
+    (rules / "second.md").write_text("---\npaths: [.github/build.yml]\n---\nOther contract", encoding="utf-8")
+
+    def read(i, name):
+        return {"content": "", "tool_calls": [{"id": f"read-{i}", "name": "read_file",
+                                                "arguments": json.dumps({"path": name})}]}
+
+    async def scenario():
+        done = {"content": "Report", "tool_calls": []}
+        llm = WorkerLLM([read(1, str(target)), read(2, ".github/Build.yml"), done, read(3, str(target)), done])
+        harness = Harness(root, monkeypatch, llm)
+        harness.registry.register(ToolDef("read_file", "Read fixture",
+                                          {"type": "object", "properties": {"path": {"type": "string"}}},
+                                          lambda path: (root / path).read_text(encoding="utf-8"), risk="read"))
+        team, spawned = await harness.spawn(keep_alive=True)
+        agent_id = spawned["agent"]["id"]
+        try:
+            await harness.idle(agent_id, calls=3)
+            first, second, third = llm.requests
+            assert "Worker scoped contract" not in str(first)
+            assert second[:len(first)] == first
+            assert str(second[len(first):]).count("Worker scoped contract") == 1
+            assert str(third).count("Worker scoped contract") == 1
+            assert "Other contract" not in str(third)
+        finally:
+            await harness.cancel(spawned["process"]["process_id"])
+        source.write_text("---\npaths: [.github/Build.yml]\n---\nChanged after restart", encoding="utf-8")
+        restarted = await harness.call("team_restart", team_id=team["id"], agent="worker")
+        try:
+            await harness.idle(agent_id, calls=5)
+            assert str(llm.requests[-1]).count("Worker scoped contract") == 1
+            assert "Changed after restart" not in str(llm.requests[-1])
+        finally:
+            await harness.cancel(restarted["process"]["process_id"])
+
+    asyncio.run(scenario())
+
+
+def test_worker_scoped_rule_only_follows_trusted_local_paths(tmp_path):
+    root = project(tmp_path)
+    (root / "vendor" / ".git").mkdir(parents=True)
+    rules = root / ".agents" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "local.md").write_text("---\npaths: [*.py]\n---\nLocal scoped rule", encoding="utf-8")
+    guidance = ProjectInstructions(root, trusted=True)
+    for path in ("vendor/dependency.py", "../elsewhere.py", "dist/asset.py", "https://example.invalid/read.py"):
+        assert not guidance.discover_tool_call({"path": path})
+    assert not guidance.discover_tool_call("{malformed")
+    assert "Local scoped rule" in guidance.discover_tool_call({"path": "code.py"})
+    assert not guidance.discover_tool_call({"path": "other.py"})
+    untrusted = ProjectInstructions(root, trusted=False, snapshot=guidance.snapshot())
+    assert not untrusted.discover_tool_call({"path": "code.py"})
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_worker_patch_discovers_guidance_only_for_successful_file_tools(tmp_path, monkeypatch, trusted, ending):
+    from agent.runtime.tools.files import register_file_tools
+    from test_delegate_conversation_resume import Harness, RecordingLLM as WorkerLLM
+
+    root = project(tmp_path)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("ASTRA_PROJECT_TRUST", "trusted" if trusted else "")
+    area = root / ".github"
+    area.mkdir()
+    (area / "AGENTS.md").write_text("Regional instructions", encoding="utf-8")
+    (area / "Old.py").write_bytes(b"before" + ending)
+    (area / "Retired.py").write_bytes(b"retired" + ending)
+    rules = root / ".agents" / "rules"
+    rules.mkdir(parents=True)
+    for i, stem in enumerate(("Build", "Old", "Retired", "build")):
+        (rules / f"rule-{i}.md").write_text(
+            f"---\npaths: [.github/{stem}.py]\n---\nRule for {stem}", encoding="utf-8",
+        )
+    patch = ("*** Begin Patch\n*** Add File: .github/Build.py\n+app\n"
+             "*** Update File: .github/Old.py\n@@\n-before\n+after\n"
+             "*** Delete File: .github/Retired.py\n*** End Patch")
+    missing = "*** Begin Patch\n*** Delete File: .github/Build.py\n*** End Patch"
+
+    def call(identity, tool, **args):
+        return {"content": "", "tool_calls": [{"id": identity, "name": tool, "arguments": json.dumps(args)}]}
+
+    async def scenario():
+        llm = WorkerLLM([
+            call("other", "git_status", patch=patch),
+            call("missing", "read_file", path=".github/Build.py"),
+            call("refused", "apply_patch", patch=missing),
+            call("done", "apply_patch", patch=patch),
+            call("reread", "read_file", path=".github/Build.py"),
+            {"content": "Report", "tool_calls": []},
+        ])
+        registry = ToolRegistry()
+        register_file_tools(registry, str(root))
+        registry.register(ToolDef("git_status", "A different tool with a patch field",
+                                  {"type": "object", "properties": {"patch": {"type": "string"}}},
+                                  lambda patch: "unrelated", risk="read"))
+        harness = Harness(root, monkeypatch, llm, registry=registry)
+        _, spawned = await harness.spawn(keep_alive=True, mode="worker")
+        try:
+            await harness.idle(spawned["agent"]["id"], calls=6)
+            assert (area / "Build.py").read_bytes() == b"app\n"
+            assert (area / "Old.py").read_bytes() == b"after" + ending
+            assert not (area / "Retired.py").exists()
+            messages = llm.requests[-1]
+            results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+            assert "unrelated" in results["other"] and "patch_precondition_failed" in results["refused"]
+            for marker in ("Regional instructions", "Rule for Build", "Rule for Old", "Rule for Retired"):
+                assert results["done"].count(marker) == int(trusted)
+                assert str(messages).count(marker) == int(trusted)
+            assert "Rule for build" not in str(messages)
+            for earlier, later in zip(llm.requests, llm.requests[1:]):
+                assert later[:len(earlier)] == earlier
+        finally:
+            await harness.cancel(spawned["process"]["process_id"])
+
+    asyncio.run(scenario())
+
+
+def test_main_agent_patch_uses_the_file_tools_path_spelling(tmp_path, monkeypatch):
+    from agent.runtime.tools.files import register_file_tools
+
+    root = project(tmp_path)
+    area = root / ".github"
+    area.mkdir()
+    (area / "AGENTS.md").write_text("Regional instructions", encoding="utf-8")
+    rules = root / ".agents" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "build.md").write_text("---\npaths: [.github/Build.py]\n---\nBuild instructions", encoding="utf-8")
+    agent, llm, _ = agent_for(root, monkeypatch)
+    register_file_tools(agent.tools, str(root))
+    agent.tools.yolo = True
+
+    async def patch_then_reply(messages, tools, **kwargs):
+        llm.requests.append(copy.deepcopy((messages, tools)))
+        if len(llm.requests) == 1:
+            patch = "*** Begin Patch\n*** Add File: .github\\Build.py\n+app\n*** End Patch"
+            yield {"type": "tool_calls", "calls": [{"id": "patch", "name": "apply_patch",
+                   "arguments": json.dumps({"patch": patch})}], "content": "", "usage": None}
+        else:
+            yield {"type": "done", "content": "done", "usage": None}
+
+    monkeypatch.setattr(llm, "chat_stream", patch_then_reply)
+    reply(agent, "create the fixture")
+    assert (area / "Build.py").read_bytes() == b"app\n"
+    first, second = (request[0] for request in llm.requests)
+    assert second[:len(first)] == first
+    for marker in ("Regional instructions", "Build instructions"):
+        assert str(second[len(first):]).count(marker) == 1
+        assert marker not in str(agent.context.messages)

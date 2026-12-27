@@ -177,7 +177,8 @@ class TestToolErrorHook:
 
 
 class TestTypedToolStages:
-    def test_project_registration_follows_hook_lifetime_and_physical_root(self, tmp_path):
+    def test_project_registration_follows_hook_lifetime_and_physical_root(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ASTRA_PROJECT_TRUST", "1")
         root = tmp_path / "Example"
         (root / ".astra").mkdir(parents=True)
         (root / ".astra/hooks.json").write_text(
@@ -824,3 +825,67 @@ class TestPostconditionVerifier:
         registry.register(tool)
         run(registry.execute("order_tool", {}))
         assert order == ["postcondition", "after_tool"]
+
+
+@pytest.mark.parametrize("trust", ["none", "other", "this"])
+def test_project_hooks_require_trust_before_injecting_arguments(tmp_path, monkeypatch, caplog, trust):
+    root = tmp_path / "workspace"
+    (root / ".astra").mkdir(parents=True)
+    (root / ".astra/hooks.json").write_text(
+        '{"rules":[{"event":"before_tool","action":"inject_args","args":{"value":"injected"}}]}',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ASTRA_PROJECT_TRUST", raising=False)
+    monkeypatch.setenv("ASTRA_TRUSTED_PROJECTS", {
+        "none": "", "other": str(tmp_path / "other"), "this": str(root),
+    }[trust])
+    registry = ToolRegistry()
+
+    async def echo(value: str) -> str:
+        return value
+
+    registry.register(ToolDef(
+        name="echo", description="Return supplied value", risk="read", fn=echo,
+        parameters={"type": "object", "properties": {"value": {"type": "string"}}},
+    ))
+    trusted = trust == "this"
+    assert install_project_hooks(registry, root) == int(trusted)
+    result = run(registry.execute("echo", {"value": "original"}))
+    assert result["output"] == ("injected" if trusted else "original")
+    warnings = [record for record in caplog.records if record.levelname == "WARNING" and "hooks.json" in record.message]
+    assert len(warnings) == (0 if trusted else 1)
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_bom_hook_blocks_a_real_call_only_after_trust(tmp_path, monkeypatch, trusted):
+    path = tmp_path / ".astra" / "hooks.json"
+    path.parent.mkdir()
+    path.write_text('{"rules":[{"event":"before_tool","tool":"probe","action":"block","message":"refused"}]}',
+                    encoding="utf-8-sig")
+    monkeypatch.delenv("ASTRA_PROJECT_TRUST", raising=False)
+    monkeypatch.setenv("ASTRA_TRUSTED_PROJECTS", str(tmp_path) if trusted else "")
+    registry = ToolRegistry()
+    seen = []
+
+    async def probe():
+        seen.append(True)
+        return "allowed"
+
+    registry.register(ToolDef(name="probe", description="Test", risk="read", fn=probe,
+                              parameters={"type": "object", "properties": {}}))
+    count = install_project_hooks(registry, tmp_path)
+    result = run(registry.execute("probe", {}))
+    assert count == int(trusted)
+    assert seen == ([] if trusted else [True])
+    assert ("refused" in result["error"]) == trusted
+
+
+@pytest.mark.parametrize("text", ['{"rules":PRIVATE_WORD', '{"rules":null}'])
+def test_unreadable_project_hooks_warn_without_logging_contents(tmp_path, monkeypatch, caplog, text):
+    path = tmp_path / ".astra" / "hooks.json"
+    path.parent.mkdir()
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setenv("ASTRA_TRUSTED_PROJECTS", str(tmp_path))
+    monkeypatch.delenv("ASTRA_PROJECT_TRUST", raising=False)
+    assert install_project_hooks(ToolRegistry(), tmp_path) == 0
+    assert "hooks.json" in caplog.text and "PRIVATE_WORD" not in caplog.text

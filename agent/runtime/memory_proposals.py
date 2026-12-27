@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import chain
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from agent.channels.approvals import hide_credentials
 
@@ -59,6 +59,7 @@ BATCH_CHARS = 16000
 BACKFILL_DAYS = 3
 AUTO_APPLY_DAYS = 3
 MAX_PROPOSALS = 5
+EVIDENCE_EXCERPTS = 3
 _REVIEW_LIMIT = 80
 _RETIRED_LIMIT = 40
 _RELEVANT_LIMIT = 40
@@ -68,6 +69,7 @@ _USER_CHARS = 4000
 _RELEVANCE_PREFIX_CHARS = 1200
 _ASSISTANT_CHARS = 400
 _THROUGH = "consolidation_through"
+_INITIAL_WINDOW = "consolidation_initial_window"
 _LAST_RUN = "consolidation_last_run"
 _RETRY_AT = "consolidation_retry_at"
 CONSOLIDATION_MODES = ("off", "review", "auto")
@@ -107,6 +109,7 @@ Rules:
 - Write the summary (one line, at most 160 characters) and the content in the language the person used.
 - scope is "project" only for a fact about the project its messages came from, all from the same project. Messages with project "" cannot back a project memory: use "global" only for a fact about the person; otherwise propose nothing.
 - Revise or forget a project memory only with messages from its own project.
+- An existing valid_until is the expiry of the saved fact. On revise, set valid_until to "keep" if the same deadline still applies, "clear" only if the person says it no longer expires, or a new YYYY-MM-DD date through which it holds. If unclear, omit it for human review.
 - When unsure, propose nothing.
 
 Reply with JSON only:
@@ -213,21 +216,29 @@ def _archive_rows(archive: Path, sql: str, params: tuple[Any, ...]) -> list[sqli
         return db.execute(sql, params).fetchall()
 
 
-def _starting_point(archive: Path, now: datetime) -> int:
-    cutoff = (now - timedelta(days=BACKFILL_DAYS)).timestamp()
-    row = _archive_rows(archive, "SELECT coalesce(max(id), 0) AS id FROM messages WHERE timestamp < ?", (cutoff,))
-    return int(row[0]["id"]) if row else 0
+def _initial_window(archive: Path, now: datetime) -> tuple[int, float]:
+    # IDs are insertion order, not chronological order. Only messages already present at
+    # initialization are subject to the three-day cutoff, even across several batches.
+    last = _archive_rows(archive, "SELECT coalesce(max(id), 0) AS id FROM messages", ())[0]["id"]
+    return int(last), (now - timedelta(days=BACKFILL_DAYS)).timestamp()
 
 
-def pending_messages(archive: Path, through: int) -> tuple[list[ArchiveMessage], int, bool]:
-    """One batch of user and assistant messages after ``through``, the user messages waiting, and whether more remain."""
+def pending_messages(
+    archive: Path, through: int, *, initial: tuple[int, float] | None = None,
+) -> tuple[list[ArchiveMessage], int, bool]:
+    """One batch after the cursor, counting only eligible user messages for the idle threshold."""
+    where = "m.id > ?"
+    params: tuple[Any, ...] = (through,)
+    if initial is not None:
+        where += " AND (m.id > ? OR m.timestamp >= ?)"
+        params += initial
     waiting = int(_archive_rows(
-        archive, "SELECT count(*) AS n FROM messages WHERE id > ? AND role = 'user'", (through,))[0]["n"])
+        archive, f"SELECT count(*) AS n FROM messages AS m WHERE {where} AND m.role = 'user'", params)[0]["n"])
     rows = _archive_rows(archive, (
         "SELECT m.id, m.role, m.content, m.timestamp, coalesce(s.source_session_key, m.session_id) AS session, "
         "coalesce(s.workspace_key, '') AS workspace_key FROM messages AS m "
         "LEFT JOIN sessions AS s ON s.id = m.session_id "
-        "WHERE m.id > ? AND m.role IN ('user', 'assistant') ORDER BY m.id LIMIT 400"), (through,))
+        f"WHERE {where} AND m.role IN ('user', 'assistant') ORDER BY m.id LIMIT 400"), params)
     batch, used = [], 0
     for row in rows:
         limit = _USER_CHARS if row["role"] == "user" else _ASSISTANT_CHARS
@@ -250,9 +261,10 @@ def _reviewable(store: MemoryStore, record: MemoryRecord, workspaces: set[str]) 
             and any(store._in_scope(record, workspace) for workspace in workspaces))
 
 
-def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dict[str, MemoryRecord]:
+def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage], *,
+                      now: datetime | None = None) -> dict[str, MemoryRecord]:
     """Give standing memories first claim on the bounded review, then use relevance and recency."""
-    active = store.record_store.list_records(status="active", limit=None)
+    active = store.record_store.list_records(status="active", limit=None, valid_at=now.timestamp() if now else time.time())
     workspaces = {message.workspace_key for message in messages if message.role == "user"}
     records = [record for record in active if _reviewable(store, record, workspaces)]
     records.sort(key=lambda record: (record.metadata.get("origin") == "memory_tool"
@@ -433,6 +445,7 @@ def _saved_memories(memories: dict[str, MemoryRecord], store: MemoryStore, label
         "scope": str(record.metadata.get("scope") or "global"),
         "project": labels.get(str(record.metadata.get("workspace_key") or ""), "")
         if record.metadata.get("scope") == "project" else "", "summary": store.memory_summary(record),
+        **({"valid_until": record.valid_until} if record.valid_until else {}),
         **({"standing": record.metadata["standing"], "confirmed": local_date(record.last_confirmed_at)}
            if record.metadata.get("standing") in STANDING_GROUPS and record.kind != "episode" else {}),
     } for key, record in memories.items()]
@@ -481,6 +494,13 @@ def _proposal_items(reply: str) -> list | None:
     return items if isinstance(items, list) else None
 
 
+def _standing_version(record: MemoryRecord) -> dict[str, str]:
+    # The group may have changed and changed back since the request went out.
+    last = next((e for e in reversed(record.metadata.get("lifecycle_events", []))
+                 if isinstance(e, dict) and e.get("event") == "standing"), {})
+    return {"previous_standing": record.metadata.get("standing") or "", "previous_standing_at": str(last.get("at", ""))}
+
+
 def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted: set[str],
                         now: datetime, *, counts: Counter[str],
                         backfill: bool = False) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
@@ -492,22 +512,20 @@ def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted
         group = item.get("standing")
         if target is None or target.kind == "episode" or group not in (*STANDING_GROUPS, "none"):
             continue
-        previous = target.metadata.get("standing") or "none"
+        version = _standing_version(target)
+        previous = version["previous_standing"] or "none"
         if target.record_id in targeted or previous == group:
             counts["duplicates"] += 1
             continue
         try:
-            if not backfill:
-                last = next((e for e in reversed(target.metadata.get("lifecycle_events", []))
-                             if isinstance(e, dict) and e.get("event") == "standing"), None)
-                if last and instant(str(last.get("at", ""))) > (now - timedelta(days=14)).timestamp():
-                    continue
+            changed = version["previous_standing_at"]
+            if not backfill and changed and instant(changed) > (now - timedelta(days=14)).timestamp():
+                continue
             reason = _clean(item.get("reason"), 300)
         except (TypeError, ValueError, OverflowError):
             continue
         changes.append(({"action": "standing", "memory_id": target.record_id, "standing": group,
-                         "previous": MemoryStore.memory_summary(target), "previous_standing": target.metadata.get("standing") or "",
-                         "reason": reason}, []))
+                         "previous": MemoryStore.memory_summary(target), **version, "reason": reason}, []))
         targeted.add(target.record_id)
         if not backfill and len(changes) == 3:
             break
@@ -529,7 +547,9 @@ def parse_proposals(
     counts["items"] = len(items)
     users = {item.id: item for item in messages if item.role == "user"}
     records = store.record_store.list_records(limit=None)
-    active = [r for r in records if r.status == "active"]
+    current = now or datetime.now(timezone.utc)
+    at = current.timestamp()
+    active = [r for r in records if r.status == "active" and holds_at(r.valid_until, at)]
     retired = _RetiredMemories(records)
     pending = store.record_store.proposals()
     pending_summaries = [
@@ -543,9 +563,15 @@ def parse_proposals(
             break
         try:
             action = str(item.get("action", ""))
-            evidence = [users[int(ref)] for ref in item.get("evidence", []) if int(ref) in users][:3]
-            if action not in {"remember", "revise", "forget"} or not evidence:
+            refs = item.get("evidence")
+            if action not in {"remember", "revise", "forget"} or not isinstance(refs, list) or not refs:
                 continue
+            # Check every source before bounding excerpts. Unknown or non-user IDs cannot
+            # silently vanish and turn an unsupported proposal into an automatic write.
+            if any(not (type(ref) is int or isinstance(ref, str) and ref.isdecimal()) or int(ref) not in users
+                   for ref in refs):
+                continue
+            evidence = [users[key] for key in dict.fromkeys(map(int, refs))]
             payload: dict[str, Any] = {"action": action, "reason": _clean(item.get("reason"), 300)}
             if action == "remember":
                 kind, scope = str(item.get("kind", "")), str(item.get("scope") or "global")
@@ -571,7 +597,9 @@ def parse_proposals(
                     counts["retired"] += 1
                     continue
                 if kind != "episode" and item.get("standing") in STANDING_GROUPS:
-                    payload["standing"] = item["standing"]
+                    # A remember may reuse a matching body even if the proposal has a different
+                    # summary. It had no target ID at dispatch, so retain the request's start time.
+                    payload.update(standing=item["standing"], review_started_at=current.isoformat())
                 pending_summaries.append((scope, workspace, folded))
             else:
                 target = memories.get(str(item.get("memory_id", "")).lstrip("#")[:8])
@@ -588,15 +616,27 @@ def parse_proposals(
                     if not content:
                         continue
                     payload.update(summary=_clean(item.get("summary"), MEMORY_SUMMARY_CHARS), content=content)
+                    if target.valid_until or "valid_until" in item:
+                        payload["previous_expiry"] = target.valid_until
+                        if "valid_until" in item:
+                            expiry = item["valid_until"]
+                            if expiry not in ("keep", "clear") and not (
+                                isinstance(expiry, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", expiry)
+                                and holds_at(expiry, at)
+                            ):
+                                continue
+                            payload["valid_until"] = expiry
                     if target.kind != "episode" and item.get("standing") in (*STANDING_GROUPS, "none"):
-                        payload["standing"] = item["standing"]
+                        payload.update(standing=item["standing"], **_standing_version(target))
                 targeted.add(target.record_id)
         except (TypeError, ValueError):
             continue
+        # Preserve every timestamp for validity dates and automatic acceptance, not just
+        # the first snippets shown in the review UI.
         accepted.append((payload, [{"message_id": ref.id, "session": ref.session, "date": ref.date,
-                                    "at": ref.at.isoformat(),
-                                    "text": ref.text[:200]} for ref in evidence]))
-    return accepted + _standing_proposals(items, memories, targeted, now or datetime.now(timezone.utc), counts=counts)
+                                    "at": ref.at.isoformat(), **({"text": ref.text[:200]} if i < EVIDENCE_EXCERPTS else {})}
+                                   for i, ref in enumerate(evidence)]))
+    return accepted + _standing_proposals(items, memories, targeted, current, counts=counts)
 
 
 # Only the authorized transport hook increments this. A route's preflight
@@ -678,8 +718,15 @@ async def consolidate(
         if not force and retry_at and current.timestamp() < float(retry_at):
             return ConsolidationResult(skipped="waiting to retry the previous memory review")
         raw = store.record_store.meta(_THROUGH)
-        through = int(raw) if raw else await asyncio.to_thread(_starting_point, archive, current)
-        messages, waiting, more = await asyncio.to_thread(pending_messages, archive, through)
+        through = int(raw or 0)
+        window = store.record_store.meta(_INITIAL_WINDOW)
+        initial = None
+        if window:
+            last, cutoff = json.loads(window)
+            initial = (int(last), float(cutoff))
+        elif not raw:
+            initial = await asyncio.to_thread(_initial_window, archive, current)
+        messages, waiting, more = await asyncio.to_thread(pending_messages, archive, through, initial=initial)
         if not messages or (waiting < MIN_USER_MESSAGES and not force):
             counts["below"] = 1
             return ConsolidationResult(skipped=f"{waiting} new messages from you since the last review")
@@ -688,7 +735,7 @@ async def consolidate(
         llm, model = route[0], route[1]
         if llm is None:
             return ConsolidationResult(skipped=model)
-        memories = await asyncio.to_thread(reviewed_memories, store, messages)
+        memories = await asyncio.to_thread(reviewed_memories, store, messages, now=current)
         request = build_request(memories, messages, store)
         def wait_before_retry() -> float:
             finished = now.timestamp() if now else time.time()
@@ -696,11 +743,20 @@ async def consolidate(
             store.record_store.set_meta(_RETRY_AT, str(retry_at))
             return retry_at
 
+        # Freeze the first batch's cutoff before sending. An interrupted review can be
+        # retried much later without losing rows that were eligible on the first attempt.
+        first_attempt = initial is not None and not window
+        if first_attempt:
+            store.record_store.set_meta(_INITIAL_WINDOW, json.dumps(initial))
         try:
             content = await _review_reply(route, request, reasoning, counts, retry=bool(retry_at))
         except Exception:
             wait_before_retry()
             raise
+        finally:
+            if first_attempt and not counts["requests"]:
+                # A rejected preflight or send guard did not start a review.
+                store.record_store.set_meta(_INITIAL_WINDOW, "")
         if isinstance(content, ConsolidationResult):
             return content
         proposals = parse_proposals(content, memories, messages, store, now=current, counts=counts)
@@ -711,12 +767,18 @@ async def consolidate(
                            datetime.fromtimestamp(retry_at - INTERVAL_SECONDS, timezone.utc).isoformat(),
                            datetime.fromtimestamp(retry_at, timezone.utc).isoformat())
             return ConsolidationResult(skipped="the review model's reply could not be read")
-        ids = store.record_store.add_proposals(proposals, model=model)
-        counts["valid"] = len(ids)
-        store.record_store.set_meta(_THROUGH, str(messages[-1].id))
-        store.record_store.set_meta(_LAST_RUN, current.isoformat())
-        if retry_at:
-            store.record_store.set_meta(_RETRY_AT, "")
+        with store.record_store.transaction():
+            ids = store.record_store.add_proposals(proposals, model=model)
+            counts["valid"] = len(ids)
+            through = messages[-1].id
+            if initial is not None and (not more or through >= initial[0]):
+                # Only filtered-out rows can remain below the initial high-water mark.
+                through = max(through, initial[0])
+                store.record_store.set_meta(_INITIAL_WINDOW, "")
+            store.record_store.set_meta(_THROUGH, str(through))
+            store.record_store.set_meta(_LAST_RUN, current.isoformat())
+            if retry_at:
+                store.record_store.set_meta(_RETRY_AT, "")
         return ConsolidationResult([{"id": pid, **payload} for pid, (payload, _) in zip(ids, proposals)], more=more)
     finally:
         owner.release()
@@ -823,8 +885,21 @@ def evidence_dates(action: str, times: list[datetime], *, now: datetime) -> tupl
     return start.isoformat(), latest.isoformat()
 
 
+@dataclass(frozen=True)
+class ProposalDecision:
+    outcome: Literal["applied", "reused", "pending_revision", "stale", "standing_full"]
+    message: str
+    standing_unchanged: bool = False
+
+
 def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Path | None = None,
                     automatic: bool = False) -> str:
+    """Keep the detailed CLI receipt separate from the outcome used by the memory page."""
+    return accept_proposal_result(store, proposal, archive=archive, automatic=automatic).message
+
+
+def accept_proposal_result(store: MemoryStore, proposal: dict[str, Any], *, archive: Path | None = None,
+                           automatic: bool = False) -> ProposalDecision:
     """Apply one pending proposal through the ordinary memory operations."""
     evidence = proposal.get("evidence") or []
     first = evidence[0] if evidence else {}
@@ -842,8 +917,11 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
             dates["previous_valid_until"] = confirmed
     with store.transaction():
         # BEGIN IMMEDIATE keeps this decision exclusive. The result can still be a dismissal.
-        if not store.record_store.proposal_pending(proposal["id"]):
-            return f"P{proposal['id']} was already decided."
+        pending = store.record_store.pending_proposal(proposal["id"])
+        if pending is None:
+            return ProposalDecision("stale", f"P{proposal['id']} was already decided.")
+        if any(pending.get(key) != value for key, value in proposal.items()):
+            return ProposalDecision("stale", f"P{proposal['id']} changed. Review it again before accepting.")
         return _apply_pending(store, proposal, source, dates, automatic)
 
 
@@ -852,23 +930,51 @@ def _propose_revision(store: MemoryStore, proposal: dict[str, Any], saved: Memor
     payload = {k: proposal[k] for k in ("summary", "content", "reason", "standing") if k in proposal}
     previous = _clean(saved.content[:MEMORY_SUMMARY_CHARS], MEMORY_SUMMARY_CHARS)
     payload.update(action="revise", memory_id=saved.record_id, previous=previous)
+    if saved.valid_until:
+        payload["previous_expiry"] = saved.valid_until
     store.record_store.update_pending_proposal(pid, payload)
     return (f"P{pid} was not applied: #{saved.record_id[:8]} has the same summary with different text.\n"
             f"  saved: {saved.content}\n  proposed: {proposal['content']}\n"
             f"P{pid} now proposes this revision. Accept it to replace the saved text, or dismiss it.")
 
 
+def _stale_target(store: MemoryStore, proposal: dict[str, Any], saved: MemoryRecord | None) -> str:
+    """Check the live group under the acceptance transaction, before editing or promoting the target."""
+    if proposal["action"] == "remember":
+        if saved is None or not store._same_body(saved.content, proposal["content"]):
+            return ""  # A different body will require an explicit revision instead.
+        target = saved
+    else:
+        target = store.resolve_record(proposal["memory_id"], active_only=True)
+        if target is None or not holds_at(target.valid_until, time.time()):
+            return proposal["memory_id"]
+        if "previous_expiry" in proposal and proposal["previous_expiry"] != target.valid_until:
+            return target.record_id
+    if "standing" in proposal:
+        version = _standing_version(target)
+        if any(key in proposal and proposal[key] != value for key, value in version.items()):
+            return target.record_id
+        # New remembers and older pending proposals may lack a snapshot of the target group.
+        if "previous_standing_at" not in proposal and (changed := version["previous_standing_at"]):
+            started = proposal.get("review_started_at") or proposal.get("created_at")
+            if started and instant(changed) > instant(started):
+                return target.record_id
+    return ""
+
+
 def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[str, str],
-                   dates: dict[str, str], automatic: bool) -> str:
+                   dates: dict[str, str], automatic: bool) -> ProposalDecision:
     action = proposal["action"]
-    if action != "remember" and store.resolve_record(proposal["memory_id"], active_only=True) is None:
+    reused = standing_unchanged = False
+    workspace = proposal.get("workspace_key", "")
+    saved = (store.matching_saved_memory(proposal["summary"], proposal["content"], proposal["scope"], workspace)
+             if action == "remember" else None)
+    if stale := _stale_target(store, proposal, saved):
         store.record_store.decide_proposal(proposal["id"], "dismissed")
-        return f"P{proposal['id']} was dismissed: #{proposal['memory_id'][:8]} changed after it was proposed."
+        return ProposalDecision("stale", f"P{proposal['id']} was dismissed: #{stale[:8]} changed after it was proposed.")
     if action == "remember":
-        workspace = proposal.get("workspace_key", "")
-        saved = store.matching_saved_memory(proposal["summary"], proposal["content"], proposal["scope"], workspace)
-        if saved is not None and not store._same_text(saved.content, proposal["content"]):
-            return _propose_revision(store, proposal, saved)
+        if saved is not None and not store._same_body(saved.content, proposal["content"]):
+            return ProposalDecision("pending_revision", _propose_revision(store, proposal, saved))
         if saved is None:
             retired = _RetiredMemories(store.record_store.list_records(limit=None))
             old = retired.match(proposal, instant(dates["last_confirmed_at"]))
@@ -880,16 +986,26 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
                 if (latest.status == "active" and holds_at(latest.valid_until, time.time())
                         and _same_scope(latest, proposal)):
                     detail += f", after the message it is based on (now #{latest.record_id[:8]})"
-                return detail + "."
+                return ProposalDecision("stale", detail + ".")
         record, created = store.remember(
             kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
             scope=proposal["scope"], workspace_key=workspace, standing=proposal.get("standing"),
             standing_source="consolidation", **source, **dates)
+        reused = not created
         label = "Saved" if created else "Already saved as"
         result = f"{label} #{record.record_id[:8]}: {store.memory_summary(record)}"
         if proposal.get("standing") and record.metadata.get("standing") != proposal["standing"]:
-            result += _SAVED_WITHOUT_STANDING
+            standing_unchanged = True
     elif action == "revise":
+        expiry = proposal.get("valid_until")
+        if automatic and expiry is None:
+            target = store.resolve_record(proposal["memory_id"], active_only=True)
+            if target is not None and target.valid_until:
+                return ProposalDecision("pending_revision", "Review the existing expiry before applying this revision.")
+        if expiry not in (None, "keep"):
+            if expiry != "clear" and not holds_at(expiry, time.time()):
+                raise ValueError("The proposed memory expiry has passed.")
+            dates["valid_until"] = "" if expiry == "clear" else expiry
         record = store.revise(proposal["memory_id"], content=proposal["content"],
                               summary=proposal.get("summary", ""), **source, **dates)
         result = f"Revised #{proposal['memory_id'][:8]} as #{record.record_id[:8]}: {store.memory_summary(record)}"
@@ -900,20 +1016,22 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
             except StandingSectionFull:
                 pass  # The revision kept its previous group.
             if record.metadata.get("standing") != expected:
-                result += _SAVED_WITHOUT_STANDING
+                standing_unchanged = True
     elif action == "standing":
         try:
             store.set_standing(proposal["memory_id"], None if proposal["standing"] == "none" else proposal["standing"],
                                source="consolidation", reason=proposal.get("reason", ""))
         except StandingSectionFull:
             store.record_store.decide_proposal(proposal["id"], "dismissed")
-            return f"P{proposal['id']} was not applied: the standing section is full."
+            return ProposalDecision("standing_full", f"P{proposal['id']} was not applied: the standing section is full.")
         result = _standing_description(proposal)
     else:
         store.forget_record(proposal["memory_id"])
         result = f"Forgot #{proposal['memory_id'][:8]}: {proposal.get('previous', '')}"
     store.record_store.decide_proposal(proposal["id"], "accepted", automatic=automatic)
-    return result
+    if standing_unchanged:
+        result += _SAVED_WITHOUT_STANDING
+    return ProposalDecision("reused" if reused else "applied", result, standing_unchanged)
 
 
 def _standing_description(proposal: dict[str, Any]) -> str:
@@ -924,6 +1042,18 @@ def _standing_description(proposal: dict[str, Any]) -> str:
 def evidence_date(ref: dict[str, Any]) -> str:
     """Older proposals may have only the calendar date recorded at review time."""
     return local_date(str(ref.get("at") or "")) or str(ref.get("date") or "")
+
+
+def expiry_note(proposal: dict[str, Any]) -> str:
+    if proposal.get("action") != "revise" or "previous_expiry" not in proposal:
+        return ""
+    old = proposal["previous_expiry"] or "不限期"
+    choice = proposal.get("valid_until")
+    if choice is None:
+        return f"未指定新期限，采纳后仍保留原有效期 {old}"
+    if choice == "keep":
+        return f"保留原有效期 {old}"
+    return f"有效期 {old} → " + ("取消到期日" if choice == "clear" else choice)
 
 
 def format_proposals(proposals: list[dict[str, Any]]) -> str:
@@ -943,7 +1073,9 @@ def format_proposals(proposals: list[dict[str, Any]]) -> str:
         latest_date = max(map(evidence_date, evidence), default="")
         date_note = f"（据 {latest_date[5:]} 的消息）" if latest_date else ""
         lines.append(f"P{item['id']} {head}{date_note}")
-        for ref in evidence:
+        if note := expiry_note(item):
+            lines.append(f"   {note}")
+        for ref in evidence[:EVIDENCE_EXCERPTS]:
             lines.append(f"   {evidence_date(ref)} you said: {ref.get('text', '')}")
         if item.get("reason"):
             lines.append(f"   why: {item['reason']}")
@@ -957,7 +1089,10 @@ def _brief(proposal: dict[str, Any]) -> dict[str, Any]:
     if proposal["action"] == "standing":
         return {"id": proposal["id"], "action": "standing", "summary": _standing_description(proposal)}
     text = proposal.get("summary") or proposal.get("content") or proposal.get("previous") or ""
-    return {"id": proposal["id"], "action": proposal["action"], "summary": " ".join(str(text).split())[:80]}
+    brief = " ".join(str(text).split())[:80]
+    if note := expiry_note(proposal):
+        brief += f" · {note}"
+    return {"id": proposal["id"], "action": proposal["action"], "summary": brief}
 
 
 class ConsolidationScheduler:
@@ -1046,6 +1181,10 @@ class ConsolidationScheduler:
         for item in proposed:
             proposal = pending.get(item.get("id"))
             if proposal is None or proposal["action"] not in AUTO_ACTIONS:
+                continue
+            # Another window can turn this remember into a revision under the
+            # same number. That revision still needs its own decision.
+            if any(proposal.get(key) != value for key, value in item.items()):
                 continue
             try:
                 if proposal["action"] != "standing":

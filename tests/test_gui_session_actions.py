@@ -206,3 +206,42 @@ def test_unmanaged_modes_cannot_fall_through_to_work_or_extension_files(data_roo
     result = _cli({"action": action, "name": "样例", "mode": mode})
     assert not result["ok"] and "mode" in result["error"].lower()
     assert _files(data_root) == before
+
+
+@pytest.mark.parametrize("wire", ["stored", "provider", "appshot", "windows", "remote",
+                                 "stored_remote", "stored_inline"])
+def test_desktop_and_cli_export_only_render_image_labels_and_user_text(data_root, monkeypatch, wire):
+    from agent.cli import sessions
+    from agent.core.msg import APPSHOT_UNTRUSTED_PREFIX, ContentBlock, Msg
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", data_root)
+    monkeypatch.setattr(sessions, "SESSION_EXPORT_DIR", data_root.parent / "export")
+    name = "报告.png"
+    path = str(data_root / "private-folder" / name)
+    if wire == "windows":
+        path = r"C:\private-folder\报告.png"
+    expected = "[Image: 报告.png]"
+    if wire == "stored_remote":
+        path, expected = "https://example.org/doc.png?key=private-query", "[Image: doc.png]"
+    if wire == "stored_inline":
+        path, expected = "data:image/png;base64,private-bits", "[Image: attached image]"
+    msg = Msg(content=[ContentBlock.text("请检查"), ContentBlock.local_image(b"example", "image/png", path)])
+    content = msg.to_storage_content() if wire.startswith("stored") else msg.to_chat_content()
+    if wire == "appshot":
+        content = [{"type": "text", "text": "请检查"},
+                   {"type": "text", "text": APPSHOT_UNTRUSTED_PREFIX + "private-details"},
+                   {"type": "appshot_image", "appshot_image": {"media_id": "private-media"}}]
+        expected = "[Appshot UI context]\n[Appshot image]"
+    elif wire == "remote":
+        content = [{"type": "text", "text": "请检查"},
+                   {"type": "image_url", "image_url": {"url": "https://example.org/doc.png?key=private-query"}}]
+        expected = "[Image: doc.png]"
+    store = _store(data_root, "work")
+    store.save({"messages": [{"role": "user", "content": content}]})
+    store.append_subagent_event({"type": "message", "process_id": "child", "content": content})
+    before = _files(data_root)
+    gui = _cli({"action": "export", "name": "样例"})["result"]["markdown"]
+    cli = sessions.export_session_markdown("样例").read_text(encoding="utf-8")
+    assert gui == cli and _files(data_root) == before
+    assert gui.count("请检查\n" + expected) == 2
+    assert all(marker not in gui for marker in ("private-", "data:image", "source_path", "[{'type'"))

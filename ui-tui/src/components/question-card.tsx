@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Box, Text, useInput } from "ink";
+import { Box, useInput } from "ink";
+import { Text } from "../terminal-label.js";
 import TextInput from "ink-text-input";
 import stringWidth from "string-width";
 import { graphemeBoundary } from "../grapheme-editing.js";

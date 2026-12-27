@@ -362,20 +362,11 @@ class ScriptWorkspace:
     def wsl(cls, root: Path, cwd: Path, may_read: Callable[[Path], bool]) -> ScriptWorkspace | None:
         if os.name != "nt" or not cwd.is_relative_to(root):
             return None
-        distro = os.getenv("AGENT_WSL_DISTRO", "").strip()
-        if not distro:
-            # wsl.exe without -d uses the current user's default distribution.
-            # Read only its name. A candidate mount still has to pass samefile.
-            import winreg
+        from agent.sandbox.wsl import wsl_distribution
 
-            try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as key:
-                    guid, _ = winreg.QueryValueEx(key, "DefaultDistribution")
-                    with winreg.OpenKey(key, guid) as distribution:
-                        distro, _ = winreg.QueryValueEx(distribution, "DistributionName")
-            except (OSError, ValueError, TypeError):
-                return None
-        if not isinstance(distro, str) or not re.fullmatch(r"[\w .-]+", distro) or distro in {".", ".."}:
+        # Only its name is read here. A candidate mount still has to pass samefile.
+        distro = wsl_distribution()
+        if distro is None or not re.fullmatch(r"[\w .-]+", distro) or distro in {".", ".."}:
             return None
         share = Path(f"//wsl.localhost/{distro}")
         if root.drive.casefold() in {share.drive.casefold(), Path(f"//wsl$/{distro}").drive.casefold()}:

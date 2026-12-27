@@ -1,11 +1,26 @@
-"""Wait for the backend's final session save before inspecting persisted messages."""
+"""Backend turn persistence and restart fixtures."""
 
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
 
+from agent.runtime.process_identity import journal_owner
 from agent.runtime.task_store import TERMINAL_TASK_STATUSES
+
+
+def simulate_backend_exit(path: Path) -> None:
+    """Give in-process crash fixtures the owner stamp of a process that actually exited."""
+    prior = subprocess.check_output(
+        [sys.executable, "-c", "from agent.runtime.process_identity import journal_owner; print(journal_owner())"],
+        cwd=Path(__file__).resolve().parents[1], text=True, timeout=15,
+    ).rstrip("\r\n")
+    with closing(sqlite3.connect(path)) as db, db:
+        for table in ("task_runs", "team_agents"):
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (table,)).fetchone():
+                db.execute(f"UPDATE {table} SET owner_process=? WHERE owner_process=?", (prior, journal_owner()))
 
 
 def wait_for_completed_task(seen, wait_for, task_id):

@@ -21,6 +21,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -162,7 +163,7 @@ def _is_blank(line: str) -> bool:
 def _fence_close(line: str, fence: str) -> bool:
     body = _strip_newline(line)
     indent = len(body) - len(body.lstrip(" "))
-    stripped = body.strip()
+    stripped = body[indent:].rstrip(" \t")
     return (
         indent <= 3
         and len(stripped) >= len(fence)
@@ -170,7 +171,7 @@ def _fence_close(line: str, fence: str) -> bool:
     )
 
 
-def fenced_lines(lines: list[str]) -> list[bool]:
+def fenced_lines(lines: list[str], *, require_closed: bool = False) -> list[bool]:
     """Mark lines that belong to fenced code blocks, fences included."""
     inside: list[bool] = []
     fence = ""
@@ -181,11 +182,17 @@ def fenced_lines(lines: list[str]) -> list[bool]:
                 fence = ""
             continue
         match = _FENCE_OPEN.match(line)
-        if match:
+        # A backtick fence cannot have a backtick in its info string.
+        # A line starting with an inline code span stays ordinary text.
+        if match and (match.group(1)[0] != "`" or "`" not in line[match.end():]):
             fence = match.group(1)
-            inside.append(True)
-            continue
-        inside.append(False)
+        inside.append(bool(fence))
+    if require_closed and fence:
+        raise DocumentError(
+            "invalid_content",
+            "An unclosed code fence would hide the following sections.",
+            f"Close the block with at least {len(fence)} {fence[0]!r} characters on a separate line.",
+        )
     return inside
 
 
@@ -243,6 +250,12 @@ def _detect_newline(text: str) -> str:
     return "\r\n" if crlf and crlf >= text.count("\n") - crlf else "\n"
 
 
+def _markdown_lines(text: str) -> list[str]:
+    # Only CR, LF and CRLF open a new Markdown line. A Unicode separator
+    # inside prose must not turn the following text into a fence on reload.
+    return list(io.StringIO(text, newline=""))
+
+
 def _line_starts(lines: list[str]) -> list[int]:
     starts: list[int] = []
     offset = 0
@@ -254,7 +267,7 @@ def _line_starts(lines: list[str]) -> list[int]:
 
 def parse_document(text: str) -> Document:
     """Parse Markdown into title, lead, sections and review comments."""
-    lines = text.splitlines(keepends=True)
+    lines = _markdown_lines(text)
     newline = _detect_newline(text)
     fenced = fenced_lines(lines)
     warnings: list[str] = []
@@ -367,7 +380,7 @@ def _parse_comments(lines: list[str], fenced: list[bool], sections: list[Section
         for position in range(match.start(), match.end()):
             if blanked[position] not in "\r\n":
                 blanked[position] = " "
-    blanked_lines = "".join(blanked).splitlines(keepends=True)
+    blanked_lines = _markdown_lines("".join(blanked))
     starts = _line_starts(lines)
     seen: dict[str, int] = {}
     comments: list[Comment] = []
@@ -430,8 +443,8 @@ def _check_body(content: str, level: int, *, lead: bool = False) -> tuple[str | 
     level or above would silently end the section, so it is refused. The lead
     under the title may not contain headings at all.
     """
-    body_lines = content.replace("\r\n", "\n").strip("\n").split("\n") if content.strip() else []
-    fenced = fenced_lines([item + "\n" for item in body_lines])
+    body_lines = content.replace("\r\n", "\n").replace("\r", "\n").strip("\n").split("\n") if content.strip() else []
+    fenced = fenced_lines([item + "\n" for item in body_lines], require_closed=True)
     taken: str | None = None
     for index, line in enumerate(body_lines):
         if fenced[index]:
@@ -665,15 +678,15 @@ def remove_comment(document: Document, comment_id: str) -> list[str]:
     line_start = starts[first]
     line_end = starts[last] + len(document.lines[last])
     if not text[line_start:comment.start].strip() and not text[comment.end:line_end].strip():
-        head = text[:line_start].splitlines(keepends=True)
-        tail = text[line_end:].splitlines(keepends=True)
+        head = _markdown_lines(text[:line_start])
+        tail = _markdown_lines(text[line_end:])
         if head and tail and _is_blank(head[-1]) and _is_blank(tail[0]):
             tail = tail[1:]
         return _finish(head + tail, document.newline)
     left = text[:comment.start].rstrip(" \t")
     right = text[comment.end:].lstrip(" \t")
     gap = " " if left and not _ends_with_newline(left) and right and not right.startswith(("\n", "\r")) else ""
-    return _finish((left + gap + right).splitlines(keepends=True), document.newline)
+    return _finish(_markdown_lines(left + gap + right), document.newline)
 
 
 def section_view(section: Section) -> dict[str, Any]:
@@ -971,11 +984,18 @@ def register_document_tools(
                 document, heading, content=content, intent=intent, level=level or None,
                 after=after or None, before=before or None, section_id=section_id or None,
             )
+            # An existing file can already end inside a code fence. Confirm
+            # the new heading is visible before publishing any bytes.
+            updated = parse_document("".join(lines))
+            added = next((item for item in updated.sections if item.id == new_id), None)
+            if added is None:
+                raise DocumentError(
+                    "invalid_content", "The new section would be hidden inside an existing code fence.",
+                    "Close the open block in the document before appending a section.",
+                )
             new_sha, checkpoint_id = commit(
                 target, lines, expected_sha256=sha256, operation="doc_add_section", task_id=_task_id,
             )
-            updated = parse_document("".join(lines))
-            added = updated.section(new_id)
             result: dict[str, Any] = {
                 "path": str(target),
                 "sha256": new_sha,
@@ -1445,7 +1465,17 @@ def register_document_tools(
                 candidate = Path(cleaned).expanduser()
                 if not candidate.is_absolute():
                     candidate = source.parent / candidate
-                return access.resolve(str(candidate), write=False)
+                # An approval to export the Markdown document is not a grant
+                # for every location it names. Check spelling before any I/O,
+                # then recheck the physical target through the file policy.
+                requested = access._requested_candidate(str(candidate))
+                if not any(not root.requires_approval and access._contains(root.path, requested)
+                           for root in access._effective_roots()):
+                    raise PermissionError("Image requires separate read approval")
+                target = access.resolve(str(candidate), write=False)
+                if access.permission_request(str(target), write=False, operation="Read document image"):
+                    raise PermissionError("Image requires separate read approval")
+                return target
 
             pending = capture(target, "doc_export", _task_id)
             try:

@@ -199,7 +199,7 @@ def recheck_trees(keys):
     verify_trees(_manifest()["trees"], keys)
 
 
-def _verify_mounts(roots, writable, rows, *, native):
+def _verify_mounts(roots, writable, rows, *, native, readonly_git=False):
     # The Native launcher starts from --clearenv and verifies its bound
     # descriptors before the worker starts. Never accept pins from the tool
     # request, and never promote these ancestors to approved path or Git roots.
@@ -208,6 +208,11 @@ def _verify_mounts(roots, writable, rows, *, native):
         exact = [flags for p, flags in rows if p == claimed]
         if len(exact) != 1 or ("rw" in exact[0]) != writable:
             raise RuntimeError("Guest mount point or access mode differs from approval")
+    # A writable Docker workspace can have exactly one host-declared
+    # read-only Git overlay. It is never an extra approved workspace.
+    if readonly_git and (native or not writable or len(roots) != 1):
+        raise RuntimeError("Unexpected Git mount declaration")
+    metadata = roots[0] / ".git" if readonly_git else None
     parents = []
     seen = set()
     for path, flags in rows:
@@ -216,6 +221,8 @@ def _verify_mounts(roots, writable, rows, *, native):
         if path in seen:
             raise RuntimeError("Nested mounts differ from the verified layout")
         seen.add(path)
+        if path == metadata and "ro" in flags and "rw" not in flags:
+            continue
         if native and "ro" in flags:
             continue
         if not expected or not writable or "rw" not in flags:
@@ -224,6 +231,8 @@ def _verify_mounts(roots, writable, rows, *, native):
         if not stat.S_ISDIR(info.st_mode) or path.resolve(strict=True) != path:
             raise RuntimeError("Native parent mount changed")
         parents.append((str(path), info.st_dev, info.st_ino))
+    if metadata is not None and metadata not in seen:
+        raise RuntimeError("Missing read-only Git metadata mount")
     if expected is not None and hashlib.sha256(json.dumps(sorted(parents)).encode()).hexdigest() != expected:
         raise RuntimeError("Native parent mounts differ from the verified layout")
 
@@ -244,7 +253,7 @@ def prepare_mount(spec, directory, pins, *, native=False):
             for line in stream
             if (parts := line.split())
         ]
-    _verify_mounts(roots, spec["writable"], rows, native=native)
+    _verify_mounts(roots, spec["writable"], rows, native=native, readonly_git=spec.get("readonly_git") is True)
     for raw, (expected, recursive) in spec["paths"].items():
         dest = Path(raw).resolve()
         if expected is not None:

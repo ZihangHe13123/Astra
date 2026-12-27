@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterator
 
 from agent.runtime.instance_lock import InstanceLock
-from agent.runtime.jobs.calendar import calendar_schedule, next_slot
+from agent.runtime.jobs.calendar import calendar_schedule, next_slot, quiet_hours, quiet_until
 from agent.runtime.jobs.followup_work import create_work, remove_work
 from agent.runtime.jobs.monitor import source_settings, updated_source
 from agent.runtime.jobs import attachments as files
@@ -26,7 +26,8 @@ from agent.runtime.sqlite_wal import enable_wal
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 15
+ONE_SHOT_GRACE = 300
+SCHEMA_VERSION = 18
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file", "webhook"})
@@ -38,10 +39,36 @@ DEFAULT_TARGETS = ("desktop",)
 # Every result is also written into the personal thread, the conversation the desktop's background host
 # keeps (specs/personal-thread.md). It is queued like a push but chosen by no job.
 THREAD_TARGET = "thread"
+_FOLLOWUP_WRITING = "delivering followup"
+
+
+def _default_grace(interval_seconds: float, calendar: dict | None) -> float:
+    if calendar:
+        return 3600
+    return min(interval_seconds / 2, 3600) if interval_seconds else ONE_SHOT_GRACE
+
+
+def always_catch_up(spec: dict, interval_seconds: float, grace_seconds: float) -> bool:
+    """Legacy one-time reminders with the default window also catch up indefinitely."""
+    return (spec["kind"] == "reminder" and not (interval_seconds or spec.get("calendar") or spec.get("trigger"))
+            and not spec.get("grace_explicit") and grace_seconds == ONE_SHOT_GRACE)
 
 
 def personal_result(spec: dict) -> bool:
     return spec.get("kind") == "followup" and bool(spec.get("check") or spec.get("assistance"))
+
+
+def _quiet_release(window: dict | None, run: sqlite3.Row, queued: float) -> float | None:
+    # The host may have slept between completion and queuing, or between
+    # queuing and delivery. Only the first quiet period affects the clock.
+    try:
+        finished = run["finished_at"]
+        ready = finished if finished is not None and run["created_at"] <= finished <= queued else queued
+        return quiet_until(window, ready)
+    except (OSError, OverflowError, TypeError, ValueError):
+        # One malformed legacy timestamp must not prevent the queue from opening.
+        logger.warning("Invalid delivery time. Keeping the original expiration.")
+        return None
 
 
 # Exists while a job may still run or a result still waits to be pushed: the desktop starts
@@ -318,6 +345,34 @@ class JobStore:
                     for column in ("opening", "opening_context"):
                         if column not in columns:
                             db.execute(f"ALTER TABLE assistance ADD COLUMN {column} TEXT")
+                if current < 16:
+                    from agent.runtime.followups.store import FollowupStore
+                    FollowupStore.mask_saved(db)
+                    if "closed" not in {r["name"] for r in db.execute("PRAGMA table_info(assistance_suggestions)")}:
+                        db.execute("ALTER TABLE assistance_suggestions ADD COLUMN closed TEXT NOT NULL DEFAULT ''")
+                if current < 17:
+                    db.execute("""CREATE TABLE IF NOT EXISTS waiting_checks (
+                        job_id TEXT PRIMARY KEY REFERENCES jobs(id), scheduled_at REAL NOT NULL)""")
+                if current < 18:
+                    if "quiet_end" not in {r["name"] for r in db.execute("PRAGMA table_info(pushes)")}:
+                        db.execute("ALTER TABLE pushes ADD COLUMN quiet_end REAL")
+                    db.execute("UPDATE pushes SET quiet_end=next_try WHERE state='pending' "
+                               "AND detail='quiet hours' AND quiet_end IS NULL")
+                    # A v17 host that slept before its first delivery has no
+                    # reason yet. Reconstruct it using the available preferences.
+                    untried = db.execute("""
+                        SELECT DISTINCT p.run_id,p.next_try,coalesce(s.promoted_at,r.created_at) AS created_at,
+                               coalesce(s.promoted_at,r.finished_at) AS finished_at
+                        FROM pushes p JOIN runs r ON r.id=p.run_id
+                        LEFT JOIN assistance_suggestions s ON s.run_id=p.run_id
+                        WHERE p.state='pending' AND p.attempts=0 AND p.detail='' AND p.quiet_end IS NULL
+                    """).fetchall()
+                    if untried and (window := quiet_hours(self.home)):
+                        for row in untried:
+                            release = _quiet_release(window, row, row["next_try"])
+                            if release is not None:
+                                db.execute("UPDATE pushes SET quiet_end=? WHERE run_id=? AND state='pending' "
+                                           "AND attempts=0 AND detail='' AND quiet_end IS NULL", (release, row["run_id"]))
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -389,7 +444,7 @@ class JobStore:
             workdir: Path, next_at: float | None = None, interval_seconds: float = 0,
             calendar: dict | None = None, trigger: dict | None = None, notify: str = "always",
             targets: list[str] | tuple[str, ...] = DEFAULT_TARGETS, attachments: list[str] | None = None,
-            grace_seconds: float = 300, kind: str = "check", model: str = "",
+            grace_seconds: float | None = None, kind: str = "check", model: str = "",
             web: bool = False, mail: bool = False, read_calendar: bool = False, idle_seconds: float = 120,
             timeout_seconds: float | None = None, max_iterations: int | None = None, series: str = "",
             monitor_url: str = "", monitor_pointer: str = "", now: float | None = None) -> dict:
@@ -410,7 +465,8 @@ class JobStore:
         if notify not in NOTIFY_POLICIES:
             raise ValueError("Notify must be 'always' or 'on_change'.")
         targets = _targets(targets)
-        finite(grace_seconds, 1, 86400, "Catch-up grace")
+        grace = (_default_grace(interval_seconds, calendar) if grace_seconds is None
+                 else finite(grace_seconds, 1, 86400, "Catch-up grace"))
         finite(idle_seconds, 1, 3600, "Idle budget")
         finite(timeout_seconds, idle_seconds, 86400, "Hard budget")
         if type(max_iterations) is not int or not 1 <= max_iterations <= 50:
@@ -432,7 +488,7 @@ class JobStore:
                 "workdir": str(directory), "kind": kind, "model": model, "web": web,
                 "idle_seconds": idle_seconds, "timeout_seconds": timeout_seconds,
                 "max_iterations": max_iterations, "notify": notify, "targets": targets, "mail": mail,
-                "read_calendar": read_calendar}
+                "read_calendar": read_calendar, "grace_explicit": grace_seconds is not None}
         if selected := files.selected_files(attachments, targets):
             spec["attachments"] = selected
         if monitor:
@@ -445,7 +501,7 @@ class JobStore:
         if series:
             spec["series"] = series
         with self.transaction() as db:
-            identity = self._insert_job(db, spec, next_at, interval_seconds, grace_seconds, now)
+            identity = self._insert_job(db, spec, next_at, interval_seconds, grace, now)
             if trigger and trigger["type"] == "webhook":
                 db.execute("INSERT INTO webhook_keys VALUES (?,?)", (identity, secrets.token_hex(32)))
         self._sync_active()
@@ -474,12 +530,25 @@ class JobStore:
                 "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
         return self._insert_followup(db, spec, now)
 
-    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
+    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool,
+                           model: str = "") -> str:
+        """``model`` is the authorized executor, or "" for the main model as it is when the check runs."""
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
                 "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
-                "model": "", **FOLLOWUP_RESEARCH_LIMITS, "web": True, "targets": ["desktop"]}
+                "model": model, **FOLLOWUP_RESEARCH_LIMITS, "web": True, "targets": ["desktop"]}
         return self._insert_followup(db, spec, now)
+
+    def add_followup_notice(self, db: JobConnection, identity: str, name: str, text: str, now: float) -> str:
+        """Tell the person once, in the personal conversation, about an item that no model looked at."""
+        spec = {"kind": "followup", "followup_id": identity, "check": True, "notice": True, "name": name,
+                "prompt": name, "original_request": name, "model": "", "targets": ["desktop"]}
+        job, run = self._insert_job(db, spec, now, 0, 3600, now), uuid.uuid4().hex
+        db.execute("UPDATE jobs SET state='completed' WHERE id=?", (job,))
+        db.execute("""INSERT INTO runs(id,job_id,scheduled_at,created_at,finished_at,state,spec,output)
+                      VALUES (?,?,?,?,?,'completed',?,?)""", (run, job, now, now, now, json.dumps(spec), text))
+        db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (run,))
+        return run
 
     def add_assistance(self, db: JobConnection, identity: str, now: float) -> str:
         spec = {"kind": "followup", "followup_id": identity, "assistance": True, "name": "主动帮助",
@@ -487,10 +556,41 @@ class JobStore:
                 **FOLLOWUP_RESEARCH_LIMITS, "web": False, "targets": ["desktop"]}
         return self._insert_followup(db, spec, now)
 
-    def followup_closed(self, identity: str, run_id: str) -> bool:
+    def followup_blocker(self, push: dict) -> str:
+        """Recheck each target at delivery, including retries of a busy thread."""
+        spec = push["spec"]
         with self.connect() as db:
-            row = db.execute("SELECT state,closed_run FROM followups WHERE id=?", (identity,)).fetchone()
-        return row is None or (row["state"] == "closed" and row["closed_run"] != run_id)
+            row = db.execute("SELECT state,closed_run,job_id FROM followups WHERE id=?",
+                             (spec["followup_id"],)).fetchone()
+        if row is None or (row["state"] == "closed" and row["closed_run"] != push["run_id"]):
+            return "followup closed"
+        # A new reminder plan clears job_id atomically, then receives a fresh
+        # one-shot when due. Research reports can span several checks instead.
+        if not personal_result(spec) and row["job_id"] != push["job_id"]:
+            return "followup rescheduled"
+        return ""
+
+    @staticmethod
+    def revoke_reminder(db: sqlite3.Connection, identity: str, now: float) -> None:
+        """Retire the old one-shot's unstarted deliveries in the same transaction as replanning."""
+        db.execute("""UPDATE pushes SET state='failed', detail='followup rescheduled', updated_at=?
+                      WHERE state='pending' AND detail!=? AND run_id IN (
+                          SELECT r.id FROM runs r JOIN followups f ON f.job_id=r.job_id
+                          WHERE f.id=? AND f.kind!='followup' AND f.state!='closed')""",
+                   (now, _FOLLOWUP_WRITING, identity))
+
+    def begin_reminder_push(self, push: dict, now: float) -> bool:
+        """Order the start of this target's write against a concurrent change of plan.
+
+        A write already handed off must keep its real outcome. A busy thread
+        returns to pending through mark_push and rechecks the plan on retry.
+        """
+        with self.transaction() as db:
+            return db.execute("""UPDATE pushes SET detail=?, updated_at=?
+                                WHERE run_id=? AND target=? AND state='pending' AND EXISTS (
+                                    SELECT 1 FROM followups WHERE id=? AND job_id=? AND state!='closed')""",
+                              (_FOLLOWUP_WRITING, now, push["run_id"], push["target"],
+                               push["spec"]["followup_id"], push["job_id"])).rowcount == 1
 
     @staticmethod
     def _schedule(calendar: dict | None, interval_seconds: float, next_at: float | None,
@@ -544,18 +644,25 @@ class JobStore:
             if row["state"] == "removed" or (state != "removed" and row["state"] == "completed"):
                 raise ValueError("A removed or completed one-shot cannot be resumed; create a new job.")
             next_at = row["next_at"]
-            calendar = json.loads(row["spec"]).get("calendar")
+            spec = json.loads(row["spec"])
+            calendar = spec.get("calendar")
+            if (row["state"] == "paused" and state == "enabled"
+                    and (spec.get("trigger") or {}).get("type") in {"file", "mail"}):
+                # As on creation, the next successful scan sets the baseline.
+                # Events accepted before the pause keep their place in the queue.
+                db.execute("DELETE FROM trigger_cursors WHERE job_id=?", (identity,))
             if state == "enabled" and next_at < now and (row["interval_seconds"] or calendar):
                 # Slots that passed while paused were declined, not missed.
                 next_at = self._slots(next_at, row["interval_seconds"], calendar, now)[2]
             db.execute("UPDATE jobs SET state=?,paused_reason='',next_at=?,active_since=? WHERE id=?",
                        (state, next_at, now if state == "enabled" else row["active_since"], identity))
+            if state != "enabled":
+                db.execute("DELETE FROM waiting_checks WHERE job_id=?", (identity,))
             if state == "removed":
                 db.execute("""UPDATE job_attachments SET state='failed',detail='Job removed',data=NULL WHERE state='ready'
                     AND run_id IN (SELECT id FROM runs WHERE job_id=?)""", (identity,))
                 db.execute("DELETE FROM webhook_keys WHERE job_id=?", (identity,))
-                db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL "
-                           "AND json_extract(payload,'$.type')='webhook'", (identity,))
+                db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL", (identity,))
         self._sync_active()
         return self.job(identity)
 
@@ -646,7 +753,10 @@ class JobStore:
                 spec["max_iterations"] = max_iterations
             if timeout_seconds is not None:
                 spec["timeout_seconds"] = finite(timeout_seconds, spec["idle_seconds"], 86400, "Hard budget")
-            grace = row["grace_seconds"] if grace_seconds is None else finite(grace_seconds, 1, 86400, "Catch-up grace")
+            grace = row["grace_seconds"]
+            if grace_seconds is not None:
+                grace = finite(grace_seconds, 1, 86400, "Catch-up grace")
+                spec["grace_explicit"] = True
             if series is not None:
                 if _series(series) and spec["kind"] == "reminder":
                     raise ValueError("A reminder does not read earlier results, so it has no series.")
@@ -658,10 +768,18 @@ class JobStore:
             interval, next_at = row["interval_seconds"], row["next_at"]
             if spec.get("trigger") and (interval_seconds or calendar is not None or at is not None):
                 raise ValueError("This job starts on an event; add a new job for a schedule.")
-            if interval_seconds is not None or calendar is not None or at is not None:
+            reschedule = interval_seconds is not None or calendar is not None or at is not None
+            if reschedule or grace_seconds is not None:
+                db.execute("DELETE FROM waiting_checks WHERE job_id=?", (identity,))
+            if reschedule:
+                # Older clients stored only the effective number. Preserve custom
+                # windows and treat an exact match to the old default as implicit.
+                spec.setdefault("grace_explicit", grace != _default_grace(interval, spec.get("calendar")))
                 interval = interval_seconds or 0
                 first = at if at is not None else None if calendar else now + interval if interval else None
                 found, next_at = self._schedule(calendar, interval, first, now)
+                if not spec["grace_explicit"]:
+                    grace = _default_grace(interval, found)
                 spec.pop("calendar", None)
                 if found:
                     spec["calendar"] = found
@@ -741,7 +859,7 @@ class JobStore:
 
     def claim_due(self, *, now: float | None = None, manual_job: str = "",
                   reminders_only: bool = False, last_interaction: float | None = None,
-                  over_budget: bool = False) -> dict | None:
+                  over_budget: bool = False, track_waiting: bool = False) -> dict | None:
         """The next run to execute. ``over_budget``: checks that come due are recorded as skipped (not pushed);
         reminders and runs the person asked for still run."""
         if manual_job:
@@ -760,11 +878,24 @@ class JobStore:
             else:
                 identity = (self._claim_requested(db, now, reminders_only, over_budget)
                             or self._claim_scheduled(db, now, reminders_only, last_interaction, over_budget))
+            if track_waiting and not over_budget and (identity or reminders_only):
+                # A serialized worker can outlast another check's entire grace
+                # period. Remember that its slot was seen on time, even across
+                # the tick limit or restart. It has no execution owner yet.
+                db.execute("""INSERT OR IGNORE INTO waiting_checks(job_id,scheduled_at)
+                    SELECT id,next_at FROM jobs WHERE state='enabled' AND next_at<=? AND next_at+grace_seconds>=?
+                    AND interval_seconds=0 AND json_extract(spec,'$.kind')='check'
+                    AND json_extract(spec,'$.calendar') IS NULL AND json_extract(spec,'$.trigger') IS NULL""",
+                           (now, now))
         self._sync_active()
         return self.run(identity) if identity else None
 
     def _claim_requested(self, db: sqlite3.Connection, now: float, reminders_only: bool,
                          over_budget: bool = False) -> str:
+        # Older removals left file and mail events waiting forever. Keep the
+        # evidence for claimed runs and the queue for jobs that can resume.
+        db.execute("DELETE FROM trigger_events WHERE run_id IS NULL AND EXISTS "
+                   "(SELECT 1 FROM jobs WHERE jobs.id=trigger_events.job_id AND jobs.state='removed')")
         for job in db.execute("SELECT * FROM jobs WHERE run_requested_at IS NOT NULL AND state!='removed' "
                               "AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.job_id=jobs.id "
                               "AND runs.state IN ('claimed','running')) ORDER BY run_requested_at,id").fetchall():
@@ -835,11 +966,15 @@ class JobStore:
         self._sync_active()
         return "queued"
 
-    def fire(self, job_id: str, events: list[dict], cursor: str, *, now: float | None = None) -> int:
+    def fire(self, job_id: str, events: list[dict], cursor: str, *, now: float | None = None,
+             active_since: float | None = None) -> int:
         """Queue one run per event and move the trigger's cursor past them, in one transaction."""
         now = time.time() if now is None else now
         with self.transaction() as db:
-            if db.execute("SELECT 1 FROM jobs WHERE id=? AND state='enabled'", (job_id,)).fetchone() is None:
+            # A slow scan may cross both pause and resume. Its snapshot must
+            # neither enqueue declined events nor reinstate the old baseline.
+            row = db.execute("SELECT active_since FROM jobs WHERE id=? AND state='enabled'", (job_id,)).fetchone()
+            if row is None or (active_since is not None and row["active_since"] != active_since):
                 return 0
             for event in events:
                 db.execute("INSERT INTO trigger_events (job_id,payload,created_at) VALUES (?,?,?)",
@@ -891,7 +1026,10 @@ class JobStore:
                     "Paused because nobody talked to Astra for 7 days. Resume the job to continue."))
                 continue
             older, latest, following = self._slots(job["next_at"], period, calendar, now)
-            eligible = now - latest <= job["grace_seconds"]
+            grace = job["grace_seconds"]
+            waited = (following is None and spec["kind"] == "check" and db.execute(
+                "DELETE FROM waiting_checks WHERE job_id=? AND scheduled_at=?", (job["id"], latest)).rowcount == 1)
+            eligible = waited or now - latest <= grace or always_catch_up(spec, period, grace)
             missed = older if eligible else older + 1
             if missed:
                 self._insert_run(db, job, job["next_at"], now, skipped=missed)
@@ -1020,6 +1158,7 @@ class JobStore:
         with self.transaction() as db:
             pending = db.execute("SELECT runs.* FROM deliveries JOIN runs ON runs.id=deliveries.run_id "
                                  "WHERE deliveries.state='pending'").fetchall()
+            window = quiet_hours(self.home) if pending else None
             for run in pending:
                 spec = json.loads(run["spec"])
                 if spec.get("assistance"):
@@ -1036,9 +1175,10 @@ class JobStore:
                 if not publish or (spec["kind"] == "followup" and run["state"] != "completed"):
                     continue
                 targets = (THREAD_TARGET, "desktop") if personal_result(spec) else (*spec.get("targets", PUSH_TARGETS), THREAD_TARGET)
+                release = _quiet_release(window, run, now)
                 for target in targets:
-                    db.execute("INSERT OR IGNORE INTO pushes (run_id,target,state,next_try,updated_at) "
-                               "VALUES (?,?,'pending',?,?)", (run["id"], target, now, now))
+                    db.execute("INSERT OR IGNORE INTO pushes (run_id,target,state,next_try,updated_at,quiet_end) "
+                               "VALUES (?,?,'pending',?,?,?)", (run["id"], target, now, now, release))
         if pending:
             self._sync_active()
         return len(pending)
@@ -1047,8 +1187,10 @@ class JobStore:
         """Pushes whose time has come, with the run and job they report."""
         with self.connect() as db:
             return [self.record(row) for row in db.execute(
-                "SELECT pushes.run_id,pushes.target,pushes.attempts,runs.job_id,runs.state AS run_state,runs.output,"
-                "runs.detail,runs.spec,coalesce(s.promoted_at,runs.created_at) AS created_at,runs.finished_at,"
+                "SELECT pushes.run_id,pushes.target,pushes.attempts,pushes.quiet_end,runs.job_id,"
+                "runs.state AS run_state,runs.output,"
+                "runs.detail,runs.spec,runs.scheduled_at,coalesce(s.promoted_at,runs.created_at) AS created_at,"
+                "runs.finished_at,"
                 "jobs.state AS job_state,jobs.paused_reason "
                 "FROM pushes JOIN runs ON runs.id=pushes.run_id JOIN jobs ON jobs.id=runs.job_id "
                 "LEFT JOIN assistance_suggestions s ON s.run_id=runs.id "
@@ -1112,6 +1254,13 @@ class JobStore:
                 WHERE run_id=? AND position=? AND state=?""",
                 (state, detail[:300], time.time() if state == "sent" else None, state, run_id, position, previous)).rowcount == 1
 
+    def defer_push(self, run_id: str, target: str, until: float, now: float) -> None:
+        """Remember the first release time separately from retries, without consuming an attempt."""
+        with self.transaction() as db:
+            db.execute("UPDATE pushes SET quiet_end=COALESCE(quiet_end,?),next_try=?,updated_at=?,"
+                       "detail='quiet hours' WHERE run_id=? AND target=? AND state='pending'",
+                       (until, until, now, run_id, target))
+
     def mark_push(self, run_id: str, target: str, state: str, *, detail: str = "",
                   next_try: float | None = None, attempted: bool = True, now: float | None = None) -> None:
         """Record a push's outcome: sent, failed for good, or pending again until ``next_try``."""
@@ -1134,21 +1283,29 @@ class JobStore:
 
     def _sync_active(self) -> None:
         """Keep the marker that asks the desktop for a background host in step with the database."""
-        with self.connect() as db:
-            active = db.execute(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='enabled' OR (state!='removed' AND run_requested_at "
-                "IS NOT NULL)) OR EXISTS(SELECT 1 FROM runs WHERE state IN ('claimed','running')) OR "
-                "EXISTS(SELECT 1 FROM pushes WHERE state='pending') OR "
-                "EXISTS(SELECT 1 FROM deliveries WHERE state='pending') OR "
-                "EXISTS(SELECT 1 FROM trigger_events WHERE run_id IS NULL)").fetchone()[0]
         marker = self.root / ACTIVE_MARKER
-        try:
-            if active:
-                marker.touch(exist_ok=True)
-            else:
-                marker.unlink(missing_ok=True)
-        except OSError:
-            pass
+        written = None
+        with self.connect() as db:
+            while True:
+                # Only enabled jobs can claim queued triggers. Paused queues wait
+                # for resume, which syncs the marker again.
+                active = db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='enabled' OR (state!='removed' AND run_requested_at "
+                    "IS NOT NULL)) OR EXISTS(SELECT 1 FROM runs WHERE state IN ('claimed','running')) OR "
+                    "EXISTS(SELECT 1 FROM pushes WHERE state='pending') OR "
+                    "EXISTS(SELECT 1 FROM deliveries WHERE state='pending')").fetchone()[0]
+                if active == written:
+                    return
+                try:
+                    if active:
+                        marker.touch(exist_ok=True)
+                    else:
+                        marker.unlink(missing_ok=True)
+                except OSError:
+                    return
+                # A concurrent removal can commit and remove the marker between
+                # our SELECT and touch. Recheck without holding a writer lock.
+                written = active
 
     def inbox(self, *, limit: int = 50, include_internal: bool = True) -> list[dict]:
         with self.connect() as db:

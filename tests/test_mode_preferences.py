@@ -116,10 +116,24 @@ def test_failed_provider_switch_does_not_save_new_preference(monkeypatch, tmp_pa
     path = _settings(monkeypatch, tmp_path, {"reasoning_effort": "high"})
     def fail(*args, **kwargs):
         raise RuntimeError("provider unavailable")
-    llm = SimpleNamespace(config=LLMConfig(), switch_model=fail)
+    llm = SimpleNamespace(config=LLMConfig(), provider=None, switch_model=fail)
     with pytest.raises(RuntimeError):
         set_reasoning_effort(llm, "low")
     assert json.loads(path.read_text()) == {"reasoning_effort": "high"}
+
+
+def test_an_effort_that_cannot_be_saved_is_not_applied(monkeypatch, tmp_path, capsys):
+    from agent.cli.main import handle_slash
+    path = _settings(monkeypatch, tmp_path, {})
+    path.write_text("{broken", encoding="utf-8")
+    llm = _client()
+    before = llm.config, llm.provider
+    with pytest.raises(OSError):
+        set_reasoning_effort(llm, "low")
+    assert (llm.config, llm.provider) == before
+    asyncio.run(handle_slash("/effort low", SimpleNamespace(llm=llm)))
+    assert "nothing changed" in capsys.readouterr().out
+    assert (llm.config, llm.provider) == before and path.read_text(encoding="utf-8") == "{broken"
 
 
 def test_classic_cli_reports_and_sets_effort_without_budget_controls(monkeypatch, tmp_path, capsys):

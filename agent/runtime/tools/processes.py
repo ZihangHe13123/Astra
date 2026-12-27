@@ -17,7 +17,8 @@ from typing import Any, Callable, Coroutine
 
 from ..supervisor_launch import launch_input
 from ..metrics import runtime_metrics
-from ..process_env import direct_python_executable, hidden_process_creationflags, pid_alive
+from ..workspace_artifacts import ignore_runtime_files
+from ..process_env import direct_python_executable, hidden_process_creationflags, inherited_environment, pid_alive
 
 
 OutputCallback = Callable[[str, str], None]
@@ -84,7 +85,8 @@ class ProcessManager:
         recover: bool = True,
     ):
         self.max_processes = max(1, max_processes)
-        self.artifact_dir = Path(artifact_dir).expanduser().resolve()
+        self._configured_dir = Path(artifact_dir).expanduser().absolute()
+        self.artifact_dir = self._configured_dir.resolve()
         self.task_store = task_store
         self.on_event = on_event
         # Set by a host that tells its agent when a run it started ends: the sentence
@@ -377,6 +379,14 @@ class ProcessManager:
             self._emit(process, "process_output", task_event=not process.output_event_recorded)
             process.output_event_recorded = True
 
+    def _prepare_start(self, directory: Path | None) -> None:
+        # Import and recovery also run in the installed updater's sealed
+        # backend. Only a process about to write records needs an ignore file.
+        root = directory or self.artifact_dir
+        self.load_directory(root)
+        ignore_runtime_files(root, configured=directory or self._configured_dir)
+        self._prune(reserve=1)
+
     def start(
         self,
         factory: ProcessFactory,
@@ -392,8 +402,7 @@ class ProcessManager:
             json.dumps(metadata_payload, ensure_ascii=False)
         except (TypeError, ValueError) as exc:
             raise ValueError("process metadata must be JSON serializable") from exc
-        self.load_directory(directory or self.artifact_dir)
-        self._prune(reserve=1)
+        self._prepare_start(directory)
         live_count = sum(1 for process in self._processes.values() if self.status(process) == "running")
         if live_count >= self.max_processes:
             raise RuntimeError(f"background process limit reached ({self.max_processes})")
@@ -420,25 +429,10 @@ class ProcessManager:
             name=f"agent-process-{process_id}",
         )
 
-        def completed(done: asyncio.Task) -> None:
-            process.completed_at = time.time()
-            if done.cancelled():
-                process.cancelled = True
-                process.result = {
-                    "output": "",
-                    "error": "[Cancelled] Process cancelled by user",
-                    "exit_code": -1,
-                }
-            else:
-                try:
-                    process.result = done.result()
-                except Exception as exc:
-                    process.result = {
-                        "output": "",
-                        "error": f"[ExecutionFailed] {type(exc).__name__}: {exc}",
-                        "exit_code": -1,
-                    }
-            if not process.visible and (process.result or {}).get("artifact_path"):
+        def completed(_done: asyncio.Task) -> None:
+            self._sync_result(process)
+            result = process.result or {}
+            if not process.visible and (result.get("artifact_path") or result.get("output_still_held")):
                 # Truncated foreground results need their original streamed bytes,
                 # not a reconstruction from the already truncated result text.
                 self.expose(process)
@@ -463,8 +457,7 @@ class ProcessManager:
         metadata: dict[str, Any] | None = None,
     ) -> ManagedProcess:
         """Launch a detached execution owner that survives backend shutdown."""
-        self.load_directory(directory or self.artifact_dir)
-        self._prune(reserve=1)
+        self._prepare_start(directory)
         if spec.get("sandbox", {}).get("type") == "native_host_once":
             if launch_permit is None or os.name not in {"nt", "posix"}:
                 raise ValueError("Missing the approving runtime for supervised host execution")
@@ -511,7 +504,9 @@ class ProcessManager:
             "stderr_path": str(stderr_path),
             "cancel_path": str(cancel_path),
         }
-        environment = os.environ.copy()
+        # A Local command has this process's own environment. An isolated one can read what its supervisor
+        # was started with, so that supervisor gets no credentials.
+        environment = dict(os.environ) if spec.get("sandbox", {}).get("type") == "local" else inherited_environment()
         project_root = str(Path(__file__).resolve().parents[3])
         existing_pythonpath = environment.get("PYTHONPATH", "")
         environment["PYTHONPATH"] = (
@@ -702,7 +697,7 @@ class ProcessManager:
                 await asyncio.wait({process.task}, timeout=_ABANDONED_STOP_WAIT_SECONDS)
         finally:
             try:
-                if self.status(process) == "running":
+                if self.status(process) == "running" or (process.result or {}).get("output_still_held"):
                     self.expose(process)
                 else:
                     self.discard_unexposed(process)
@@ -778,16 +773,17 @@ class ProcessManager:
         if process.task is None or not process.task.done() or process.result is not None:
             return
         process.completed_at = process.completed_at or time.time()
-        if process.task.cancelled():
+        try:
+            process.result = process.task.result()
+        except asyncio.CancelledError as exc:
             process.cancelled = True
             process.result = {
                 "output": "",
                 "error": "[Cancelled] Process cancelled by user",
                 "exit_code": -1,
             }
-            return
-        try:
-            process.result = process.task.result()
+            if getattr(exc, "output_still_held", False):
+                process.result["output_still_held"] = True
         except Exception as exc:
             process.result = {
                 "output": "",
@@ -875,6 +871,9 @@ class ProcessManager:
         if result.get("code") == "policy_denied":
             description["code"] = "policy_denied"
             description["details"] = result.get("details", {})
+        if result.get("output_still_held"):
+            description["stop_outcome"] = "unknown"
+            description["stop_warning"] = "A child process still holds the output and may still be running."
         if process.metadata:
             description["metadata"] = dict(process.metadata)
         return description

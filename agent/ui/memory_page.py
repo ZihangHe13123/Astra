@@ -6,13 +6,15 @@ it is their own memory) and is run as ``python -m agent.ui.memory_page ACTION ..
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
+import time
 from typing import Any
 
 from agent.runtime import memory
 from agent.runtime.memory import CORE_FILES, MemoryStore, StandingSectionFull, default_memory_path
-from agent.runtime.memory_proposals import evidence_date
+from agent.runtime.memory_proposals import EVIDENCE_EXCERPTS, accept_proposal_result, evidence_date, expiry_note
 from agent.runtime.memory_records import instant, local_timestamp
 
 SAVED_LIMIT = 500
@@ -21,6 +23,12 @@ _CORE_ORDER = ("user", "memory")
 
 def _store() -> MemoryStore | None:
     return MemoryStore() if default_memory_path().is_file() else None
+
+
+def _decision_ref(item: dict[str, Any]) -> str:
+    """Bind a page button to the proposal it displayed, not just its reusable number."""
+    version = hashlib.sha256(json.dumps(item, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return f"{item['id']}@{version}"
 
 
 def memory_overview(*, history: bool = False) -> dict[str, Any]:
@@ -43,7 +51,14 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
     core_ids.update(item["record_id"] for item in critical)
     usage = store.record_store.usage()
     saved = []
-    records = store.record_store.list_records(status="" if history else "active", limit=5000)
+    # Capture the proposal first. If another process creates a conflicting
+    # memory and converts a remember afterwards, the older button is stale.
+    pending = store.record_store.proposals()
+    records = store.record_store.list_records(status="" if history else "active", limit=None,
+                                              valid_at=None if history else time.time())
+    # Older proposals carry an abbreviated preview. Reuse only the exact live
+    # record named by a revision, including records outside the visible page.
+    original = {record.record_id: record.content for record in records if record.status == "active"}
     records = [record for record in records if record.record_id not in core_ids]
     records.sort(key=lambda record: (record.source_instant, record.record_id), reverse=True)
     for record in records[:SAVED_LIMIT]:
@@ -58,13 +73,18 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
             "supersedes": record.supersedes_id, "source_session": record.source_session_id,
             "uses": recalls + reads, "last_used_at": local_timestamp(last_used),
         })
-    proposals = [{"id": item["id"], "action": item.get("action", ""), "summary": item.get("summary", ""),
-                  "content": item.get("content", ""), "previous": item.get("previous", ""),
+    proposals = [{"id": item["id"], "decision": _decision_ref(item),
+                  "action": item.get("action", ""), "summary": item.get("summary", ""),
+                  "content": item.get("content", ""),
+                  "previous": (original.get(str(item.get("memory_id", "")), item.get("previous", ""))
+                               if item.get("action") == "revise" else item.get("previous", "")),
                   "memory_id": item.get("memory_id", ""), "reason": item.get("reason", ""),
+                  **({"expiry_note": note} if (note := expiry_note(item)) else {}),
                   **({"standing": item["standing"], "previous_standing": item.get("previous_standing", "")}
                      if item.get("action") == "standing" else {}),
-                  "evidence": [{"date": evidence_date(ref), "text": ref.get("text", "")} for ref in item.get("evidence", [])]}
-                 for item in store.record_store.proposals()]
+                  "evidence": [{"date": evidence_date(ref), "text": ref.get("text", "")}
+                               for ref in item.get("evidence", [])[:EVIDENCE_EXCERPTS]]}
+                 for item in pending]
     return {"core": core, "critical": critical, "standing_usage": standing_usage, "saved": saved, "proposals": proposals}
 
 
@@ -100,7 +120,33 @@ def apply(action: str, args: list[str]) -> str:
         if not store.remove_core(args[0]):
             raise ValueError("这条核心记忆已经不在了。")
         return "已删除这条核心记忆。"
-    if action in {"forget", "correct", "accept", "dismiss"} and args:
+    if action in {"accept", "dismiss"} and len(args) == 1:
+        # Hold the same writer lock across the version check and the decision.
+        # A remember can become a revise without changing the proposal number.
+        number, separator, _ = args[0].partition("@")
+        stale = "建议已失效或已处理，请查看最新记忆。"
+        with store.transaction():
+            proposal = next((p for p in store.record_store.proposals() if str(p["id"]) == number), None)
+            if proposal is None:
+                return stale
+            if separator:
+                if args[0] != _decision_ref(proposal):
+                    return stale
+            elif proposal["action"] == "revise":
+                # An older page sending just the number may still be showing a remember.
+                return stale
+            if action == "dismiss":
+                return "已忽略这条建议。" if store.record_store.decide_proposal(proposal["id"], "dismissed") else stale
+            result = accept_proposal_result(store, proposal)
+        notice = {
+            "applied": "已保存。下一轮对话起生效。",
+            "reused": "已有相同记忆，未重复保存。",
+            "pending_revision": "同一摘要下的内容不同，修订待确认。请核对新旧内容后再采纳。",
+            "stale": stale,
+            "standing_full": "常驻段已满，未更改常驻设置。",
+        }[result.outcome]
+        return notice + ("常驻设置未更改。" if result.standing_unchanged else "")
+    if action in {"forget", "correct"} and args:
         output, error = execute_memory_command(store, [action, *args], session_id="desktop-memory-page")
         if error:
             raise ValueError(error)

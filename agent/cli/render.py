@@ -1,14 +1,82 @@
 """Terminal rendering — markdown → ANSI, tool cards, stream renderer, status bar"""
 
 import re
+from typing import Literal
 
 
-def render_text(text: str) -> str:
-    text = re.sub(r'`([^`]+)`', r'\033[36m\1\033[0m', text)
+_CODE_MARKERS = re.compile(r"`+|~{3,}")
+_FENCE_END = re.compile(r"[ \t]*(?:\r?\n|\Z)")
+_Marker = tuple[str, Literal["inline", "opening", "fence"]]
+
+
+def _isolate_code(
+    text: str, marker: _Marker | None = None, prefix: str = "", *, final: bool = True,
+) -> tuple[str, list[str], _Marker | None]:
+    """Keep code literal while allowing emphasis on either side of an inline span."""
+    pieces: list[str] = []
+    protected: list[str] = []
+
+    def append(part: str) -> None:
+        if not part:
+            return
+        if marker:
+            pieces.append("\0")
+            protected.append(f"\033[36m{part}\033[0m")
+        else:
+            pieces.append(part)
+            # A literal NUL in prose occupies its own slot too.
+            protected.extend(["\0"] * part.count("\0"))
+
+    start = 0
+    for match in _CODE_MARKERS.finditer(text):
+        run = match.group()
+        pos = match.start()
+        # Four characters distinguish the line margin (up to three spaces)
+        # even when an earlier piece of this line has already been emitted.
+        lead = (prefix + text[max(0, pos - 4):pos])[-4:].rsplit("\n", 1)[-1]
+        margin = len(lead) <= 3 and not lead.strip(" ")
+        if marker:
+            delimiter, kind = marker
+            if kind == "opening" and "\n" in text[start:pos]:
+                marker = (delimiter, "fence")
+                kind = "fence"
+            if kind == "fence":
+                if not margin or not run.startswith(delimiter) or not _FENCE_END.match(text, match.end()):
+                    continue
+            elif run != delimiter:
+                continue
+        elif run.startswith("~") and not margin:
+            continue
+        append(text[start:pos])
+        if marker:
+            marker = None
+        elif margin and len(run) >= 3:
+            # Backticks can still close an inline span on this very line.
+            # Wait for the line break even when the opener spans chunks.
+            marker = (run, "opening" if run[0] == "`" else "fence")
+        else:
+            marker = (run, "inline")
+        start = match.end()
+    if marker and marker[1] == "opening" and "\n" in text[start:]:
+        marker = (marker[0], "fence")
+    if final and marker and marker[1] == "inline" and start:
+        # An unmatched inline backtick may be the character being described.
+        start -= len(marker[0])
+    append(text[start:])
+    return "".join(pieces), protected, marker
+
+
+def _styled(text: str, protected: list[str]) -> str:
     text = re.sub(r'\*\*([^*]+)\*\*', r'\033[1m\1\033[0m', text)
     text = re.sub(r'(?<!\*)\*([^*\n]+)\*(?!\*)', r'\033[3m\1\033[0m', text)
     text = re.sub(r'(?<!_)_([^_\n]+)_(?!_)', r'\033[3m\1\033[0m', text)
-    return text
+    literals = iter(protected)
+    return re.sub("\0", lambda _: next(literals), text)
+
+
+def render_text(text: str) -> str:
+    prose, code, _ = _isolate_code(text)
+    return _styled(prose, code)
 
 
 def render_reasoning(text: str) -> str:
@@ -96,51 +164,46 @@ def strip_ansi(text: str) -> str:
 
 
 class StreamRenderer:
-    """流式渲染器——安全处理跨 chunk 的 markdown 标记"""
+    """Preserve literal code across chunks, including a split delimiter or a long code block."""
 
     def __init__(self, max_buffer: int = 240):
         self._buffer = ""
         self._max_buffer = max_buffer
+        self._marker: _Marker | None = None
+        self._prefix = ""
 
     def feed(self, chunk: str) -> str:
         self._buffer += chunk
-
-        flush_at = max(self._buffer.rfind("\n"), self._buffer.rfind(" "))
-        if len(self._buffer) >= self._max_buffer and flush_at > 0:
-            ready = self._buffer[:flush_at + 1]
-            self._buffer = self._buffer[flush_at + 1:]
-            return render_text(_strip_unbalanced_markers(ready))
-
-        bc = self._buffer.count("**")
-        tc = self._buffer.count("`")
-
-        if bc % 2 == 0 and tc % 2 == 0:
-            result = render_text(self._buffer)
-            self._buffer = ""
-            return result
-
-        return ""
+        ready = self._buffer
+        # The next chunk may extend a run of backticks or tildes.
+        end = ready.rstrip(" \t\r")
+        if end.endswith(("`", "~")):
+            ready = end.rstrip(end[-1])
+        if not ready:
+            return ""
+        prose, code, marker = _isolate_code(ready, self._marker, self._prefix, final=False)
+        incomplete = marker is not None and end[len(ready):] != marker[0]
+        split_bold = prose.endswith("*") and not prose.endswith("**")
+        unclosed_bold = prose.count("**") % 2
+        if len(self._buffer) < self._max_buffer and (incomplete or split_bold or unclosed_bold):
+            return ""
+        if marker is None and (split_bold or unclosed_bold):
+            # A long code span can consume the buffer just as the next
+            # emphasis begins. Release the code but retain that suffix.
+            tail = prose[prose.rfind("**"):] if unclosed_bold else "*"
+            if "\0" not in tail and len(tail) < self._max_buffer and ready.endswith(tail):
+                ready = ready[:-len(tail)]
+                prose, code, marker = _isolate_code(ready, self._marker, self._prefix, final=False)
+        self._buffer = self._buffer[len(ready):]
+        self._prefix = (self._prefix + ready)[-4:]
+        self._marker = marker
+        return _styled(prose, code)
 
     def flush(self) -> str:
-        if not self._buffer:
-            return ""
-        cleaned = _strip_unbalanced_markers(self._buffer)
-        result = render_text(cleaned)
-        self._buffer = ""
-        return result
-
-
-def _strip_unbalanced_markers(text: str) -> str:
-    cleaned = text
-    if cleaned.count("**") % 2 != 0:
-        last = cleaned.rfind("**")
-        if last != -1:
-            cleaned = cleaned[:last] + cleaned[last + 2:]
-    if cleaned.count("`") % 2 != 0:
-        last = cleaned.rfind("`")
-        if last != -1:
-            cleaned = cleaned[:last] + cleaned[last + 1:]
-    return cleaned
+        prose, code, _ = _isolate_code(self._buffer, self._marker, self._prefix)
+        self._buffer = self._prefix = ""
+        self._marker = None
+        return _styled(prose, code)
 
 
 # ── Status Bar ────────────────────────────────────────────────────

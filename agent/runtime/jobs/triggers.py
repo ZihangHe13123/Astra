@@ -14,6 +14,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -52,6 +53,35 @@ class TriggerWatcher:
     def __init__(self, store: JobStore, *, mail_service: Callable[[], Any] | None = None):
         self.store = store
         self._mail_service = mail_service
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._worker: threading.Thread | None = None
+
+    def start(self, interval: float = LOOK_SECONDS) -> None:
+        """Keep at most one look in flight, independent of scheduled reminders."""
+        if self._worker is not None or self._stop.is_set():
+            return
+
+        def poll() -> None:
+            while not self._stop.is_set():
+                try:
+                    if self.look():
+                        self._ready.set()
+                except Exception:
+                    logger.exception("job triggers failed")
+                self._stop.wait(interval)
+
+        self._worker = threading.Thread(target=poll, name="astra-job-triggers", daemon=True)
+        self._worker.start()
+
+    def wait(self, seconds: float) -> None:
+        """Wake the scheduler early if the watcher queues work or is closing."""
+        self._ready.wait(seconds)
+        self._ready.clear()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._ready.set()
 
     def look(self, *, now: float | None = None) -> int:
         """Look once at every enabled event-started job; return how many runs were queued."""
@@ -72,6 +102,8 @@ class TriggerWatcher:
         interaction = last_interaction(self.store.home)
         mail_jobs, queued = [], 0
         for job in jobs:
+            if self._stop.is_set():
+                return queued
             if interaction is not None and now - max(interaction, job["active_since"]) > INACTIVE_SECONDS:
                 self.store.pause_inactive(job["id"], now=now)
             elif job["spec"]["trigger"]["type"] == "mail":
@@ -90,8 +122,10 @@ class TriggerWatcher:
                      if entry.is_file() and not entry.name.startswith(".") and fnmatch.fnmatch(entry.name, pattern)}
         except OSError:
             return 0
+        if self._stop.is_set():
+            return 0
         if cursor is None:
-            return self.store.fire(job["id"], [], _names_cursor(files), now=now)
+            return self.store.fire(job["id"], [], _names_cursor(files), now=now, active_since=job["active_since"])
         seen = _seen(cursor, files)
         # A copy, a move or an unpacked file keeps an old time and is still new; a change to a file already
         # there is not. Oldest first, by time and then name.
@@ -99,7 +133,7 @@ class TriggerWatcher:
         events = [{"type": "file", "path": str(folder / name), "name": name} for _, name in fresh]
         # A file removed since is forgotten, so one that comes back is new again.
         kept = (seen & files.keys()) | {name for _, name in fresh}
-        return self.store.fire(job["id"], events, _names_cursor(kept), now=now)
+        return self.store.fire(job["id"], events, _names_cursor(kept), now=now, active_since=job["active_since"])
 
     def _look_at_mail(self, jobs: list[dict], now: float) -> int:
         try:
@@ -110,6 +144,8 @@ class TriggerWatcher:
         watched = {job["id"]: [box for box in boxes if _watches(job, box.config)] for job in jobs}
         looks: dict[Any, dict[str, FolderSyncResult]] = {}
         for box in boxes:
+            if self._stop.is_set():
+                return 0
             folders = sorted({job["spec"]["trigger"]["folder"] for job in jobs if box in watched[job["id"]]})
             if not folders:
                 continue
@@ -118,11 +154,14 @@ class TriggerWatcher:
             except Exception:  # noqa: BLE001 - unreachable: look again next time
                 logger.info("mail triggers could not look at mailbox %s", box.config.name, exc_info=True)
                 continue
-            looks[box] = {result.folder: result for result in report.folders if result.status == "ok"}
+            looks[box] = {result.folder: result for result in report.folders
+                          if result.status == "ok" or result.fetches_refused}
         from agent.mail163.config import resolve_folder
 
         queued = 0
         for job in jobs:
+            if self._stop.is_set():
+                break
             try:
                 folder = job["spec"]["trigger"]["folder"]
                 results = [(box, result) for box in watched[job["id"]]
@@ -165,8 +204,12 @@ class TriggerWatcher:
             except Exception:  # noqa: BLE001 - this mailbox's folder could not be read now: look again next time
                 logger.info("mail trigger %s could not look at mailbox %s", job["id"], box.config.name, exc_info=True)
                 continue
-            scans.append(scan)
-        if not scans:
+            # A refused retry can still leave verified mail from an interactive
+            # read or the previous page. Only an existing, matching baseline
+            # can yield candidates. Never start or reset a watch on a failure.
+            if result.status == "ok" or scan.candidates:
+                scans.append(scan)
+        if not scans or self._stop.is_set():
             return 0
         # The oldest new mail first, across mailboxes, each mailbox's in its own order.
         events: list[dict] = []
@@ -177,17 +220,9 @@ class TriggerWatcher:
             scan = min(waiting, key=lambda each: (_received(each.candidates[each.taken]), scans.index(each)))
             events.append(_event(scan.box, scan.candidates[scan.taken], trigger, several))
             scan.taken += 1
-        from agent.mail163.refs import mailbox_identity
-
         for scan in scans:
-            if scan.taken == len(scan.candidates):
-                place = scan.reached  # Everything it looked at is passed: the first place, or all its new mail.
-            elif scan.taken:
-                place = int(scan.candidates[scan.taken - 1]["uid"])  # Up to the last one taken; the rest wait.
-            else:
-                continue  # None of its new mail was taken: it stays where it was.
-            marks[scan.box.config.name] = f"{scan.validity}:{place}@{mailbox_identity(scan.box.config)}"
-        return self.store.fire(job["id"], events, _mail_cursor(marks), now=now)
+            marks[scan.box.config.name] = scan.mark()
+        return self.store.fire(job["id"], events, _mail_cursor(marks), now=now, active_since=job["active_since"])
 
 
 @dataclass
@@ -198,32 +233,55 @@ class _Scan:
     box: Any
     validity: str
     reached: int
+    previous: int = 0
     candidates: list[dict] = field(default_factory=list)
     taken: int = 0
+    gaps: set[int] = field(default_factory=set)
+
+    def mark(self) -> str:
+        from agent.mail163.refs import mailbox_identity
+
+        # Preserve the contiguous cursor, plus the last inspected UID and
+        # outstanding holes. A good UID beyond a hole must never fire twice.
+        last = self.reached
+        if self.taken < len(self.candidates):
+            last = max(self.previous, int(self.candidates[self.taken - 1]["uid"]) if self.taken else 0)
+        pending = {n for n in self.gaps if n <= last}
+        pending.update(int(row["uid"]) for row in self.candidates[self.taken:] if int(row["uid"]) <= last)
+        through = min(pending) - 1 if pending else last
+        mark = f"{self.validity}:{through}@{mailbox_identity(self.box.config)}"
+        return mark + ("|" + json.dumps([last, *sorted(pending)]) if pending else "")
 
 
 def _scan(box: Any, trigger: dict, seen: str | None, result: FolderSyncResult) -> _Scan:
     from agent.mail163.refs import mailbox_identity
 
-    mark, _, binding = (seen or "").partition("@")
+    position, _, holes = (seen or "").partition("|")
+    mark, _, binding = position.partition("@")
     seen_validity, _, seen_uid = mark.partition(":")
     validity = str(result.uidvalidity)
     if seen is None or seen_validity != validity or (binding and binding != mailbox_identity(box.config)):
         return _Scan(box, validity, result.newest_uid)
-    last, candidates = int(seen_uid or 0), []
-    while len(candidates) < MAX_EVENTS:
-        page = box.after(trigger["folder"], last, uidvalidity=result.uidvalidity, limit=MAIL_PAGE)
+    last, *revisit = json.loads(holes) if holes else [int(seen_uid or 0)]
+    scan = _Scan(box, validity, last, previous=last)
+    while True:
+        page = box.after(trigger["folder"], scan.reached, uidvalidity=result.uidvalidity, limit=MAIL_PAGE, revisit=revisit)
         for item in page:
-            if int(item["uid"]) > result.complete_through_uid:
-                return _Scan(box, validity, last, candidates)
-            last = int(item["uid"])
-            if _matches(item, trigger):
-                candidates.append(item)
-                if len(candidates) == MAX_EVENTS:
-                    break
+            uid = int(item["uid"])
+            if uid > result.complete_through_uid:
+                scan.gaps.update(n for n in revisit if n >= uid)
+                return scan
+            scan.reached = max(scan.reached, uid)
+            if item.get("headers_pending") or item.get("fetch_refused"):
+                scan.gaps.add(uid)
+            elif _matches(item, trigger):
+                scan.candidates.append(item)
+                if len(scan.candidates) == MAX_EVENTS:
+                    scan.gaps.update(n for n in revisit if n > uid)
+                    return scan
         if len(page) < MAIL_PAGE:
-            break
-    return _Scan(box, validity, last, candidates)
+            return scan
+        revisit = [n for n in revisit if n > int(page[-1]["uid"])]
 
 
 def _received(item: dict) -> float:

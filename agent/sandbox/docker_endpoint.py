@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from agent.runtime.process_env import inherited_environment
+
 _BOUND: ContextVar[str] = ContextVar("astra_docker_endpoint", default="")
 
 
@@ -56,7 +58,7 @@ def socket_identity(endpoint):
 
 
 def docker_env(endpoint):
-    env = os.environ.copy()
+    env = inherited_environment()
     env.pop("DOCKER_CONTEXT", None)
     env["DOCKER_HOST"] = local_endpoint(endpoint)
     return env

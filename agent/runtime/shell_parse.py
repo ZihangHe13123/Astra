@@ -179,6 +179,9 @@ _SHELL_WRAPPERS = {
     ),
     "ionice": _WrapperOptions("t", "cn", long_flags=("ignore",), long_values=("class", "classdata")),
 }
+# Programs that start another one and mean the same on Windows, where Git for Windows installs
+# most of them. ``time`` and ``timeout`` are different Windows commands.
+_NATIVE_SHELL_WRAPPERS = frozenset({"xargs", "nohup", "nice", "stdbuf", "sudo"})
 _ARCH_FLAGS = frozenset({"-32", "-64", "-c", "-h", "-i386", "-x86_64", "-x86_64h", "-arm64", "-arm64e", "-arm64_32"})
 _ARCH_VALUES = frozenset({"-arch", "-d", "-e"})
 _NICE_ADJUSTMENT = re.compile(r"-[-+]?[0-9]+")
@@ -1675,6 +1678,10 @@ def command_invocation(command: ShellCommand, dialect: Dialect) -> Invocation:
         return Invocation()
     if dialect in {"cmd", "powershell"}:
         invocation = Invocation(command.words, dialect=dialect)
+        if invocation.program in _NATIVE_SHELL_WRAPPERS:
+            started = unwrap_command([invocation.program, *command.words[1:]])
+            started.dialect = dialect
+            return started
         if invocation.program == "git":
             invocation.git = _parse_git(invocation.words[1:])
         return invocation

@@ -13,6 +13,19 @@ from typing import cast
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _SAFE_STATUS_TEXT = re.compile(r"^[0-9]{3}$")
 _SYSTEM_ORDER_MESSAGE = "System message must be at the beginning."
+# How providers say that a request does not fit the model's context window.
+CONTEXT_OVERFLOW = re.compile(
+    r"context_length_exceeded"
+    r"|maximum context length"
+    r"|context (?:length|window|limit|size) (?:is )?(?:too (?:long|large)|exceeded)"
+    r"|prompt is too long"
+    r"|input (?:is )?too long"
+    r"|input token count .*?exceeds (?:the )?(?:maximum |max )?number of tokens allowed"
+    r"|too many (?:input|prompt) tokens"
+    r"|too many tokens in (?:the )?(?:request|prompt|input)"
+    r"|exceeds? (?:the |your )?(?:model'?s? )?(?:maximum |max )?context",
+    re.IGNORECASE,
+)
 _MAX_ATTEMPT = 999_999
 _MAX_TIMEOUT_SECONDS = 1_000_000_000
 

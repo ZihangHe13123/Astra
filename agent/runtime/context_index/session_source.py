@@ -18,7 +18,7 @@ from .models import (
     SourceResult,
     WikiCitationNote,
 )
-from .sqlite_reader import observe_stage, open_readonly, remaining_read_ms, set_read_window
+from .sqlite_reader import IN_WINDOW, observe_stage, open_readonly, remaining_read_ms, set_plan_window
 from .lexical import LexicalQuery, PairIndex, idf_enabled
 from .query import QueryPlan
 from .workspace import WorkspaceIdentity
@@ -27,6 +27,7 @@ _CHANNEL_LIMIT = 12
 _POOL_BASE_LIMIT = _CHANNEL_LIMIT
 _POOL_HEADROOM_LIMIT = 64
 _MAX_ACTIVE_FINGERPRINTS = 512
+_PREVIEW_SOURCE_CHARS = 6_000
 _MAX_DESCRIPTION_CHARS = 240
 _NEIGHBOUR_CHARS = 500
 _MAX_EVIDENCE_WINDOW = 5
@@ -39,31 +40,6 @@ _REQUIRED_COLUMNS = {
     "messages": {"id", "session_id", "role", "content", "timestamp", "msg_index"},
 }
 _FTS_OPERATORS = {"and", "or", "not"}
-_SQL_SHAPED_RE = re.compile(
-    r"\b(?:insert\s+into\b|update\s+\S+\s+set\b|delete\s+from\b|"
-    r"(?:create|alter|drop)\s+(?:table|index|view|trigger|database)\b|pragma\b)",
-    flags=re.IGNORECASE,
-)
-_UPPERCASE_SELECT_FROM_RE = re.compile(r"\bSELECT\b.+?\bFROM\b", re.DOTALL)
-_SELECT_FROM_RE = re.compile(
-    r"\bselect\b(?P<select_list>.*?)\bfrom\b(?P<tail>.*)",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-_SELECT_LIST_EVIDENCE_RE = re.compile(
-    r"[,*`\"]|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*"
-)
-_SQL_TAIL_TOKEN_RE = re.compile(
-    r"\b(?:where|join|group\s+by|order\s+by|having|limit|union)\b",
-    flags=re.IGNORECASE,
-)
-_SQL_STATEMENT_TERMINATOR_RE = re.compile(r";")
-_EXCEPTION_SHAPED_RE = re.compile(
-    r"traceback\s*\(most recent call last\)|"
-    r"\b[A-Za-z_][\w.]*(?:Error|Exception):(?=\s|$)|"
-    r"\bFile\s+[\"'][^\"']+[\"'],\s+line\s+\d+|"
-    r"\bat\s+\S+\s+\([^)]+:\d+(?::\d+)?\)",
-    flags=re.IGNORECASE,
-)
 _POSIX_ABSOLUTE_PATH_RE = re.compile(
     r"(?<![\w:/])/(?!/)(?:[^\s/,:;()\[\]{}]+/)*[^\s/,:;()\[\]{}]+"
 )
@@ -208,6 +184,7 @@ def _eligible_rows(
     active_fingerprints: frozenset[str],
     *,
     relevance: bool,
+    plan: QueryPlan | None = None,
 ) -> list[_PreparedSessionRow]:
     prepared = _prepare_rows(rows, workspace, current_session_id=current_session_id,
                              current_message_id=current_message_id, active_fingerprints=active_fingerprints)
@@ -216,6 +193,7 @@ def _eligible_rows(
         private_identity = _identity(row.session_id, row.id)
         if relevance:
             return (
+                plan is not None and not plan.contains(row.timestamp),
                 row.workspace_tier,
                 row.native_query_rank,
                 -row.timestamp,
@@ -231,25 +209,8 @@ def _bounded_text(value: object, limit: int) -> str:
     return normalized[:limit]
 
 
-def _is_sql_shaped(value: str) -> bool:
-    """Detect SQL-shaped summaries without treating prose punctuation as SQL."""
-    if _UPPERCASE_SELECT_FROM_RE.search(value):
-        return True
-    select_from = _SELECT_FROM_RE.search(value)
-    if select_from:
-        select_list = select_from.group("select_list")
-        tail = select_from.group("tail")
-        if _SELECT_LIST_EVIDENCE_RE.search(select_list):
-            return True
-        if _SQL_TAIL_TOKEN_RE.search(tail) or _SQL_STATEMENT_TERMINATOR_RE.search(tail):
-            return True
-    return _SQL_SHAPED_RE.search(value) is not None
-
-
 def _public_summary(value: object, limit: int) -> str:
     normalized = " ".join(str(value or "").split())
-    if _is_sql_shaped(normalized) or _EXCEPTION_SHAPED_RE.search(normalized):
-        return ""
     without_paths = _WINDOWS_UNC_PATH_RE.sub("[path]", normalized)
     without_paths = _WINDOWS_DRIVE_PATH_RE.sub("[path]", without_paths)
     without_paths = _POSIX_ABSOLUTE_PATH_RE.sub("[path]", without_paths)
@@ -262,6 +223,19 @@ def _description(title: object, content: object) -> str:
     if safe_title and safe_content:
         return _bounded_text(f"{safe_title}: {safe_content}", _MAX_DESCRIPTION_CHARS)
     return safe_title or safe_content or "Historical session"
+
+
+def session_preview(candidate: RecommendationCandidate) -> tuple[str, int]:
+    """Return a session row's text to cut from and the length of the title in front of it."""
+    from agent.channels.approvals import hide_credentials
+
+    if not candidate.private_text:
+        return candidate.description, 0
+    title = _public_summary(candidate.display_title, 100)
+    text = _public_summary(hide_credentials(candidate.private_text[:_PREVIEW_SOURCE_CHARS + 400]), _PREVIEW_SOURCE_CHARS)
+    if title and text:
+        return f"{title}: {text}", len(title) + 2
+    return text or title or candidate.description, 0
 
 
 def _topic_key(title: object, content: object) -> str:
@@ -377,7 +351,7 @@ class SessionRecommendationSource:
         try:
             with open_readonly(self._database_path, self._deadline_ms) as connection:
                 if plan is not None:
-                    set_read_window(connection, plan.cutoff, plan.time_start, plan.time_end, message_id=plan.message_id)
+                    set_plan_window(connection, plan)
                 deadline = time.perf_counter() + self._deadline_ms / 1000
                 # Each callback reacquires the GIL. Keep the interval modest:
                 # a single LIKE can inspect an entire long message.
@@ -461,6 +435,7 @@ class SessionRecommendationSource:
                                 current_message_id,
                                 bounded_active_fingerprints,
                                 relevance=True,
+                                plan=plan,
                             )
                         )
                         relevance = self._candidates(relevance_rows, workspace)
@@ -572,7 +547,7 @@ class SessionRecommendationSource:
         """
 
     @staticmethod
-    def _pool_guards(current_session_id: str = "") -> tuple[str, tuple[str, ...]]:
+    def _pool_guards(current_session_id: str = "", *, recent: bool = False) -> tuple[str, tuple[str, ...]]:
         """Shared candidate-pool guards, applied before any caller filters.
 
         Blank or whitespace-only rows carry no recall value and must not
@@ -583,9 +558,8 @@ class SessionRecommendationSource:
         history that slid out of the visible window; the active-context
         fingerprints stay as the second line of defense there.
         """
-        guards = ("AND length(trim(coalesce(m.content, ''))) > 1 "
-                  "AND m.timestamp >= context_index_after() "
-                  "AND m.timestamp <= context_index_before() " + _query_boundary("m"))
+        bounds = IN_WINDOW if recent else "BETWEEN context_index_after() AND context_index_before()"
+        guards = (f"AND length(trim(coalesce(m.content, ''))) > 1 AND m.timestamp {bounds} " + _query_boundary("m"))
         params: tuple[str, ...] = ()
         if current_session_id:
             guards += "AND m.session_id != ? "
@@ -736,7 +710,7 @@ class SessionRecommendationSource:
     ) -> SourceResult:
         """Read a single ranked global pool for the explicit conversation tool."""
         with open_readonly(self._database_path, remaining_read_ms(deadline)) as db:
-            set_read_window(db, plan.cutoff, plan.time_start, plan.time_end)
+            set_plan_window(db, plan)
             columns = _validate_schema(db)
             guards, _ = self._pool_guards()
             filters, ids = self._search_filters(source_type, hide)
@@ -748,7 +722,8 @@ class SessionRecommendationSource:
             rows = self._coverage_rows(db, lexical, lexical.minimum if minimum is None else minimum,
                                        guards, ids, [""], [limit], has_workspace_key="workspace_key" in columns)
             # The enrichment join need not retain the order of its VALUES input.
-            rows.sort(key=lambda row: (row["native_query_rank"], -row["timestamp"], -row["id"]))
+            rows.sort(key=lambda row: (not plan.contains(row["timestamp"]), row["native_query_rank"],
+                                       -row["timestamp"], -row["id"]))
             candidates = self._candidates(_prepare_rows(rows, workspace), workspace, limit=limit)
             remaining_read_ms(deadline)
             return SourceResult("available", relevance=candidates, lexical=lexical)
@@ -803,7 +778,7 @@ class SessionRecommendationSource:
                 scan_guard = "query_match_mask != 0"
         pool_sql = " UNION ".join(
             "SELECT * FROM (SELECT id, native_query_rank FROM covered "
-            f"WHERE 1 {where} ORDER BY native_query_rank ASC, timestamp DESC, id DESC LIMIT ?)"
+            f"WHERE 1 {where} ORDER BY timestamp {IN_WINDOW} DESC, native_query_rank ASC, timestamp DESC, id DESC LIMIT ?)"
             for where in pools
         )
         rows = connection.execute(
@@ -899,7 +874,7 @@ class SessionRecommendationSource:
     ) -> list[_PreparedSessionRow]:
         pool_limit = _candidate_pool_limit(len(active_fingerprints))
         seeds: list[tuple[int, float]] = []
-        guards, guard_params = self._pool_guards(current_session_id)
+        guards, guard_params = self._pool_guards(current_session_id, recent=True)
         if has_workspace_key and workspace.key:
             # A bounded timestamp prefix handles dense, recently active
             # workspaces without sorting their full history. LIMIT is inside
@@ -908,7 +883,7 @@ class SessionRecommendationSource:
             workspace_rows = connection.execute(
                 "SELECT m.id, 0.0 AS native_query_rank FROM ("
                 "SELECT id, session_id, role, content, timestamp, msg_index FROM messages "
-                "WHERE timestamp >= context_index_after() AND timestamp <= context_index_before() "
+                f"WHERE timestamp {IN_WINDOW} "
                 "ORDER BY timestamp DESC, id DESC LIMIT ?) AS m "
                 "JOIN sessions AS s ON s.id = m.session_id "
                 "WHERE m.role IN ('user', 'assistant') "
@@ -1090,7 +1065,7 @@ class SessionRecommendationSource:
                     source="session",
                     identity=_identity(row.session_id, row.id),
                     description=_description(row.title, content),
-                    display_description=_description(row.display_title, content) if row.display_title != row.title else "",
+                    display_title=row.display_title,
                     timestamp=row.timestamp,
                     workspace_tier=tier,
                     native_query_rank=row.native_query_rank,
@@ -1125,7 +1100,7 @@ class SessionRecommendationSource:
         try:
             with open_readonly(self._database_path, self._deadline_ms) as connection:
                 if plan is not None:
-                    set_read_window(connection, plan.cutoff, plan.time_start, plan.time_end, message_id=plan.message_id)
+                    set_plan_window(connection, plan)
                 columns = _validate_schema(connection)
                 title = SESSION_TITLE_SQL if "source_session_key" in columns else "s.title"
                 anchor = connection.execute(

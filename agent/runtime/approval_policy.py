@@ -283,6 +283,9 @@ class Effects:
             for item in self.items
         )
 
+    def names_network(self) -> bool:
+        return self.overflow or any(item[0] == "domain" for item in self.items)
+
     def check(self, rules):
         effect_rules = [r for r in rules if r.kind != "tool"]
         if not effect_rules:
@@ -361,10 +364,10 @@ class Effects:
                     raise PolicyDenied(rule.id, "unresolved_effect")
 
 
-def check_path(rule: Rule, path: Path, tree=False):
+def check_path(rule: Rule, path: Path, tree=False, *, lexical_only=False):
     try:
-        denied = _forms(Path(rule.pattern))
-        actual = _forms(path)
+        denied = {_path_key(Path(rule.pattern))} if lexical_only else _forms(Path(rule.pattern))
+        actual = {_path_key(path)} if lexical_only else _forms(path)
     except (OSError, RuntimeError, ValueError):
         raise PolicyDenied(rule.id, "unresolved_path") from None
     if any(p.is_relative_to(q) or tree and q.is_relative_to(p) for p in actual for q in denied):
@@ -400,6 +403,7 @@ class CallPolicy:
     review_current: Callable[[], bool] | None = None
     private_egress: Callable[[], bool] | None = None
     approved_upload: tuple[str, int] | None = field(default=None, init=False, repr=False)
+    pending_network_paths: frozenset[str] = field(default_factory=frozenset, init=False, repr=False)
     # One call can use a separate file policy for browser uploads.
     file_grants: dict[FilesystemPolicy, dict[str, FilesystemRoot]] = field(
         default_factory=dict, init=False, repr=False, compare=False,
@@ -450,7 +454,8 @@ class CallPolicy:
                 targets = [*targets, (str(target), any(tree for _, tree in targets))]
             for raw, tree in targets:
                 for rule in path_rules:
-                    check_path(rule, self.root / Path(raw).expanduser(), tree)
+                    check_path(rule, self.root / Path(raw).expanduser(), tree,
+                               lexical_only=raw in self.pending_network_paths)
         for rule in rules:
             if rule.kind == "domain" and (
                 self.risk == "network"

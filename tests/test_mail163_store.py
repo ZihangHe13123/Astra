@@ -70,6 +70,80 @@ def test_missing_read_only_cache_is_not_created(tmp_path: Path) -> None:
     assert not database.parent.exists()
 
 
+def test_retries_keep_verified_parts_and_never_replace_a_concurrent_success(tmp_path: Path) -> None:
+    store = MailStore(tmp_path / "mail.db")
+    partial = replace(message(1), body_text="", fetch_error="body")
+    missing = replace(partial, subject="", sender="", attachments=(), fetch_error="headers")
+
+    def apply(item):
+        store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1}, [item], {}, 100.0)
+
+    apply(partial)
+    store.mark_attachment_downloaded(ACCOUNT, "INBOX", 10, 1, "2", tmp_path / "report.pdf")
+    apply(missing)
+    cached = store.read(ACCOUNT, "INBOX", 10, 1)
+    assert cached["subject"] == partial.subject and cached["sender"] == partial.sender
+    assert cached["attachments"][0]["downloaded_path"] == str(tmp_path / "report.pdf")
+    assert list(store.fetch_retries(ACCOUNT, "INBOX", 10)) == [1]
+    apply(replace(message(1), warnings=("MIME header used an unknown charset",)))
+    apply(missing)
+    apply(partial)
+    assert store.read(ACCOUNT, "INBOX", 10, 1)["body_text"] == "body 1"
+    assert not store.fetch_retries(ACCOUNT, "INBOX", 10)
+
+
+def test_legacy_empty_fetch_is_repaired_once_and_failures_rotate(tmp_path: Path) -> None:
+    path = tmp_path / "mail.db"
+    store = MailStore(path)
+    empty = replace(message(1), body_text="", size=0, sender="", subject="", attachments=(),
+                    warnings=("message FETCH response could not be parsed",))
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1, 2}, [empty, replace(empty, uid=2)], {}, 100.0)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE fetch_retries")
+        db.execute("DELETE FROM schema_meta WHERE key='fetch_retries'")
+    store = MailStore(path)
+    assert list(store.fetch_retries(ACCOUNT, "INBOX", 10)) == [1, 2]
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1, 2}, [replace(empty, fetch_error="headers")], {}, 101.0)
+    assert list(MailStore(path).fetch_retries(ACCOUNT, "INBOX", 10)) == [2, 1]
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1, 2}, [message(2)], {}, 102.0)
+    assert list(MailStore(path).fetch_retries(ACCOUNT, "INBOX", 10)) == [1]
+
+
+def test_upgrade_retries_only_incomplete_bodies_and_preserves_verified_parts(tmp_path: Path) -> None:
+    path = tmp_path / "mail.db"
+    store = MailStore(path)
+    bad_encoding = "body base64 transfer encoding was malformed"
+    no_structure = "BODYSTRUCTURE could not be parsed"
+    normal_warning = "MIME header used an unknown charset"
+    items = [
+        replace(message(1, body_text=""), warnings=(normal_warning, bad_encoding)),
+        replace(message(2, body_text="", attachments=()), warnings=(no_structure,)),
+        replace(message(3, body_text=""), warnings=(normal_warning,)),
+        message(4, body_text="", sender="", subject=""),
+        replace(message(5), warnings=(bad_encoding,)),
+    ]
+    uids = {item.uid for item in items}
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, uids, items, {}, 100.0)
+    store.mark_attachment_downloaded(ACCOUNT, "INBOX", 10, 1, "2", tmp_path / "report.pdf")
+    with sqlite3.connect(path) as db:
+        # The older cache may already have the header retry queue.
+        db.execute("DELETE FROM schema_meta WHERE key='body_fetch_retries'")
+
+    store = MailStore(path)
+    assert set(store.fetch_retries(ACCOUNT, "INBOX", 10)) == {1, 2}
+    assert not store.fetch_retries(ACCOUNT, "INBOX", 11)
+    assert not store.fetch_retries(ACCOUNT, "Sent", 10)
+    assert not store.fetch_retries("other@example.com", "INBOX", 10)
+    assert all(not r["headers_pending"] for r in store.after(ACCOUNT, "INBOX", 10, 0, limit=10))
+    failed_again = replace(items[0], warnings=(no_structure,), attachments=(), fetch_error="body")
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, uids, [failed_again, message(2)], {}, 101.0)
+    assert store.read(ACCOUNT, "INBOX", 10, 1)["attachments"][0]["downloaded_path"] == str(tmp_path / "report.pdf")
+    store.apply_folder_sync(ACCOUNT, "INBOX", 10, uids, [message(1)], {}, 102.0)
+    reopened = MailStore(path)
+    assert not reopened.fetch_retries(ACCOUNT, "INBOX", 10)
+    assert reopened.read(ACCOUNT, "INBOX", 10, 1)["body_text"] == "body 1"
+
+
 def test_folder_sync_is_idempotent_and_marks_remote_removal(tmp_path: Path) -> None:
     store = MailStore(tmp_path / "mail.db")
     assert store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1, 2}, [message(1), message(2)], {}, 100.0) == (2, 0, 0)

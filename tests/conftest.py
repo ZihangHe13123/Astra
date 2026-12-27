@@ -29,7 +29,30 @@ _COLLECTION_DIR = pytest.StashKey[str]()
 
 
 @pytest.fixture(autouse=True)
-def _isolate_application_environment(request, monkeypatch):
+def _environment_ends_with_the_test():
+    # Entry points called in-process (the jobs commands, the desktop pages) load the checkout's .env into
+    # os.environ and take the proxy variables out. Later tests must not run with one person's settings.
+    from agent.runtime import process_env
+
+    before = dict(os.environ)
+    private = process_env._kept_credentials.copy()
+    yield
+    for name in os.environ.keys() | before.keys():
+        if name == "PYTEST_CURRENT_TEST":  # pytest's own, different in each phase
+            continue
+        if name not in before:
+            os.environ.pop(name, None)
+        elif os.environ.get(name) != before[name] or name in process_env._kept_credentials or name in private:
+            # os.unsetenv leaves os.environ unchanged, so even an equal value may need restoring.
+            os.environ[name] = before[name]
+            if name in private:
+                os.unsetenv(name)
+    process_env._kept_credentials.clear()
+    process_env._kept_credentials.update(private)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_application_environment(request, monkeypatch, _environment_ends_with_the_test):
     # A test launched by Astra inherits its installation, workspace and provider
     # overrides. Each test must be able to choose those independently. Keep
     # explicit acceptance flags and credentials available to opt-in live tests.
@@ -45,6 +68,16 @@ def _isolate_application_environment(request, monkeypatch):
             or name in keep | {"ASTRA_LIVE_TESTS", "ASTRA_PROVIDER_SMOKE"}
         ):
             monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _wsl_distribution(monkeypatch):
+    # Windows runners have WSL without a distribution, and other systems fake Windows. Tests of WSL
+    # routing need one either way. A test of a computer without WSL replaces this with an empty tuple.
+    from agent.sandbox import wsl
+
+    installed = wsl.registered_distributions() or ("Ubuntu",)
+    monkeypatch.setattr(wsl, "registered_distributions", lambda: installed)
 
 
 @pytest.fixture(autouse=True)

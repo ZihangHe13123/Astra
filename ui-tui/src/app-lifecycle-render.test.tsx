@@ -3,7 +3,7 @@ import test from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
@@ -46,6 +46,10 @@ const localDefinition = {
 const settingsHome = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-"));
 process.env.ASTRA_HOME = settingsHome;
 test.after(() => rmSync(settingsHome, { recursive: true, force: true }));
+const logDirectory = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-logs-"));
+process.env.AGENT_LOG_DIR = logDirectory;
+// The app does not await diagnostic writes; remove at exit so a late one cannot recreate the directory.
+process.on("exit", () => rmSync(logDirectory, { recursive: true, force: true }));
 const { default: App } = await import("./app.js");
 class Input extends PassThrough { isTTY = true; setRawMode() {} ref() { return this; } unref() { return this; } }
 class Output extends Writable {
@@ -413,6 +417,22 @@ test("an earlier turn's replayed done does not end the turn that started after i
   } finally { h.app.unmount(); }
 });
 
+test("outer spaces on a slash command do not send it as user prose or skip its local effect", async () => {
+  const h = await setup();
+  try {
+    const count = h.child.commands.length;
+    await h.submit(" /theme dark ");
+    assert.equal(h.child.commands.length, count);
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /[Tt]heme.*dark/i);
+    await h.submit("/reset  ");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/reset" });
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /Context cleared/);
+    await h.submit("  /compress  ");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/compress" });
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /Compressing context/);
+  } finally { h.app.unmount(); }
+});
+
 test("replayed task starts do not lock an idle composer", async () => {
   const h = await setup();
   try {
@@ -440,14 +460,16 @@ for (const command of ["/retry", "/fixture retry"]) {
   });
 }
 
-for (const [path, prompt] of [["/tmp/photo.PNG", "哈"], ["C:\\cards\\photo.PNG", "哈"], ["/tmp/photo.PNG", ""]]) {
+for (const prompt of ["哈", ""]) {
+  const path = join(settingsHome, "photo  1.PNG");
+  writeFileSync(path, "fixture");
   test(`image path ${path} with prompt ${JSON.stringify(prompt)} reaches the message channel`, async () => {
     const h = await setup();
     try {
       if (prompt) await h.key(prompt);
       await h.key(path);
       await h.key("\r");
-      assert.deepEqual(h.child.commands.at(-1), { type: "message", text: `${path} ${prompt}`.trim() });
+      assert.deepEqual(h.child.commands.at(-1), { type: "message", text: `${path} ${prompt}`.trim(), image_paths: [path] });
       h.child.event({ type: "done" });
       await settle();
       await h.submit("/reset");
@@ -576,6 +598,25 @@ test("yolo commands preserve a live reply and its busy state", async () => {
     }
     await h.submit("second");
     assert.match(h.stdout.chunks.map(stripAnsi).join(""), /⟡ second/, "YOLO acknowledgement must not finish the turn");
+  } finally { h.app.unmount(); }
+});
+
+test("the recent chat switch goes out during a reply and keeps it on screen", async () => {
+  const h = await setup();
+  try {
+    await h.submit("first");
+    h.child.event({ type: "chunk", content: "LIVE RECENT REPLY" });
+    await settle();
+    for (const cmd of ["/memory recent", "/memory recent off"]) {
+      await h.submit(cmd);
+      assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd });
+      h.child.event({ type: "memory_notice", event: "wiki_command", message: "近况互看：已关闭" });
+      await settle();
+      assert.match(h.frame(), /LIVE RECENT REPLY/);
+      assert.match(h.frame(), /近况互看：已关闭/);
+    }
+    await h.submit("second");
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /⟡ second/);
   } finally { h.app.unmount(); }
 });
 
@@ -1933,5 +1974,360 @@ test("a side-command done keeps the active task's composer locked until its own 
     await settle();
     await h.submit("/reset");
     assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+  } finally { h.app.unmount(); }
+});
+
+const pendingWrite = (request_id: string, owner_task?: string) => ({
+  type: "tool_approval_request", request_id, owner_task, call_id: "shared-call", tool_name: "execute_shell",
+  risk: "execute", kind: "host_execution", reason: "review", target: "echo " + request_id, choices: ["once", "deny"],
+});
+
+for (const [name, receipt] of Object.entries({
+  "unscoped error": { type: "error" },
+  "other task error": { type: "error", owner_task: "worker", call_id: "shared-call" },
+  "other request error": { type: "error", request_id: "other" },
+  "late done": { type: "done", request_id: "other" },
+})) {
+  test(`a side event leaves the pending approval and Ctrl+C on the active turn (${name})`, async () => {
+    const h = await setup(135, 38);
+    let exits = 0;
+    const originalExit = process.exit;
+    process.exit = (() => { exits++; }) as typeof process.exit;
+    try {
+      h.child.event({ type: "task_started", task: { id: "parent", request_id: "reply", status: "running" } });
+      h.child.event(pendingWrite("parent-action", "parent"));
+      await settle();
+      h.child.event({ ...receipt, message: "Side command failed" });
+      await settle();
+      await h.key("\x03");
+      assert.equal(exits, 0);
+      assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/cancel" });
+      assert.match(h.frame(), /echo parent-action/);
+      if (receipt.type === "error") assert.match(h.stdout.chunks.map(stripAnsi).join(""), /Side command failed/);
+      h.child.event({ type: "task_status", task: { id: "parent", status: "cancelled" } });
+      await settle();
+      assert.doesNotMatch(h.frame(), /echo parent-action/);
+      await h.submit("/reset");
+      assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+    } finally { process.exit = originalExit; h.app.unmount(); }
+  });
+}
+
+for (const end of ["done", "error"]) {
+  test(`an owned ${end} settles the main approval and leaves a second task's card answerable`, async () => {
+    const h = await setup(125, 35);
+    try {
+      h.child.event({ type: "task_started", task: { id: "parent", request_id: "reply", status: "running" } });
+      h.child.event(pendingWrite("parent-action", "parent"));
+      h.child.event(pendingWrite("worker-action", "worker"));
+      await settle();
+      assert.match(h.frame(), /echo parent-action/);
+      h.child.event({ type: end, request_id: "reply", owner_task: "parent", message: "Ending reply" });
+      await settle();
+      assert.match(h.frame(), /echo worker-action/);
+      h.child.event({ type: "error", message: "Unrelated command failed" });
+      h.child.event({ type: "task_status", task: { id: "parent", status: end === "done" ? "completed" : "failed" } });
+      await settle();
+      assert.match(h.frame(), /echo worker-action/);
+      await h.key("n");
+      assert.deepEqual(h.child.commands.filter(c => c.type === "tool_approval_response").map(c => [c.request_id, c.decision]),
+        [["worker-action", "deny"]]);
+    } finally { h.app.unmount(); }
+  });
+}
+
+test("the parent turn closes only its own approvals, and the worker card stays answerable", async () => {
+  const h = await setup();
+  try {
+    const ask = (request_id: string, call_id: string, owner_task?: string) => h.child.event({
+      type: "tool_approval_request", request_id, call_id, owner_task, tool_name: "execute_shell",
+      risk: "execute", kind: "host_execution", reason: "review", target: "echo " + request_id, choices: ["once", "deny"],
+    });
+    h.child.event({ type: "task_started", task: { id: "parent", status: "running" } });
+    h.child.event({ type: "tool_calls", calls: [{ id: "repeat", name: "execute_shell" }] });
+    ask("parent-action", "repeat");
+    ask("worker-action", "repeat", ""); // A worker's model may choose the same call ID.
+    ask("legacy-worker", "own-call");
+    await settle();
+    assert.match(h.frame(), /echo parent-action/);
+    h.child.event({ type: "done", request_id: "reply" });
+    h.child.event({ type: "task_status", task: { id: "parent", status: "completed" } });
+    await settle();
+    assert.match(h.frame(), /echo worker-action/);
+    assert.equal(h.child.commands.filter(c => c.type === "tool_approval_response").length, 0);
+    h.child.event({ type: "approval_resolved", request_id: "worker-action", state: "timed_out" });
+    await settle();
+    assert.match(h.frame(), /echo legacy-worker/);
+    await h.key("n");
+    const answers = h.child.commands.filter(c => c.type === "tool_approval_response");
+    assert.deepEqual(answers.map(c => [c.request_id, c.decision]), [["legacy-worker", "deny"]]);
+  } finally { h.app.unmount(); }
+});
+
+test("an older worker card cannot inherit the foreground task from a worker-owned tool call", async () => {
+  const h = await setup();
+  try {
+    h.child.event({ type: "task_started", task: { id: "parent", status: "running" } });
+    h.child.event({ type: "tool_calls", owner_task: "worker", calls: [{ id: "shared-call", name: "execute_shell" }] });
+    h.child.event(pendingWrite("legacy-worker"));
+    h.child.event({ type: "task_status", task: { id: "parent", status: "completed" } });
+    await settle();
+    assert.match(h.frame(), /echo legacy-worker/);
+    await h.key("n");
+    assert.equal(h.child.commands.at(-1)?.request_id, "legacy-worker");
+  } finally { h.app.unmount(); }
+});
+
+test("a missed end followed by a missed resume leaves the newer approval answerable", async () => {
+  const h = await setup();
+  try {
+    const start = { type: "task_started", task: { id: "task", status: "running" }, replayable: true };
+    h.child.event({ ...start, generation: "g", sequence: 1, cursor: 1 });
+    h.child.event({ type: "tool_approval_request", request_id: "new", owner_task: "task", tool_name: "execute_shell",
+      risk: "execute", kind: "host_execution", reason: "review", target: "echo newer", choices: ["once", "deny"],
+      generation: "g", sequence: 4, cursor: 4, replayable: true });
+    await settle();
+    assert.match(h.frame(), /echo newer/);
+    h.child.event({ type: "task_status", task: { id: "task", status: "interrupted" }, replayed: true, replayable: true, cursor: 2 });
+    h.child.event({ ...start, replayed: true, cursor: 3 });
+    h.child.event({ type: "event_replay_complete", next_cursor: 4, has_more: false });
+    await settle();
+    assert.match(h.frame(), /echo newer/);
+    await h.key("n");
+    const answers = h.child.commands.filter(c => c.type === "tool_approval_response");
+    assert.deepEqual(answers.map(c => [c.request_id, c.decision]), [["new", "deny"]]);
+  } finally { h.app.unmount(); }
+});
+
+test("a late result cannot remove a different active tool using the same call id", async () => {
+  const h = await setup(155, 35);
+  try {
+    h.child.event({ type: "task_started", task: { id: "task", status: "running" } });
+    h.child.event({ type: "tool_calls", event_id: "new", calls: [{ id: "same", name: "read_file", arguments: "{}" }] });
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    const result = { type: "tool_result", call_id: "same", name: "read_file", output: "ok", error: "" };
+    h.child.event({ ...result, opening_event_id: "old" });
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    h.child.event({ ...result, opening_event_id: "new" });
+    await settle();
+    assert.doesNotMatch(h.frame(), /RUN READ/);
+  } finally { h.app.unmount(); }
+});
+
+test("a terminal receipt reports a missing foreground tool result once without claiming it succeeded", async () => {
+  const h = await setup(105, 35);
+  try {
+    h.child.event({ type: "task_started", task: { id: "task", status: "running" }, cursor: 1, replayable: true });
+    h.child.event({ type: "tool_calls", owner_task: "task", calls: [{ id: "call", name: "write_file" }], cursor: 2, replayable: true });
+    await settle();
+    h.child.event({ type: "done", request_id: "reply", cursor: 3, replayable: true });
+    h.child.event({ type: "task_status", task: { id: "task", status: "completed" }, cursor: 4, replayable: true });
+    await settle();
+    assert.equal(h.frame().split("结果待核实").length - 1, 1);
+    assert.doesNotMatch(h.frame(), /RUN WRITE|LAST ✓ WRITE/);
+    await h.submit("/reset");
+    assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+  } finally { h.app.unmount(); }
+});
+
+test("replaying the previous end cannot hide a visible tool from a missed resume", async () => {
+  const h = await setup(155, 35);
+  try {
+    const start = { type: "task_started", task: { id: "task", status: "running" }, replayable: true };
+    h.child.event({ ...start, generation: "g", sequence: 1, cursor: 1 });
+    h.child.event({ type: "tool_calls", event_id: "batch", owner_task: "task", calls: [{ id: "c", name: "read_file" }],
+      generation: "g", sequence: 4, cursor: 4, replayable: true });
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    h.child.event({ type: "task_status", task: { id: "task", status: "interrupted" }, replayed: true, replayable: true, cursor: 2 });
+    h.child.event({ ...start, replayed: true, cursor: 3 });
+    h.child.event({ type: "event_replay_complete", next_cursor: 4, has_more: false });
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    h.child.event({ type: "tool_result", opening_event_id: "batch", call_id: "c", name: "read_file", output: "ok", error: "" });
+    h.child.event({ type: "task_status", task: { id: "task", status: "completed" }, cursor: 5, replayable: true });
+    await settle();
+    assert.doesNotMatch(h.frame(), /RUN READ|结果待核实/);
+  } finally { h.app.unmount(); }
+});
+
+for (const mode of ["lost", "seen", "legacy"]) {
+  test(`a missed transition to another task keeps its live tool and composer lock (done ${mode})`, async () => {
+    const h = await setup(155, 35);
+    try {
+      const live = (cursor: number, event: object) =>
+        h.child.event({ ...event, generation: "g", sequence: cursor, cursor, replayable: true, event_id: `E${cursor}` });
+      const replay = (cursor: number, event: object) =>
+        h.child.event({ ...event, replayed: true, sequence: cursor, cursor, replayable: true, event_id: `E${cursor}` });
+      const batch = { type: "tool_calls", calls: [{ id: "c", name: "read_file" }],
+        ...(mode === "legacy" ? {} : { owner_task: "bbbbbb" }) };
+      live(1, { type: "task_started", task: { id: "aaaaaa", status: "running" } });
+      if (mode === "seen") live(2, { type: "done", request_id: "first" });
+      live(5, batch);
+      await settle();
+      assert.match(h.frame(), /RUN READ/);
+      const after = mode === "seen" ? 2 : 1;
+      if (mode === "seen") {
+        await h.submit("/reset");
+        assert.equal(h.child.commands.some(c => c.cmd === "/reset"), false);
+      }
+      assert.deepEqual(h.child.commands.filter(c => c.type === "event_replay").map(c => c.after_cursor), [after]);
+      if (after === 1) replay(2, { type: "done" });
+      replay(3, { type: "task_status", task: { id: "aaaaaa", status: "completed" } });
+      replay(4, { type: "task_started", task: { id: "bbbbbb", status: "running" } });
+      replay(5, batch);
+      h.child.event({ type: "event_replay_complete", after_cursor: after, next_cursor: 5, has_more: false });
+      await settle();
+      assert.match(h.frame(), /RUN READ/);
+      await h.submit("/reset");
+      assert.equal(h.child.commands.some(c => c.cmd === "/reset"), false);
+      h.child.event({ type: "tool_result", call_id: "c", name: "read_file", output: "ok", error: "",
+        ...(mode === "legacy" ? {} : { opening_event_id: "E5" }) });
+      live(6, { type: "task_status", task: { id: "bbbbbb", status: "completed" } });
+      await settle();
+      assert.doesNotMatch(h.frame(), /RUN READ|结果待核实/);
+      await h.submit("/reset");
+      assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+    } finally { h.app.unmount(); }
+  });
+}
+
+test("a repeated id in a later batch keeps the missing result visible and displays the new tool", async () => {
+  const h = await setup(155, 35);
+  try {
+    h.child.event({ type: "task_started", task: { id: "task", status: "running" } });
+    const batch = (event_id: string, name: string) =>
+      h.child.event({ type: "tool_calls", event_id, owner_task: "task", calls: [{ id: "same", name }] });
+    batch("one", "write_file");
+    await settle();
+    assert.match(h.frame(), /RUN WRITE/);
+    batch("two", "read_file");
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    h.child.event({ type: "tool_result", call_id: "same", name: "read_file", opening_event_id: "two", output: "ok", error: "" });
+    h.child.event({ type: "task_status", task: { id: "task", status: "completed" } });
+    await settle();
+    assert.equal(h.frame().split("结果待核实").length - 1, 1);
+    assert.doesNotMatch(h.frame(), /RUN READ|RUN WRITE|LAST ✓ WRITE/);
+  } finally { h.app.unmount(); }
+});
+
+test("a live terminal before replay retires a later tool even if its start and result were lost", async () => {
+  for (const legacy of [false, true]) {
+    const h = await setup(155, 35);
+    try {
+      const frames = [
+        { type: "task_started", task: { id: "first", status: "running" } },
+        { type: "task_status", task: { id: "first", status: "completed" } },
+        { type: "task_started", task: { id: "next", status: "running" } },
+        { type: "tool_calls", calls: [{ id: "call", name: "write_file" }], ...(legacy ? {} : { owner_task: "next" }) },
+        { type: "task_status", task: { id: "next", status: "completed" } },
+      ].map((event, i) => ({ ...event, cursor: i + 1, sequence: i + 1, event_id: "e" + i, replayable: true }));
+      for (const i of [0, 3, 4]) h.child.event({ ...frames[i], generation: "g" });
+      for (const frame of frames.slice(1)) h.child.event({ ...frame, replayed: true });
+      h.child.event({ type: "event_replay_complete", after_cursor: 1, next_cursor: 5, has_more: false });
+      await settle();
+      assert.doesNotMatch(h.frame(), /RUN WRITE/);
+      assert.equal(h.frame().split("结果待核实").length - 1, 1);
+      await h.submit("/reset");
+      assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+    } finally { h.app.unmount(); }
+  }
+});
+
+test("a gap in a live generation can recover the whole running turn and retire a previous batch", async () => {
+  const h = await setup(155, 35);
+  try {
+    const emit = (cursor: number, event: object, replayed = false) => h.child.event({
+      ...event, sequence: cursor, cursor, replayable: true, event_id: "e" + cursor, ...(replayed ? { replayed } : { generation: "g" }),
+    });
+    emit(1, { type: "task_started", task: { id: "old", status: "running" } });
+    emit(2, { type: "tool_calls", owner_task: "old", calls: [{ id: "one", name: "write_file" }] });
+    emit(3, { type: "done", request_id: "first" });
+    h.child.event({ type: "model_info", model: "test", total_tokens: 0, context_pct: 0, sequence: 7, generation: "g", cursor: 6, replayable: false });
+    emit(4, { type: "task_status", task: { id: "old", status: "completed" } }, true);
+    emit(5, { type: "task_started", task: { id: "next", status: "running" } }, true);
+    emit(6, { type: "tool_calls", owner_task: "next", calls: [{ id: "two", name: "read_file" }] }, true);
+    h.child.event({ type: "event_replay_complete", after_cursor: 3, next_cursor: 6, has_more: false });
+    await settle();
+    assert.match(h.frame(), /RUN READ/);
+    assert.doesNotMatch(h.frame(), /RUN WRITE/);
+    await h.submit("/reset");
+    assert.equal(h.child.commands.some(c => c.cmd === "/reset"), false);
+    emit(8, { type: "task_status", task: { id: "next", status: "completed" } });
+    await settle();
+    assert.doesNotMatch(h.frame(), /RUN READ/);
+  } finally { h.app.unmount(); }
+});
+
+test("a recovered later batch with a reused id retires the old tool and warns once per superseded batch", async () => {
+  for (const legacy of [false, true]) {
+    const h = await setup(155, 35);
+    try {
+      const batch = (name: string) => ({ type: "tool_calls", calls: [{ id: "c", name }],
+        ...(legacy ? {} : { owner_task: "task" }) });
+      const frames = [
+        { type: "task_started", task: { id: "task", status: "running" } },
+        batch("write_file"), batch("list_directory"), batch("read_file"),
+        { type: "tool_progress", name: "read_file", call_id: "c", stage: "running", status: "running" },
+      ].map((event, i) => ({ ...event, cursor: i + 1, event_id: "E" + (i + 1), replayable: true }));
+      h.child.event({ ...frames[0], generation: "g", sequence: 1 });
+      h.child.event({ ...frames[1], generation: "g", sequence: 2 });
+      // Both receipts and both following openings were missed. The live progress exposes the gap.
+      h.child.event({ ...frames[4], generation: "g", sequence: 7 });
+      await settle();
+      assert.deepEqual(h.child.commands.filter(c => c.type === "event_replay").map(c => c.after_cursor), [2]);
+      for (const frame of frames.slice(2)) {
+        h.child.event({ ...frame, sequence: frame.cursor, replayed: true });
+        h.child.event({ ...frame, sequence: frame.cursor, replayed: true });
+      }
+      h.child.event({ type: "event_replay_complete", after_cursor: 2, next_cursor: 5, has_more: false });
+      await settle();
+      assert.match(h.frame(), /RUN READ/);
+      assert.doesNotMatch(h.frame(), /RUN WRITE/);
+      h.child.event({ type: "tool_result", name: "read_file", call_id: "c", output: "ok", error: "",
+        ...(legacy ? {} : { opening_event_id: "E4" }) });
+      h.child.event({ type: "task_status", task: { id: "task", status: "completed" }, cursor: 6, replayable: true });
+      await settle();
+      assert.equal(h.frame().split("结果待核实").length - 1, 2);
+      assert.doesNotMatch(h.frame(), /RUN READ|RUN WRITE|LAST ✓ WRITE/);
+      await h.submit("/reset");
+      assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+    } finally { h.app.unmount(); }
+  }
+});
+
+test("Unicode line separators stay inside one backend reply", async () => {
+  const h = await setup();
+  try {
+    h.child.event({ type: "chunk", content: "before-marker\u2028middle-marker\u2029after-marker" });
+    h.child.event({ type: "done" });
+    await settle();
+    const output = stripAnsi(h.stdout.chunks.join(""));
+    assert.match(output, /before-marker[\s\S]*middle-marker[\s\S]*after-marker/);
+    assert.doesNotMatch(output, /A response update could not be displayed/);
+  } finally { h.app.unmount(); }
+});
+
+test("ordinary input keeps image mentions, URLs, punctuation, indentation and spaces verbatim", async () => {
+  const h = await setup();
+  try {
+    for (const text of [
+      "看看 https://example.com/a.png 这个链接为什么 404",
+      "BUG: 点按钮以后 icon.png 不显示",
+      "把 assets/new.png 改名成 public/logo.png，旧的删掉",
+      "printf 'a    b'  &&  echo  done",
+      "  before   and   after  ",
+      "一个本地路径 /missing/report.png  和另一个 C:\\other\\logo.png",
+      "    first line\n    second   line\n",
+      '请把 "./assets/logo.png" 重新打包',
+    ]) {
+      const count = h.child.commands.length;
+      await h.submit(text);
+      assert.deepEqual(h.child.commands.slice(count).filter(c => c.type === "message"), [{ type: "message", text }]);
+      h.child.event({ type: "done" }); await settle();
+    }
   } finally { h.app.unmount(); }
 });

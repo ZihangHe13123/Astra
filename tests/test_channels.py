@@ -9,7 +9,7 @@ from websockets.asyncio.client import connect
 
 from agent.channels import onebot
 from agent.channels.base import ChannelAdapter, ChannelImage, ChannelMessage
-from agent.channels.config import ChannelsConfig, OneBotConfig, load_channels_config
+from agent.channels.config import ChannelsConfig, OneBotConfig, channels_config_path, load_channels_config
 from agent.channels.manager import ChannelManager, is_address_in_use
 from agent.channels.media import download_image_data_url
 from agent.channels.onebot import OneBotAdapter
@@ -53,6 +53,33 @@ def test_channel_config_is_opt_in_and_supports_env_override(tmp_path, monkeypatc
 
     monkeypatch.setenv("ASTRA_QQ_ENABLED", "1")
     assert load_channels_config(path).onebot.enabled is True
+
+
+def test_channels_config_path_uses_astra_home(tmp_path, monkeypatch):
+    home = tmp_path / "user data"
+    home.mkdir()
+    monkeypatch.setenv("ASTRA_HOME", str(home))
+    (home / "channels.json").write_text(json.dumps({"weixin": {"enabled": True}}))
+    assert channels_config_path() == home / "channels.json"
+    assert load_channels_config().weixin.enabled
+
+
+def test_channels_config_path_in_source_checkout(without_astra_home):
+    assert channels_config_path() == Path(__file__).resolve().parents[1] / ".astra" / "channels.json"
+
+
+def test_channels_config_path_prefers_explicit_path_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASTRA_CHANNEL_CONFIG", str(tmp_path / "override.json"))
+    assert channels_config_path() == tmp_path / "override.json"
+    assert channels_config_path(tmp_path / "explicit.json") == tmp_path / "explicit.json"
+
+
+def test_channels_config_path_follows_home_changes_after_import(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTRA_HOME", raising=False)
+    initial = channels_config_path()
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "next"))
+    assert channels_config_path() == tmp_path / "next" / "channels.json" != initial
 
 
 def test_channel_session_names_are_stable_and_isolated():
@@ -404,7 +431,7 @@ def test_channel_manager_rolls_back_partially_started_adapter():
         else:
             raise AssertionError("manager.start() should propagate adapter failure")
         assert adapter.stopped is True
-        assert manager.statuses() == [{"name": "failing", "running": False}]
+        assert manager.statuses() == [{"name": "failing", "running": False, "error": "RuntimeError"}]
 
     asyncio.run(scenario())
 
@@ -446,6 +473,38 @@ def test_agent_channel_router_restores_tui_context_and_isolates_chats(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("streamed", [True, False])
+def test_grant_notice_reaches_only_the_current_chat_and_is_not_archived(tmp_path, streamed):
+    from agent.channels.router import channel_turn_notices
+
+    class WithNotice(FakeAgent):
+        async def reply_stream(self, message):
+            if message.get_text() == "first":
+                channel_turn_notices.get().append("仅本会话有效")
+            async for chunk in super().reply_stream(message):
+                yield chunk
+
+    async def scenario():
+        archived, sent = [], []
+
+        async def archive(session, role, text, **kwargs):
+            archived.append(text)
+
+        async def send(text):
+            sent.append(text)
+
+        router = AgentChannelRouter(WithNotice(tmp_path / "tui.json"), asyncio.Lock(), tmp_path, archive=archive)
+        first = ChannelMessage("weixin", "owner", "owner", "first", local_tools=True)
+        answer = await router.handle(first, reply_sink=send if streamed else None)
+        assert ("".join(sent) + answer).count("仅本会话有效") == 1
+        assert "仅本会话" not in str(archived) and "first" in str(archived)
+        assert "仅本会话" not in str(router._contexts[channel_session_name(first)].messages)
+        assert channel_turn_notices.get() is None
+        assert "仅本会话" not in await router.handle(ChannelMessage("qq", "peer", "peer", "second", local_tools=True))
+
+    asyncio.run(scenario())
+
+
 def test_a_reply_the_model_had_to_be_asked_for_again_carries_no_error_notice(tmp_path, provider):
     """A real agent on a loopback model whose first response says nothing: the runtime discards it and
     asks again. The router used to open the reply with the notice of that, in brackets."""
@@ -466,7 +525,7 @@ def test_a_reply_the_model_had_to_be_asked_for_again_carries_no_error_notice(tmp
         async def reply_sink(text: str):
             emitted.append(text)
 
-        return await router.handle(ChannelMessage("weixin", "owner", "owner", "在吗"), reply_sink)
+        return await router.handle(ChannelMessage("weixin", "owner", "owner", "在吗", local_tools=True), reply_sink)
 
     assert asyncio.run(scenario()) == "" and emitted == ["在的。"]
     assert len(provider.requests) == 2
@@ -508,7 +567,8 @@ def test_a_file_sent_with_a_request_is_read_but_a_job_records_only_what_the_pers
                            progressive_tools=False, query_profile_enabled=False)
         agent.context.set_session(str(tmp_path / "window.json"))
         router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path)
-        return await router.handle(ChannelMessage("weixin", "owner", "owner", "十分钟后提醒我喝茶", attachments=agenda))
+        return await router.handle(ChannelMessage(
+            "weixin", "owner", "owner", "十分钟后提醒我喝茶", attachments=agenda, local_tools=True))
 
     assert asyncio.run(scenario()) == "好，十分钟后提醒你。"
     assert len(approvals) == 1
@@ -985,7 +1045,7 @@ def test_new_starts_a_new_conversation_that_survives_a_restart_and_keeps_the_old
     sessions.mkdir()
 
     async def say(router, channel, text, sender="u1"):
-        return await router.handle(ChannelMessage(channel, sender, sender, text))
+        return await router.handle(ChannelMessage(channel, sender, sender, text, local_tools=channel == "weixin"))
 
     async def scenario():
         router = AgentChannelRouter(FakeAgent(tmp_path / "tui.json"), asyncio.Lock(), sessions)
@@ -1010,3 +1070,262 @@ def test_new_starts_a_new_conversation_that_survives_a_restart_and_keeps_the_old
 
     assert said(old) == ["第一句"], "the old conversation is kept, and /new is not part of any"
     assert said(new) == ["新的开始", "还在吗"]
+
+
+def test_cancelling_channel_startup_closes_all_acquired_adapters():
+    class Interrupted(FakeAdapter):
+        name = "interrupted"
+
+        async def start(self):
+            self.started = True
+            raise asyncio.CancelledError
+
+    async def scenario():
+        async def handler(message, reply_sink=None):
+            return "ok"
+
+        first, second = FakeAdapter(handler), Interrupted(handler)
+        manager = ChannelManager(ChannelsConfig(), handler, adapters=[first, second])
+        with pytest.raises(asyncio.CancelledError):
+            await manager.start()
+        assert first.stopped and second.stopped
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("overlap", ["disable", "replace", "stop", "retry"])
+def test_channel_start_is_serialized_with_other_lifecycle_operations(overlap):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(message, _reply=None):
+            return message.text
+
+        class WaitingAdapter(FakeAdapter):
+            starts = 0
+
+            async def start(self):
+                self.starts += 1
+                await super().start()
+                entered.set()
+                await release.wait()
+
+        old, new = WaitingAdapter(handler), FakeAdapter(handler)
+        manager = ChannelManager(ChannelsConfig(), handler, adapters=[old])
+        starting = asyncio.create_task(manager.start())
+        await asyncio.wait_for(entered.wait(), 2)
+        if overlap == "stop":
+            change = manager.stop()
+        elif overlap == "retry":
+            change = manager.start()
+        else:
+            change = manager.replace(old.name, new if overlap == "replace" else None)
+        other = asyncio.create_task(change)
+        await asyncio.sleep(0)
+        release.set()
+        try:
+            await asyncio.wait_for(asyncio.gather(starting, other), 2)
+            assert old.starts == 1
+            assert old.running == (overlap == "retry")
+            assert new.running == (overlap == "replace")
+        finally:
+            await manager.stop()
+        assert not old.running and not new.running
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_a_channel_retry_preserves_the_healthy_channel():
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def handler(message, _reply=None):
+            return message.text
+
+        class RetryingAdapter(FakeAdapter):
+            name = "qq"
+
+            async def start(self):
+                if not self.started:
+                    self.started = True
+                    raise OSError(48, "busy")
+                self.stopped = False
+                entered.set()
+                await asyncio.Event().wait()
+
+        qq, chat = RetryingAdapter(handler), FakeAdapter(handler)
+        manager = ChannelManager(ChannelsConfig(), handler, adapters=[qq, chat])
+        await manager.start()
+        try:
+            retry = asyncio.create_task(manager.start())
+            await asyncio.wait_for(entered.wait(), 2)
+            retry.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await retry
+            assert not qq.running and chat.running
+        finally:
+            await manager.stop()
+        assert not chat.running
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("operation", ["stop", "replace"])
+def test_cancelling_channel_shutdown_settles_the_adapter_before_releasing_it(operation):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(message, _reply=None):
+            return message.text
+
+        class Closing(FakeAdapter):
+            name = "closing"
+
+            async def stop(self):
+                entered.set()
+                await release.wait()
+                await super().stop()
+
+        healthy, old, new = FakeAdapter(handler), Closing(handler), Closing(handler)
+        manager = ChannelManager(ChannelsConfig(), handler, adapters=[healthy, old])
+        await manager.start()
+        try:
+            action = asyncio.create_task(manager.stop() if operation == "stop" else manager.replace(old.name, new))
+            await asyncio.wait_for(entered.wait(), 2)
+            action.cancel()
+            await asyncio.sleep(0)
+            action.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(action, 2)
+            assert not old.running and not new.running
+            assert healthy.running == (operation == "replace")
+        finally:
+            release.set()
+            await manager.stop()
+        assert not healthy.running
+
+    asyncio.run(scenario())
+
+
+def test_channel_model_setup_failure_does_not_take_the_window(tmp_path):
+    def unavailable(_channel):
+        raise RuntimeError("model unavailable")
+
+    agent = FakeAgent(tmp_path / "window.json")
+    previous = (agent.context, agent.llm)
+    router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path, model_for=unavailable)
+    message = ChannelMessage("qq", "42", "42", "hello")
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        asyncio.run(router.handle(message))
+    assert not router.borrower and agent.context is previous[0] and agent.llm is previous[1]
+    assert not router.turn_lock.locked()
+
+
+@pytest.mark.parametrize("stage", ["start", "finish"])
+def test_cancelled_qq_turn_drains_its_task_before_returning_the_window(tmp_path, stage):
+    import threading
+
+    from agent.runtime.task_store import TaskStore
+
+    async def scenario():
+        started, release = threading.Event(), threading.Event()
+        writes = []
+
+        class Journal(TaskStore):
+            def start_run(self, *args, **kwargs):
+                row = super().start_run(*args, **kwargs)
+                if stage == "start":
+                    started.set()
+                    assert release.wait(6)
+                return row
+
+            def finish_run(self, *args, **kwargs):
+                if stage == "finish":
+                    started.set()
+                    assert release.wait(6)
+                super().finish_run(*args, **kwargs)
+                writes.append(args[1])
+
+        agent = FakeAgent(tmp_path / "window.json")
+        window, model = agent.context, agent.llm
+        tasks = Journal(tmp_path / "tasks.db")
+        router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path, tasks=tasks, model_for=lambda _: object())
+        peer = ChannelMessage("qq", "42", "42", "hello")
+        action = asyncio.create_task(router.handle(peer))
+        try:
+            assert await asyncio.to_thread(started.wait, 4)
+            for _ in range(3):
+                action.cancel()
+                await asyncio.sleep(0)
+            assert not action.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(action, 4)
+        finally:
+            release.set()
+        assert agent.context is window and agent.llm is model and not router.borrower
+        assert not router.turn_lock.locked()
+        [row] = TaskStore(tasks.path).list_tasks()
+        assert writes == [row["status"]] == ["cancelled" if stage == "start" else "completed"]
+        assert await router.handle(peer) and agent.context is window and not router.borrower
+
+    asyncio.run(scenario())
+
+
+def test_bom_channels_load_and_update_preserve_other_settings(tmp_path, monkeypatch):
+    from agent.channels.config import set_channel_setting
+
+    monkeypatch.delenv("ASTRA_QQ_ENABLED", raising=False)
+    path = tmp_path / "channels.json"
+    original = {"qq": {"enabled": True, "allow_users": ["321"]}, "weixin": {"model": "old"}, "extra": "保留"}
+    path.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8-sig")
+    saved = load_channels_config(path)
+    assert saved.onebot.enabled and saved.onebot.allow_users == ("321",)
+    assert load_channels_config(path, strict=True) == saved
+    set_channel_setting("weixin", "model", "updated", path)
+    assert json.loads(path.read_text(encoding="utf-8-sig")) == {**original, "weixin": {"model": "updated"}}
+
+
+def test_unreadable_channels_warn_without_logging_contents_or_overwriting(tmp_path, monkeypatch, caplog):
+    from agent.channels.config import set_channel_setting
+    from agent.runtime.json_preferences import UnreadablePreferences
+
+    monkeypatch.delenv("ASTRA_QQ_ENABLED", raising=False)
+    path = tmp_path / "channels.json"
+    path.write_text('{"qq":PRIVATE_WORD', encoding="utf-8-sig")
+    original = path.read_bytes()
+    assert not load_channels_config(path).enabled
+    assert "channels.json" in caplog.text and "PRIVATE_WORD" not in caplog.text
+    with pytest.raises(ValueError):
+        load_channels_config(path, strict=True)
+    with pytest.raises(UnreadablePreferences):
+        set_channel_setting("qq", "enabled", True, path)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("segments", [True, False])
+@pytest.mark.parametrize("ids", [("42", "all"), ("all", "42"), ("all",)])
+def test_group_mention_of_everyone_does_not_cancel_or_replace_a_direct_mention(ids, segments):
+    async def scenario():
+        seen = []
+
+        async def handler(message, reply_sink=None):
+            seen.append(message.text)
+            return "ok"
+
+        adapter = OneBotAdapter(OneBotConfig(group_require_mention=True, allow_users=("10001",)), handler)
+        connection = FakeConnection()
+        if segments:
+            message = [{"type": "at", "data": {"qq": number}} for number in ids]
+            message.append({"type": "text", "data": {"text": " hi"}})
+        else:
+            message = "".join(f"[CQ:at,qq={number}]" for number in ids) + " hi"
+        await adapter._handle_payload(connection, {
+            "post_type": "message", "message_type": "group", "self_id": 42,
+            "user_id": 10001, "group_id": 20002, "message": message,
+        })
+        assert seen == (["hi"] if "42" in ids else [])
+        assert len(connection.sent) == len(seen)
+
+    asyncio.run(scenario())

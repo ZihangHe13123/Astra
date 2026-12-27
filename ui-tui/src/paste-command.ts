@@ -52,7 +52,7 @@ export function consumeBracketedPasteChunk(buffer: string | null, chunk: string)
   };
 }
 
-function inputChange(previousValue: string, nextValue: string): InputChange {
+export function inputChange(previousValue: string, nextValue: string): InputChange {
   let start = 0;
   const sharedLength = Math.min(previousValue.length, nextValue.length);
   while (start < sharedLength && previousValue[start] === nextValue[start]) start += 1;
@@ -186,5 +186,5 @@ export function resolvePastedTextSubmitText(
   for (const attachment of attachments) {
     result = result.split(attachment.label).join(attachment.content);
   }
-  return result.trim();
+  return result;
 }

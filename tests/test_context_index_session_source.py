@@ -833,121 +833,30 @@ def test_recency_equal_timestamps_order_by_private_identity_not_message_id(tmp_p
     assert [item.locator.secondary for item in result.recency[:2]] == expected
 
 
-def test_candidate_descriptions_sanitize_paths_sql_and_exceptions(tmp_path):
-    path = tmp_path / "sanitized-descriptions.db"
+def test_candidate_descriptions_hide_paths_and_keep_the_rest(tmp_path):
+    path = tmp_path / "descriptions.db"
     connection = _create_recall_database(path)
-    unsafe_contents = [
-        r"review paths /Users/alice/private/project.py and C:\Users\alice\secret.py",
-        "SELECT review_secret FROM private_table WHERE enabled = 1",
-        "review ordinary recovery notes",
-    ]
-    session_rows = [
-        ("path", "Review paths", unsafe_contents[0]),
-        ("sql", "Database review", unsafe_contents[1]),
-        ("exception", "ValueError: review_title_secret", unsafe_contents[2]),
-        ("ordinary", "Migration review", "review the useful migration summary"),
-    ]
-    for session_id, title, content in session_rows:
-        _add_session(
-            connection,
-            session_id,
-            title,
-            WORKSPACE.key,
-            [("assistant", content, NOW - len(session_rows))],
-        )
-    connection.commit()
-    connection.close()
-
-    result = SessionRecommendationSource(path).recommend(
-        "review", WORKSPACE, "current", frozenset(), NOW
-    )
-    descriptions = {item.private_text: item.description for item in result.relevance}
-
-    path_description = descriptions[unsafe_contents[0]]
-    assert "/Users/alice/private/project.py" not in path_description
-    assert r"C:\Users\alice\secret.py" not in path_description
-    assert "Review paths" in path_description
-    assert "SELECT" not in descriptions[unsafe_contents[1]]
-    assert "review_secret" not in descriptions[unsafe_contents[1]]
-    assert "ValueError" not in descriptions[unsafe_contents[2]]
-    assert "review_title_secret" not in descriptions[unsafe_contents[2]]
-    assert "useful migration summary" in descriptions["review the useful migration summary"]
-    assert all(item.project_label == WORKSPACE.label for item in result.relevance)
-
-
-def test_candidate_descriptions_sanitize_embedded_sensitive_signatures(tmp_path):
-    path = tmp_path / "embedded-sensitive-descriptions.db"
-    connection = _create_recall_database(path)
-    unsafe_contents = {
-        "windows-forward-slashes": "review C:/Users/alice/private/project.py now",
-        "sql-mid-sentence": (
-            "review query SELECT secret_column FROM private_table before merge"
-        ),
-        "exception-after-punctuation": "failure=ValueError: private detail",
+    contents = {
+        r"review paths /Users/alice/project.py and C:\Users\alice\secret.py": "review paths [path] and [path]",
+        "review C:/Users/alice/project.py now": "review [path] now",
+        "review SELECT total FROM orders WHERE paid = 1": None,
+        "review failure=ValueError: bad date in row 7": None,
+        "review Traceback (most recent call last): /Users/alice/app.py, line 3":
+            "review Traceback (most recent call last): [path], line 3",
+        "review: select a model from the menu": None,
     }
-    for session_id, content in unsafe_contents.items():
-        _add_session(
-            connection,
-            session_id,
-            f"Review {session_id}",
-            WORKSPACE.key,
-            [("assistant", content, NOW - 1)],
-        )
+    for index, content in enumerate(contents):
+        _add_session(connection, f"s{index}", f"TypeError: title {index}", WORKSPACE.key,
+                     [("assistant", content, NOW - index - 1)])
     connection.commit()
     connection.close()
 
-    source = SessionRecommendationSource(path)
-    for query, content, sensitive in (
-        (
-            "review",
-            unsafe_contents["windows-forward-slashes"],
-            "C:/Users/alice/private/project.py",
-        ),
-        (
-            "review",
-            unsafe_contents["sql-mid-sentence"],
-            "SELECT secret_column FROM private_table",
-        ),
-        (
-            "failure",
-            unsafe_contents["exception-after-punctuation"],
-            "ValueError: private detail",
-        ),
-    ):
-        result = source.recommend(query, WORKSPACE, "current", frozenset(), NOW)
-        description = next(
-            item.description for item in result.relevance if item.private_text == content
-        )
-        assert sensitive not in description
+    result = SessionRecommendationSource(path).recommend("review", WORKSPACE, "current", frozenset(), NOW)
 
-
-def test_candidate_descriptions_preserve_ordinary_select_from_text(tmp_path):
-    path = tmp_path / "ordinary-select-descriptions.db"
-    connection = _create_recall_database(path)
-    ordinary_contents = (
-        "Select a model from the menu",
-        "Select the best option from these alternatives",
-        "Select a model from the menu, then compare the results",
-    )
-    for index, content in enumerate(ordinary_contents):
-        _add_session(
-            connection,
-            f"ordinary-{index}",
-            "Ordinary selection guidance",
-            WORKSPACE.key,
-            [("assistant", content, NOW - index - 1)],
-        )
-    connection.commit()
-    connection.close()
-
-    result = SessionRecommendationSource(path).recommend(
-        "select", WORKSPACE, "current", frozenset(), NOW
-    )
-    descriptions = {item.private_text: item.description for item in result.relevance}
-
-    assert descriptions[ordinary_contents[0]].endswith(ordinary_contents[0])
-    assert descriptions[ordinary_contents[1]].endswith(ordinary_contents[1])
-    assert descriptions[ordinary_contents[2]].endswith(ordinary_contents[2])
+    assert {item.private_text: item.description for item in result.relevance} == {
+        content: f"TypeError: title {index}: {shown or content}"
+        for index, (content, shown) in enumerate(contents.items())
+    }
 
 
 def test_active_context_fingerprints_use_only_ordered_multimodal_text():

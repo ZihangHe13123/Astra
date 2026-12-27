@@ -1,7 +1,8 @@
 import React from "react";
 import { describeTool } from "@astra/ui-core/tool-activity";
 import stringWidth from "string-width";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import type { GenerationProgress, GenerationStats, ToolCallInfo, ToolProgressInfo, WorkingMemory } from "../types.js";
 import { generationProgressLabel } from "../generation-progress.js";
 import type { ToolResultRecord } from "../tool-results.js";

@@ -3,8 +3,9 @@
 from datetime import date, datetime, time, timedelta, tzinfo
 
 from agent.runtime.jobs.calendar import DEFAULT_QUIET_HOURS, local_timezone_name, quiet_until, zone
+from agent.runtime.peer_link import PERSONAL_NAME
 
-PLACES = {"personal": "个人对话", "weixin": "微信"}
+PLACES = {"personal": f"和 {PERSONAL_NAME} 的对话", "weixin": "微信"}
 _WEEKDAYS = "一二三四五六日"
 
 

@@ -6,12 +6,15 @@ from agent.runtime.paths import state_path
 
 import os
 import logging
+import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from agent.runtime.deepseek import DEEPSEEK_FLASH, DEEPSEEK_VISION_MODELS, canonical_deepseek_model
+from agent.runtime.json_preferences import preference_lock
 # Re-exported for its callers here; the rule lives with the runtime, which subagents also use.
 from agent.runtime.prompt_budget import prompt_token_budget as prompt_token_budget
 from agent.runtime.vision_policy import VisionPreprocessPolicy, parse_vision_preprocess_policy
@@ -220,6 +223,13 @@ def _models_from_file(path: Path) -> dict[str, dict[str, Any]]:
     return {str(name): raw for name, raw in models.items() if isinstance(raw, dict)}
 
 
+def _awaits_address(raw: dict[str, Any]) -> bool:
+    """An optional preset for the user's own server, whose address they have not set: nothing to
+    offer yet. Any other model without an address is a mistake in the file and is reported."""
+    return (raw.get("optional") is True and not str(raw.get("base_url", "")).strip()
+            and not os.getenv(str(raw.get("base_url_env", "")).strip(), "").strip())
+
+
 def model_profiles() -> dict[str, ModelProfile]:
     """Load bundled profiles plus optional user overrides."""
     bundled = DEFAULT_MODELS_PATH if DEFAULT_MODELS_PATH.exists() else PACKAGED_MODELS_PATH
@@ -231,7 +241,8 @@ def model_profiles() -> dict[str, ModelProfile]:
             raw_profiles.update(_models_from_file(override))
         except ValueError as exc:
             logger.warning("ignoring invalid user model config path=%s error=%s", override, exc)
-    profiles = {name: _profile_from_data(name, raw) for name, raw in raw_profiles.items()}
+    profiles = {name: _profile_from_data(name, raw) for name, raw in raw_profiles.items()
+                if not _awaits_address(raw)}
     # Retired official user entries must not downgrade the canonical Flash
     # profile or reappear as duplicate choices. Custom endpoint IDs survive.
     return {
@@ -241,14 +252,18 @@ def model_profiles() -> dict[str, ModelProfile]:
     }
 
 
-def save_model_profile(name: str, profile: ModelProfile, path: Path | None = None) -> Path:
-    """Persist a user-defined connection without storing its secret value."""
+def _profile_bytes(target: Path, before: bytes | None, name: str, profile: ModelProfile) -> bytes:
     if not name.strip() or any(ch.isspace() for ch in name):
         raise ValueError("Model profile name must be non-empty and contain no spaces")
     if yaml is None:
         raise RuntimeError("PyYAML is required to save model profiles")
-    target = path or Path(os.getenv("AGENT_USER_MODELS_FILE", str(USER_MODELS_PATH))).expanduser()
-    payload = _load_yaml(target)
+    # Build from the bytes captured before the probe, never an intermediate editor save.
+    try:
+        payload = yaml.safe_load(before.decode("utf-8")) if before and before.strip() else {}
+    except (UnicodeError, yaml.YAMLError) as exc:
+        raise ValueError(f"Invalid model config {target}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"Model config {target} must contain a mapping")
     models = payload.setdefault("models", {})
     if not isinstance(models, dict):
         raise ValueError(f"Model config {target} must contain a 'models' object")
@@ -266,11 +281,64 @@ def save_model_profile(name: str, profile: ModelProfile, path: Path | None = Non
     data["generation"] = generation
     models[name] = data
     payload.setdefault("version", 1)
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False).encode("utf-8")
+
+
+def profile_snapshot(path: Path | None = None) -> tuple[Path, bytes | None]:
+    target = (path or Path(os.getenv("AGENT_USER_MODELS_FILE", str(USER_MODELS_PATH)))).expanduser().resolve()
+    try:
+        return target, target.read_bytes()
+    except FileNotFoundError:
+        return target, None
+
+
+def _stage_profile(stack: ExitStack, target: Path, contents: bytes) -> Path:
+    fd, filename = tempfile.mkstemp(prefix=f".{target.name}-", dir=target.parent)
+    staged = Path(filename)
+    stack.callback(staged.unlink, missing_ok=True)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(contents)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return staged
+
+
+@contextmanager
+def installing_profile(name: str, profile: ModelProfile, snapshot: tuple[Path, bytes | None]):
+    """Keep the previous bytes ready until the live switch and startup selection both succeed."""
+    target, before = snapshot
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(target.suffix + ".tmp")
-    temporary.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    temporary.replace(target)
-    return target
+    with preference_lock(target), ExitStack() as stack:
+        updated = _profile_bytes(target, before, name, profile)
+        staged = _stage_profile(stack, target, updated)
+        restore = _stage_profile(stack, target, before) if before is not None else None
+        if profile_snapshot(target) != snapshot:
+            raise OSError(f"Model configuration changed during connection setup. Retry after checking {target}.")
+        staged.replace(target)
+        try:
+            yield target
+        except BaseException:
+            try:
+                unchanged = profile_snapshot(target) == (target, updated)
+                if unchanged:
+                    if restore is None:
+                        target.unlink()
+                    else:
+                        restore.replace(target)
+            except OSError as exc:
+                if restore is not None:
+                    stack.pop_all()  # Leave the recovery copy for the user, with mode 0600.
+                    raise OSError(f"Could not restore {target}. The previous file is at {restore}.") from exc
+                raise OSError(f"Could not restore the previous model configuration. Check {target}.") from exc
+            if not unchanged:
+                raise OSError(f"Model configuration was edited during the save. Check {target}.")
+            raise
+
+
+def save_model_profile(name: str, profile: ModelProfile, path: Path | None = None) -> Path:
+    """Persist a user-defined connection without storing its secret value."""
+    with installing_profile(name, profile, profile_snapshot(path)) as target:
+        return target
 
 
 def context_limit_for_model(model: str) -> int:

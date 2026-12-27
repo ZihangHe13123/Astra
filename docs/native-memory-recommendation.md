@@ -62,9 +62,14 @@ ASCII identifiers remain searchable. Terms are unique and capped at 12; explicit
 literal targets have priority over long Chinese gram runs. No tokenizer package
 or dictionary service is required.
 
-A date in the question becomes a local calendar window that filters every
-source, and its words leave the search terms (上周体重 searches 体重 within last
-week). Covered: ISO dates; 今天, 昨天, 前天, 大前天; N天前, N周前, N个月前, in Arabic or
+A date in the question becomes a local calendar window, and its words leave the
+search terms (上周体重 searches 体重 and puts last week first). Next to a topic
+the window only orders: records inside it come first in every source, before pool
+limits, and records outside it can still appear when they match the topic. The
+date often describes something else in the sentence (我今天要交的那份合同里违约金是多少
+asks about a contract discussed weeks ago). A question that names nothing but its
+date (昨天我们聊了什么) has only the window to go by, so there the window filters
+every source. Covered: ISO dates; 今天, 昨天, 前天, 大前天; N天前, N周前, N个月前, in Arabic or
 Chinese numerals; 上周, 这周, 上周三; 上个月, 本月; 前几天; 最近一周, 最近一个月;
 M月D号; and the English forms (today, yesterday, N days/weeks/months ago, last
 week, last Monday, this month, past week, Sep 27). Weeks start on Monday. A
@@ -72,7 +77,9 @@ month-day later than today means last year's. Compounds that only contain a
 date word, such as 晚上周末 and "may 5 people", are not windows. A windowed
 question also considers what happened in the window, except when a window
 longer than a day names a topic that matched nothing there: that question
-abstains instead of filling the slots with unrelated items.
+does not fill the slots with unrelated items. Records matching both the topic
+and the window are selected first; then topic matches from outside it and other
+events inside it take turns.
 
 Session Recall keeps a second FTS5 table for two-character terms,
 `messages_cjk`: each message's distinct CJK character pairs. It is written in
@@ -114,15 +121,16 @@ excluded before those pools are limited; a self-hit never disables partial
 recall. The old reader path without a query plan remains available for legacy
 callers.
 
-Literal-target constraints recognize ASCII terms in mixed Chinese queries,
-acronyms/camel case, and code identifiers. A candidate must mention at least one
+Literal-target constraints recognize quoted ASCII words, acronyms/camel case,
+and code identifiers. An ordinary English word in a Chinese question
+(“之前修复的 bug”) ranks like any other term. A candidate must mention at least one
 such target with ASCII token boundaries: `NUS` matches `nus`, but not `sinus`
 or `NUS2`. Multiple targets use OR, allowing complementary evidence for a
 comparison. When every allowed target is at least three characters, Session
 and Activity can use the existing trigram index to restrict work to those targets
 before evaluating common query terms, including Activity's short-term fallback.
 If a target is shorter, that extra prefilter is omitted so alternatives such
-as `AI` are not lost. Ordinary English request words and explicit output destinations
+as `AI` are not lost. Explicit output destinations
 (for example, “把今天的经验更新进 skill” or “summarize today's notes into README”)
 are not required historical subjects. These are bounded syntax heuristics,
 not a general entity recognizer; aliases and paraphrases can still be missed.
@@ -147,8 +155,7 @@ Fusion checks them again for lexical, vector, recent, and habit candidates, so
 extra channel votes cannot override an explicitly named subject. Activity uses
 up to 6,000 redacted characters of searchable evidence privately for ranking;
 the compact preview and model-visible budgets remain unchanged. A target beyond
-the bounded evidence, an unrecognized output instruction, or an ambiguous
-mixed-language word can still cause a miss. This policy does not guarantee
+the bounded evidence or an unrecognized output instruction can still cause a miss. This policy does not guarantee
 semantic relevance, and long text is not penalized solely for being long.
 
 Activity's native FTS and short-term fallback both apply the same coverage floor
@@ -160,12 +167,14 @@ These heuristics can still miss paraphrases and can match broadly worded
 questions; nonempty results alone are not evidence of useful answers.
 
 Source channels keep separate ranks. The `time_anchored` tier applies when the
-query plan sets `include_recent`. Its cosine floor, fusion mode, alpha, and
+query plan sets `include_recent`, except for a topic next to a date, which is as
+relevant as it is without the date. Its cosine floor, fusion mode, alpha, and
 fusion threshold are `0.75 / rrf / 0.7 / 0`. Other requests use the `default`
 tier with `0.60 / score / 0.8 / 0.55`. Each explicit environment override
 applies to that setting in both tiers. With a query vector and score fusion,
 the selector computes `fused = α·cos + (1 − α)·lexical coverage`, then drops
-candidates below the configured fusion threshold. Candidates without stored
+candidates below the configured fusion threshold, unless they come from the
+window the question names. Candidates without stored
 vectors use their lexical coverage as the score. A request without a query
 vector uses RRF. RRF computes `sum(1 / (60 + rank))`, counting each candidate
 at most once per channel. The
@@ -175,8 +184,9 @@ four entries by default. Recency does not fill unused slots on an independent
 query. Habit evidence requires both existing support thresholds and a matching
 preference query.
 
-Source databases are read-only. Query time bounds are applied before SQL pool
-limits, and evidence windows respect the same bounds. Activity also checks when
+Source databases are read-only. The query cutoff, and the window of a question
+that names nothing but its date, are applied before SQL pool limits, and evidence
+windows respect the same bounds. Activity also checks when
 a record was imported, so later imports cannot enter an earlier replay. Records
 that have been superseded or changed after selection cannot be opened through
 their old native-record handles. Historical replay of mutable archives is
@@ -184,10 +194,15 @@ conservative: missing old versions cannot be reconstructed. Use historical
 snapshots when an exact past version is needed.
 
 The initial preview uses the existing saved character limit, capped at 2,000,
-and a 500-token local estimate. Long previews retain at least 64 characters or
-are dropped; naturally short facts can be shown in full. Trace rows contain the
-actual rendered preview, not a longer pre-truncation candidate. Shadow mode uses
-the same rendering and budgets but does not inject the result or enable opens.
+and a 500-token local estimate. Long previews retain at least 64 characters, or
+32 for an archived message, or are dropped; naturally short facts can be shown
+in full. An archived message that does not fit shows the passage that holds most
+of the question's words instead of its opening, with … where it was cut and
+key-like text hidden. Measured as written, after escaping, the passage takes no
+more characters than the opening would, so the other sources keep their room.
+Its message id alone opens it in `session_search`. Trace rows contain the actual
+rendered preview, not a longer pre-truncation candidate. Shadow mode uses the
+same rendering and budgets but does not inject the result or enable opens.
 
 `context_open` remains request-local: two calls per turn, up to three handles
 per call, a 6,000-character per-call cap, and a shared 2,000-token estimate for
@@ -475,7 +490,7 @@ vectors into the cache before timing 30 queries. Each query must return evidence
 verified against the original messages. The p95 latency must be at most 75 ms.
 The test loads no model.
 
-[Session search tests](../tests/test_session_search_hybrid.py) separately check
+A separate session search test, which is not published here, checks
 that a full rebuild makes older messages searchable beyond the recommendation window.
 Semantic contract tests separately exercise cold/busy fallback, shared encoding,
 source timeouts, stale and deleted rows, version-bound opens, archive/model

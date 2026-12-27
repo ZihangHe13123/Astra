@@ -31,6 +31,11 @@ def desktop_personal_workspace() -> Path:
     return state.with_name(f"{state.name}-workspaces") / "personal"
 
 
+def desktop_project_copies() -> Path:
+    """Where the desktop puts the project copies conversations work in (ui-gui/src/main/project-copy.ts)."""
+    return desktop_personal_workspace().with_name("worktrees")
+
+
 def sessions_dir(root: Path | None = None) -> Path:
     configured = os.environ.get("AGENT_SESSION_DIR", "").strip()
     if configured:

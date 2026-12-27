@@ -75,6 +75,12 @@ class StandingSectionFull(ValueError):
     """A standing group change would leave candidates out of the rendered section."""
 
 
+class _CoreEncodingError(ValueError):
+    def __init__(self, filename: str):
+        self.filename = filename
+        super().__init__(f"Skipped {filename}. Save the file as UTF-8 text to use it.")
+
+
 def current_workspace_key() -> str:
     """The project that project-scoped saved memories belong to: the current checkout, or ""."""
     from .context_index.workspace import resolve_workspace
@@ -150,10 +156,13 @@ class MemoryStore:
         self.user_char_limit = USER_CORE_CHAR_LIMIT
         self.working_char_limit = max(1000, working_char_limit)
         self._lock = threading.RLock()
+        self._core_read_errors: dict[str, str] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.core_dir.mkdir(parents=True, exist_ok=True)
         for filename in CORE_FILES.values():
-            (self.core_dir / filename).touch(exist_ok=True)
+            path = self.core_dir / filename
+            if not path.exists():
+                path.touch(exist_ok=True)
         self._initialize()
         self.record_store = MemoryRecordRepository(self.path, self._lock)
         self._migrate_legacy_sqlite_core_to_markdown()
@@ -241,23 +250,38 @@ class MemoryStore:
         digest = hashlib.sha256(f"{scope}\0{content}".encode("utf-8")).hexdigest()
         return digest[:10]
 
-    def _read_core_entries(self, scope: str, *, snapshot: bytes | None = None) -> list[str]:
+    @staticmethod
+    def _decode_core(scope: str, data: bytes) -> list[str]:
+        try:
+            raw = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError:
+            raise _CoreEncodingError(CORE_FILES[scope]) from None
+        if "\x00" in raw:  # Includes BOM-less UTF-16 with ASCII characters.
+            raise _CoreEncodingError(CORE_FILES[scope])
+        return list(dict.fromkeys(entry.strip() for entry in raw.split(ENTRY_DELIMITER) if entry.strip()))
+
+    def _read_core_entries(self, scope: str, *, strict: bool = False) -> list[str]:
         path = self._core_path(scope)
-        if snapshot is None:
+        with self._lock:
             try:
-                with self._lock:
-                    raw = path.read_text(encoding="utf-8")
-            except FileNotFoundError:
+                entries = self._decode_core(scope, self._read_optional_bytes(path) or b"")
+            except _CoreEncodingError as exc:
+                if scope not in self._core_read_errors:
+                    logger.warning("%s", exc)
+                self._core_read_errors[scope] = str(exc)
+                if strict:
+                    raise
                 return []
-        else:
-            raw = snapshot.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        entries = [entry.strip() for entry in raw.split(ENTRY_DELIMITER) if entry.strip()]
-        return list(dict.fromkeys(entries))
+            self._core_read_errors.pop(scope, None)
+            return entries
 
     def _write_core_entries(self, scope: str, entries: list[str], *, original_bytes: bytes | None = None) -> None:
         self._validate_core_entries(scope, entries)
         path = self._core_path(scope)
         with self._lock:
+            # A skipped file is never an empty file for a write, including
+            # automatic import of records left in a legacy SQLite database.
+            self._read_core_entries(scope, strict=True)
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix(path.suffix + ".tmp")
             if original_bytes is None:
@@ -307,7 +331,7 @@ class MemoryStore:
         """Validate externally edited Core Markdown against hard limits."""
         total = 0
         for scope in CORE_SCOPES:
-            entries = self._read_core_entries(scope)
+            entries = self._read_core_entries(scope, strict=True)
             self._validate_core_entries(scope, entries)
             total += len(entries)
         return {
@@ -318,8 +342,8 @@ class MemoryStore:
     def _scope_limit(self, scope: str) -> int:
         return self.user_char_limit if scope == "user" else self.memory_char_limit
 
-    def _file_core_items(self, scope: str, *, snapshot: bytes | None = None) -> list[dict]:
-        return [self._core_item(scope, content) for content in self._read_core_entries(scope, snapshot=snapshot)]
+    def _file_core_items(self, scope: str) -> list[dict]:
+        return [self._core_item(scope, content) for content in self._read_core_entries(scope)]
 
     def core_migrated(self) -> bool:
         return self.record_store.has_meta("core_migration")
@@ -330,7 +354,7 @@ class MemoryStore:
                 "content": record.content, "standing": True}
 
     def _core_records(self, scope: str) -> list[MemoryRecord]:
-        return [r for r in self.record_store.list_records(status="active", limit=None)
+        return [r for r in self.record_store.list_records(status="active", limit=None, valid_at=instant(_now()))
                 if r.metadata.get("standing") == CORE_STANDING[scope] and r.kind != "episode"
                 and r.metadata.get("scope", "global") == "global"]
 
@@ -541,8 +565,10 @@ class MemoryStore:
                 return result
 
             snapshots = {s: self._read_optional_bytes(self._core_path(s)) for s in CORE_SCOPES}
-            entries = {s: [item["content"] for item in self._file_core_items(s, snapshot=data or b"")]
-                       for s, data in snapshots.items()}
+            try:
+                entries = {s: self._decode_core(s, data or b"") for s, data in snapshots.items()}
+            except _CoreEncodingError as exc:
+                return {"status": "refused", "problems": [{"code": "invalid_utf8", "file": exc.filename}]}
             too_long = unsafe = 0
             for contents in entries.values():
                 for content in contents:
@@ -600,7 +626,12 @@ class MemoryStore:
             if missing:
                 return {"status": "refused", "problems": [{"code": "missing_backup", "file": name} for name in missing]}
             snapshots = {s: path.read_bytes() for s, path in backups.items()}
-            entries = {s: [i["content"] for i in self._file_core_items(s, snapshot=data)] for s, data in snapshots.items()}
+            try:
+                entries = {s: self._decode_core(s, data) for s, data in snapshots.items()}
+                for scope in snapshots:
+                    self._read_core_entries(scope, strict=True)
+            except _CoreEncodingError as exc:
+                return {"status": "refused", "problems": [{"code": "invalid_utf8", "file": exc.filename}]}
             for scope, contents in entries.items():
                 self._validate_core_entries(scope, contents)
             for scope, data in snapshots.items():
@@ -673,6 +704,7 @@ class MemoryStore:
         valid_from: str | None = None,
         last_confirmed_at: str | None = None,
         previous_valid_until: str | None = None,
+        valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float | None = None,
         tags: Iterable[str] | None = None,
@@ -688,6 +720,7 @@ class MemoryStore:
             valid_from=valid_from,
             last_confirmed_at=last_confirmed_at,
             previous_valid_until=previous_valid_until,
+            valid_until=valid_until,
             confidence=confidence,
             salience=salience,
             tags=tags,
@@ -735,8 +768,9 @@ class MemoryStore:
             pass
 
     @staticmethod
-    def _same_text(left: str, right: str) -> bool:
-        return " ".join(left.casefold().split()) == " ".join(right.casefold().split())
+    def _same_body(left: str, right: str) -> bool:
+        # Storage normalizes whitespace. Case can change an option, path or identifier.
+        return " ".join(left.split()) == " ".join(right.split())
 
     def _in_scope(self, record: MemoryRecord, workspace_key: str) -> bool:
         if record.metadata.get("scope") == "project":
@@ -811,14 +845,27 @@ class MemoryStore:
                                  source_message_id=source_message_id, turn_receipt=turn_receipt, valid_from=valid_from,
                                  last_confirmed_at=last_confirmed_at, valid_until=valid_until)
 
-    def matching_saved_memory(self, summary: str, content: str, scope: str, workspace_key: str) -> MemoryRecord | None:
-        for record in self.record_store.list_records(status="active"):
-            if (record.metadata.get("origin") == "memory_tool"
-                    and record.metadata.get("scope", "global") == scope and self._in_scope(record, workspace_key)
-                    and (self._same_text(record.content, content)
-                         or self._same_text(str(record.metadata.get("summary") or ""), summary))):
+    def visible_records(self, workspace_key: str, now: float) -> list[MemoryRecord]:
+        """Select the entire visible set before grouping, ranking or paging it."""
+        from .learning_scope import learning_scope_matches
+
+        records = self.record_store.list_records(status="active", limit=None, valid_at=now, workspace_key=workspace_key or "")
+        return [r for r in records if r.metadata.get("conflict_state") != "pending" and learning_scope_matches(r.metadata)]
+
+    def matching_saved_memory(self, summary: str, content: str, scope: str, workspace_key: str,
+                              *, match_summary: bool = True) -> MemoryRecord | None:
+        """Prefer a full-text match. A summary match is only a candidate for an explicit revision."""
+        collision = None
+        for record in self.visible_records(workspace_key, instant(_now())):
+            if record.metadata.get("origin") != "memory_tool" or record.metadata.get("scope", "global") != scope:
+                continue
+            if self._same_body(record.content, content):
                 return record
-        return None
+            if match_summary and collision is None and self._same_body(
+                str(record.metadata.get("summary") or "").casefold(), summary.casefold()
+            ):
+                collision = record
+        return collision
 
     def _save_memory(
         self, *, kind: str, summary: str, content: str, standing: str | None, standing_source: str,
@@ -844,21 +891,34 @@ class MemoryStore:
             metadata["turn_receipt"] = turn_receipt
         if scope == "project":
             metadata["workspace_key"] = workspace_key
+
+        def existing() -> MemoryRecord | None:
+            # Core entries get an abbreviated title derived from their text. They have no user-chosen
+            # summary to collide with, and two independent entries may have the same long prefix.
+            saved = self.matching_saved_memory(clean_summary, body, scope, workspace_key, match_summary=not require_standing)
+            if saved is not None and not self._same_body(saved.content, body):
+                raise ValueError(
+                    f"Memory #{saved.record_id[:8]} has the same summary with different text. Nothing changed. "
+                    "Read that memory and use revise to change it."
+                )
+            return saved
+
         if standing is None:
-            record = self.matching_saved_memory(clean_summary, body, scope, workspace_key)
-            if record is not None:
-                return record, False
-            record = self.add_record(
-                kind=kind, content=body, source_session_id=source_session_id, source_message_id=source_message_id,
-                valid_from=valid_from, last_confirmed_at=last_confirmed_at, valid_until=valid_until,
-                confidence=1.0, salience=0.7, metadata=metadata,
-            )
+            with self.record_store.transaction():
+                record = existing()
+                if record is not None:
+                    return record, False
+                record = self.add_record(
+                    kind=kind, content=body, source_session_id=source_session_id, source_message_id=source_message_id,
+                    valid_from=valid_from, last_confirmed_at=last_confirmed_at, valid_until=valid_until,
+                    confidence=1.0, salience=0.7, metadata=metadata,
+                )
             self._changed("saved", record)
             return record, True
 
         # Keep the fit check and insert together so concurrent backends cannot both claim the same space.
         with self.record_store.core_transaction() as db:
-            record = self.matching_saved_memory(clean_summary, body, scope, workspace_key)
+            record = existing()
             created = record is None
             if record is None:
                 now = memory_records._now()
@@ -904,6 +964,7 @@ class MemoryStore:
         retained_by: str,
         source_session_id: str = "",
         summary: str = "",
+        valid_until: str | None = None,
     ) -> MemoryRecord:
         """Replace a reviewed record, preserving its metadata and checking the content reviewed."""
         old = self.resolve_record(record_id, active_only=True)
@@ -917,7 +978,7 @@ class MemoryStore:
             metadata.pop("summary", None)
         replacement = self.supersede_record(
             old.record_id, content=content, metadata=metadata,
-            expected_content=expected_content, source_session_id=source_session_id,
+            expected_content=expected_content, source_session_id=source_session_id, valid_until=valid_until,
         )
         self._changed("revised", replacement, previous=old)
         return replacement
@@ -937,8 +998,9 @@ class MemoryStore:
         valid_from: str | None = None,
         last_confirmed_at: str | None = None,
         previous_valid_until: str | None = None,
+        valid_until: str | None = None,
     ) -> MemoryRecord:
-        """Supersede one active memory. Omitted kind and scope keep the original classification and workspace."""
+        """Keep omitted kind, scope and expiry. An empty valid_until removes the expiry."""
         if kind is not None and kind not in MEMORY_KINDS:
             raise ValueError(f"kind must be one of: {', '.join(MEMORY_KINDS)}")
         if scope is not None and scope not in MEMORY_SCOPES:
@@ -975,7 +1037,7 @@ class MemoryStore:
                 old.record_id, content=text, source_session_id=source_session_id,
                 source_message_id=source_message_id, metadata=metadata, expected_content=old.content,
                 valid_from=valid_from, last_confirmed_at=last_confirmed_at, previous_valid_until=previous_valid_until,
-                _db=db,
+                valid_until=valid_until, _db=db,
             )
             # supersede copies the old kind. Reclassify only the new row before either change is visible.
             if kind is not None and kind != old.kind:
@@ -1035,7 +1097,7 @@ class MemoryStore:
             record.metadata.get("origin") == "memory_tool"
             and max((record.valid_from or record.created_at)[:10],
                     usage.get(record.record_id, (0, 0, ""))[2][:10]) < cutoff
-            for record in self.record_store.list_records(status="active")
+            for record in self.record_store.list_records(status="active", limit=None, valid_at=instant(_now()))
         )
 
     @staticmethod
@@ -1133,15 +1195,20 @@ class MemoryStore:
 
     def memory_index(self, workspace_key: str = "", exclude: AbstractSet[str] = frozenset()) -> str:
         """Select by activity as before, then show those summaries in source order."""
-        from .learning_scope import learning_scope_matches
+        return self._render_memory_index(self.visible_records(workspace_key, instant(_now())), exclude)
 
+    def _saved_prompt_blocks(self, workspace_key: str) -> tuple[str, str]:
+        # Read once per prompt so a concurrent revision cannot put the old text
+        # in the standing section and its replacement in the index.
         now = instant(_now())
+        records = self.visible_records(workspace_key, now)
+        standing, shown = self._render_standing([r for r in records if self._standing_candidate(r, now)])
+        return standing, self._render_memory_index(records, shown)
+
+    def _render_memory_index(self, visible: list[MemoryRecord], exclude: AbstractSet[str]) -> str:
         records = [
-            record for record in self.record_store.list_records(status="active")
-            if record.record_id not in exclude and holds_at(record.valid_until, now)
-            and record.metadata.get("conflict_state") != "pending"
-            and learning_scope_matches(record.metadata)
-            and self._in_scope(record, workspace_key)
+            record for record in visible
+            if record.record_id not in exclude
             and (record.metadata.get("origin") == "memory_tool" or record.kind in _INDEXED_LEGACY_KINDS)
         ]
         if not records:
@@ -1189,29 +1256,23 @@ class MemoryStore:
         selected = self.resolve_record(record_id)
         if selected is None:
             raise ValueError(f"Memory record not found: {record_id}")
-        records = self.record_store.list_records(limit=5000)
+        records = self.record_store.list_records(limit=None)
         by_id = {record.record_id: record for record in records}
+        links: dict[str, set[str]] = {}
+        for record in records:
+            metadata = record.metadata
+            for other in (record.supersedes_id, metadata.get("superseded_by"),
+                          *(metadata.get("conflicts_with") or []), *(metadata.get("resolved_conflict_ids") or [])):
+                if other and str(other) in by_id:
+                    links.setdefault(record.record_id, set()).add(str(other))
+                    links.setdefault(str(other), set()).add(record.record_id)
         related = {selected.record_id}
-        changed = True
-        while changed:
-            changed = False
-            for record in records:
-                metadata = record.metadata
-                links = {
-                    str(item)
-                    for item in (
-                        [record.supersedes_id]
-                        + list(metadata.get("conflicts_with") or [])
-                        + list(metadata.get("resolved_conflict_ids") or [])
-                        + [metadata.get("superseded_by", "")]
-                    )
-                    if str(item)
-                }
-                if record.record_id in related or links & related:
-                    before = len(related)
-                    related.add(record.record_id)
-                    related.update(item for item in links if item in by_id)
-                    changed = changed or len(related) != before
+        pending = [selected.record_id]
+        while pending:
+            for neighbor in links.get(pending.pop(), ()):
+                if neighbor not in related:
+                    related.add(neighbor)
+                    pending.append(neighbor)
         lineage = sorted(
             (by_id[item] for item in related if item in by_id),
             key=lambda record: (record.created_at, record.record_id),
@@ -1430,9 +1491,8 @@ class MemoryStore:
 
     def format_core_prompt(self, workspace_key: str = "") -> str:
         """The always-visible memory and wiki page summaries."""
-        standing, shown = self.standing_block(workspace_key)
-        return "\n".join(block for block in (self._format_pinned_prompt(), standing,
-                                             self.memory_index(workspace_key, exclude=shown),
+        standing, index = self._saved_prompt_blocks(workspace_key)
+        return "\n".join(block for block in (self._format_pinned_prompt(), standing, index,
                                              self._wiki_directory(workspace_key)) if block)
 
     def _wiki_directory(self, workspace_key: str) -> str:
@@ -1489,8 +1549,7 @@ class MemoryStore:
         memory_entries = [self._core_item("memory", item) for item in self._bounded_core_entries("memory")]
         user_entries = [self._core_item("user", item) for item in self._bounded_core_entries("user")]
         working_prompt = self.format_working_prompt(session_id)
-        standing, shown = self.standing_block(workspace_key)
-        index = self.memory_index(workspace_key, exclude=shown)
+        standing, index = self._saved_prompt_blocks(workspace_key)
         wiki = self._wiki_directory(workspace_key)
         if not memory_entries and not user_entries and not working_prompt and not index and not standing and not wiki:
             return ""
@@ -1534,6 +1593,8 @@ class MemoryStore:
             + (" [OVER LIMIT; prompt is safely bounded]" if user_chars > self.user_char_limit else ""),
             f"Working fields: {', '.join(working) if working else '(empty)'}",
         ]
+        with self._lock:
+            lines.extend(self._core_read_errors.values())
         record_stats = self.record_store.stats()
         candidates = self.standing_candidates({current_workspace_key()})
         block, shown = self._render_standing(candidates)
@@ -1546,8 +1607,8 @@ class MemoryStore:
                          f"#{change['memory_id'][:8]} -> {change['to'] or 'none'})")
         lines.append(f"Standing memories: {counts}; shown {len(block)}/{STANDING_SECTION_CHARS} chars "
                      f"({len(candidates) - len(shown)} not shown); {last_text}")
-        saved = sum(record.metadata.get("origin") == "memory_tool"
-                    for record in self.record_store.list_records(status="active"))
+        active_records = self.record_store.list_records(status="active", limit=None, valid_at=instant(_now()))
+        saved = sum(record.metadata.get("origin") == "memory_tool" for record in active_records)
         lines.append(f"Saved memories: {saved} active; the index lists up to {MEMORY_INDEX_LINES}"
                      + (f"; {unused} unused for {MEMORY_UNUSED_DAYS}+ days" if (unused := self.unused_memories()) else ""))
         lines.append(
@@ -1559,7 +1620,6 @@ class MemoryStore:
         lines.append(
             "Historical recall: builtin SQLite; optional Hindsight federation; Auto Core removed"
         )
-        active_records = self.record_store.list_records(status="active")
         maturity_counts = {name: 0 for name in LIFECYCLE_MATURITY}
         pending_conflicts = 0
         for record in active_records:

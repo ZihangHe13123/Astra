@@ -53,9 +53,11 @@ test("the personal thread rings when a conversation it handed work to is done or
   let focused = false;
   const attention = new Attention({ focused: () => focused });
   const heard = (state: string, text = "两个测试是超时") => attention.handedBack("thread", { type: "peer_message", direction: "in", peer: "查测试", state, text });
-  assert.deepEqual(heard("completed"), { title: "个人对话：查测试做完了", body: "两个测试是超时", runtime: "thread" });
-  assert.equal(heard("failed")?.title, "个人对话：查测试没做成");
+  assert.deepEqual(heard("completed"), { title: "Lyra：查测试交回了结果", body: "两个测试是超时", runtime: "thread" });
+  assert.equal(heard("failed")?.title, "Lyra：查测试没做成");
   assert.equal(heard("input-required"), undefined, "the thread answers a question back itself, or asks");
+  assert.equal(attention.handedBack("thread", { type: "peer_message", direction: "in", peer: "查测试", state: "input-required", note: "stopped", text: "x" })?.title,
+    "Lyra：查测试没做完，停下了", "work that ended early is news, unlike a question");
   assert.equal(attention.handedBack("thread", { type: "peer_message", direction: "out", peer: "查测试", state: "submitted", text: "x" }), undefined);
   focused = true;
   assert.equal(heard("completed"), undefined);

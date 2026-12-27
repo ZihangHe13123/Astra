@@ -10,12 +10,14 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import aclosing
 from dataclasses import replace
 from typing import Any, NamedTuple, Protocol
 from pathlib import Path
 
 from agent.runtime.followups.turns import followup_turn
 from agent.core.msg import ContentBlock, Msg
+from agent.runtime.async_io import durable_io
 from agent.runtime import conversation_folder
 from agent.runtime.tools.grants import enter_grant_space, leave_grant_space
 from agent.runtime.tools.access_scope import CHAT_TOOLS, tool_access_scope
@@ -32,7 +34,7 @@ from agent.runtime.session_recall import TurnMessages, hide_turn_messages, resto
 from agent.runtime.session_store import SessionWriteConflict
 from agent.ui.session_ownership import SessionLeaseUnavailable, claim_session
 
-from .base import ChannelMessage, ReplySink
+from .base import ChannelMessage, ProgressSink, ReplySink
 
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,10 @@ active_channel_message: contextvars.ContextVar[ChannelMessage | None] = (
 # since a tool may run in a task of its own, where setting a variable would not reach the turn.
 channel_turn_media: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
     "astra_channel_turn_media", default=None,
+)
+# Delivery-only notices. Never add these to model history or the archived assistant reply.
+channel_turn_notices: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "astra_channel_turn_notices", default=None,
 )
 
 
@@ -76,7 +82,7 @@ def channel_session_name(message: ChannelMessage) -> str:
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     base = f"channel_{message.channel}_{kind}_{digest}"
     # Revoking local access must never hydrate an old owner conversation containing local data.
-    return base + ("_chat_v1" if message.channel == "qq" and not message.local_tools else "")
+    return base + ("_chat_v1" if message.channel in {"qq", "weixin"} and not message.local_tools else "")
 
 
 class ChannelArchive(Protocol):
@@ -179,27 +185,39 @@ class AgentChannelRouter:
             n += 1
             name = f"{base}_{stamp}_{n}"
         await asyncio.to_thread(update_preferences, channel_conversations_path(),
-                                lambda data: data.__setitem__(base, name))
+                                lambda data: data.__setitem__(base, name), keep_unreadable=False)
         logger.info("channel %s started a new conversation", message.channel)
         return NEW_CONVERSATION_REPLY
 
     async def _start_task(self, message: ChannelMessage, context: AgentContext) -> str:
         if self.tasks is None:
             return ""
-        try:
-            run = await asyncio.to_thread(
-                self.tasks.start_run, f"channel:{message.channel}:{uuid.uuid4().hex}",
+        task_id = ""
+        model = getattr(getattr(self.agent.llm, "config", None), "model", "")
+        session_id = context.session_scope
+
+        def start() -> None:
+            nonlocal task_id
+            run = self.tasks.start_run(
+                f"channel:{message.channel}:{uuid.uuid4().hex}",
                 (message.text or message.attachments.partition("\n")[0])[:8000],
-                session_id=context.session_scope, model=getattr(getattr(self.agent.llm, "config", None), "model", ""),
-                source=message.channel)
+                session_id=session_id, session_path=context.session_path, model=model, source=message.channel)
+            task_id = str(run.get("id") or "")
+
+        try:
+            await durable_io(start)
+        except asyncio.CancelledError:
+            # The write can commit after cancellation, before handle() receives the ID.
+            if task_id:
+                await self._finish_task(task_id, "cancelled")
+            raise
         except Exception:
             logger.exception("channel turn not recorded in the task store")
-            return ""
-        return str(run.get("id") or "")
+        return task_id
 
     async def _finish_task(self, task_id: str, outcome: str) -> None:
         try:
-            await asyncio.to_thread(self.tasks.finish_run, task_id, outcome)
+            await durable_io(self.tasks.finish_run, task_id, outcome)
         except Exception:
             logger.exception("channel turn outcome not recorded in the task store")
 
@@ -218,7 +236,8 @@ class AgentChannelRouter:
     async def record_outbound(self, channel: str, conversation_id: str, text: str) -> None:
         """Keep a message Astra sent on its own, such as a job result, in that private chat's
         conversation, so the person's reply ("tell me more about the second one") has it."""
-        message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id, text="")
+        message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id,
+                                 text="", local_tools=channel == "weixin")
         async with self.turn_lock:
             session_name = self._session_name(message)
             try:
@@ -308,7 +327,7 @@ class AgentChannelRouter:
 
         A private mode of the window (/bar, /minimal, a local mode) puts its own memory, tools and runtime providers
         on the agent itself. A chat's turn runs with the work agent's own instead, the same whatever the
-        window's mode; the mode gets its own back when the turn ends. A contact's QQ turn then gets no owner
+        window's mode; the mode gets its own back when the turn ends. A contact's QQ or WeChat turn then gets no owner
         context and only the chat tools.
         """
         def use(attribute: str, value: Any) -> None:
@@ -324,6 +343,9 @@ class AgentChannelRouter:
                               "_turn_context_key", "_turn_context_block", "_standing_memory_block"):
                 if hasattr(self.agent, attribute):
                     use(attribute, "" if attribute.startswith("_") else None)
+            for attribute in ("recent_chat_provider", "_recent_chat", "_recent_chat_read"):
+                if hasattr(self.agent, attribute):
+                    use(attribute, None)
             use("tool_allowlist", set(CHAT_TOOLS if work_tools is None else CHAT_TOOLS & work_tools))
             # Reuse the runtime's zero-injection contract: no project/skill guidance from the owner.
             use("minimal_mode", True)
@@ -339,7 +361,7 @@ class AgentChannelRouter:
         async with self.turn_lock:
             if not self.admission():
                 return "Astra is preparing a restart. Please retry after it reconnects."
-            restricted = message.channel == "qq" and not message.local_tools
+            restricted = message.channel in {"qq", "weixin"} and not message.local_tools
             try:
                 if (not message.images and not message.attachments
                         and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
@@ -356,15 +378,15 @@ class AgentChannelRouter:
                 logger.error("channel history not saved: %s", exc)
                 return ""
             note_interaction(state_dir())
+            llm = self.model_for(message.channel)
+            context.max_prompt_tokens = self._budget(llm)
             previous = self.agent.context
             previous_llm = self.agent.llm
             self._lent = self.WindowView(previous, previous_llm)
             self._borrower = message.channel
             self.agent.context = context
-            llm = self.model_for(message.channel)
             if llm is not None:
                 self.agent.llm = llm
-            context.max_prompt_tokens = self._budget(llm)
             if context.compressor is not None:
                 context.compressor.llm = self.agent.llm
             token = active_channel.set(message.channel)
@@ -374,6 +396,8 @@ class AgentChannelRouter:
             message_token = active_channel_message.set(message)
             media: list[str] = []
             media_token = channel_turn_media.set(media)
+            notices: list[str] = []
+            notices_token = channel_turn_notices.set(notices)
             # What the turn's settings replaced on the agent, given back when it ends.
             saved: dict[str, Any] = {}
             self._window_settings = saved
@@ -420,7 +444,12 @@ class AgentChannelRouter:
                     phase = "".join(phase_chunks).strip()
                     phase_chunks.clear()
                     if phase:
-                        await reply_sink(phase)
+                        try:
+                            await reply_sink(phase)
+                        except Exception as exc:
+                            # Only the transport knows which pieces can safely be sent again.
+                            # Losing a progress message must not abandon a live tool batch.
+                            logger.warning("channel %s reply delivery failed (%s)", message.channel, type(exc).__name__)
 
                 # What the runtime said about an error the turn went on from.
                 notice = ""
@@ -429,45 +458,62 @@ class AgentChannelRouter:
                     hidden_token = hide_turn_messages(await self._archive_message(
                         session_name, context, "user", msg.get_text() or "(empty message)"))
                 with followup_turn(followup_place):
-                    async for event in self.agent.reply_stream(msg):
-                        if event.get("type") == "chunk":
-                            chunk = str(event.get("content") or "")
-                            chunks.append(chunk)
-                            phase_chunks.append(chunk)
-                            if archive_turn:
-                                archive_chunks.append(chunk)
-                        elif event.get("type") == "tool_calls":
-                            # A ReAct tool call closes the current assistant phase.
-                            # Send its prose now instead of holding every phase until
-                            # the entire tool/task loop completes.
-                            await flush_phase()
-                        elif event.get("type") == "error":
-                            chunk = f"[Error: {event.get('message', 'Request failed')}]"
-                            if event.get("recoverable"):
-                                # The runtime discarded a response and asked again, or stopped the tools and
-                                # answers from what it has. That is for the person only if no answer follows.
-                                notice = chunk
-                            elif not chunks:
+                    async with aclosing(self.agent.reply_stream(msg)) as stream:
+                        async for event in stream:
+                            if event.get("type") == "chunk":
+                                chunk = str(event.get("content") or "")
                                 chunks.append(chunk)
                                 phase_chunks.append(chunk)
+                                if archive_turn:
+                                    archive_chunks.append(chunk)
+                            elif event.get("type") == "tool_calls":
+                                # A ReAct tool call closes the current assistant phase.
+                                # Send its prose now instead of holding every phase until
+                                # the entire tool/task loop completes.
+                                await flush_phase()
+                            elif event.get("type") == "error":
+                                if event.get("cancelled") is True or event.get("code") == "cancelled":
+                                    # The runtime has saved the interrupted turn and translated
+                                    # cancellation into a UI event. The transport must still see
+                                    # cancellation so it retains the pending input, not a partial reply.
+                                    raise asyncio.CancelledError
+                                chunk = f"[Error: {event.get('message', 'Request failed')}]"
+                                if event.get("recoverable"):
+                                    # The runtime discarded a response and asked again, or stopped the tools and
+                                    # answers from what it has. That is for the person only if no answer follows.
+                                    notice = chunk
+                                elif not chunks:
+                                    chunks.append(chunk)
+                                    phase_chunks.append(chunk)
                 if notice and not chunks:
                     chunks.append(notice)
                     phase_chunks.append(notice)
-                await flush_phase()
+                if notices:
+                    note = "\n\n" + "\n".join(dict.fromkeys(notices))
+                    chunks.append(note)
+                    phase_chunks.append(note)
+                if not isinstance(reply_sink, ProgressSink):
+                    await flush_phase()
                 context.save()
+                # A saved turn owes only its final text. Archive and task
+                # bookkeeping can still be interrupted by a channel handover.
+                outcome = "completed"
+                response = "".join(chunks).strip() or ("" if media else "(no response)")
+                if reply_sink is not None and chunks:
+                    response = "".join(phase_chunks).strip() if isinstance(reply_sink, ProgressSink) else ""
+                if isinstance(reply_sink, ProgressSink) and reply_sink.save_reply is not None:
+                    await reply_sink.save_reply(response)
                 if archive_chunks:
                     text = "".join(archive_chunks)
                     if text:
                         await self._archive_message(session_name, context, "assistant", text)
-                outcome = "completed"
-                # A turn that answered with a voice note or a file alone has said what it had to.
-                response = "".join(chunks).strip() or ("" if media else "(no response)")
-                return "" if reply_sink is not None and chunks else response
+                return response
             except SessionWriteConflict as exc:
                 logger.error("channel history not saved: %s", exc)
                 return ""
             except asyncio.CancelledError:
-                outcome = "cancelled"
+                if outcome != "completed":
+                    outcome = "cancelled"
                 raise
             finally:
                 if hidden_token is not None:
@@ -476,9 +522,8 @@ class AgentChannelRouter:
                 for attribute, value in saved.items():
                     setattr(self.agent, attribute, value)
                 self._window_settings = {}
-                if task_id:
-                    await self._finish_task(task_id, outcome)
                 channel_turn_media.reset(media_token)
+                channel_turn_notices.reset(notices_token)
                 active_channel_message.reset(message_token)
                 reset_usage_context(usage_tokens)
                 leave_grant_space(space_token)
@@ -487,3 +532,7 @@ class AgentChannelRouter:
                 self.agent.llm = previous_llm
                 self._lent = None
                 self._borrower = ""
+                # Restore the whole window before any cancellable wait. The
+                # turn lock stays held until the journal has settled.
+                if task_id:
+                    await self._finish_task(task_id, outcome)

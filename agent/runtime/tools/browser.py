@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import logging
 import re
+import uuid
 from contextlib import suppress
 from functools import wraps
 from pathlib import Path
@@ -35,6 +36,7 @@ from ..browser_control_transport import BROWSER_ENDPOINT_RECOVERY, BrowserEndpoi
 
 from ..browser_session import (
     BrowserMode,
+    BrowserNavigationError,
     BrowserSessionManager,
     LegacyBrowserExtractBackend,
     format_session,
@@ -168,7 +170,7 @@ def register_browser_tools(
         registry.register(tool)
 
     browser_approvals = ScopedApprovalStore(
-        enabled=lambda: registry.approval_handler is not None,
+        enabled=lambda: registry.approval_handler is not None or registry.interactive_guard_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
     # A standing origin grant or a concurrent one-shot action cannot cover a
@@ -576,7 +578,7 @@ def register_browser_tools(
         3. Screenshot — last resort, returns image path for vision
         """
         backend = manager.backend
-        enforce_requested_origin = registry.approval_handler is not None
+        enforce_requested_origin = browser_approvals.enabled()
 
         # ── Rung 1: Static extraction ──
         # Static extractors do not expose the final URL after redirects. Keep
@@ -589,13 +591,16 @@ def register_browser_tools(
         ):
             try:
                 content = await manager.extract(url, max_length=max_length)
-                if content and not content.startswith("[Browser Error]") and not content.startswith("[CDP Error]"):
-                    if len(content.strip()) >= _MIN_STATIC_CHARS:
+                text = (content or "").strip()
+                if text and not text.startswith(("[Browser Error]", "[CDP Error]", "[Extract Error]")):
+                    # The length threshold is a reason to try the live page.
+                    # A static-only reader has already returned its best text.
+                    if len(text) >= _MIN_STATIC_CHARS or not backend.capabilities.interactive:
                         return content, "static"
                     # Too short — likely JS-only page, escalate
                     logger.info(
                         "Static extract got %d chars for %s, escalating to CDP",
-                        len(content.strip()), url,
+                        len(text), url,
                     )
             except Exception as exc:
                 logger.info("Static extract failed for %s: %s", url, exc)
@@ -635,14 +640,16 @@ def register_browser_tools(
                     "CDP get_text got %d chars for %s, escalating to screenshot",
                     len(text.strip()) if text else 0, url,
                 )
+            except BrowserNavigationError as exc:
+                # A failed navigation may leave the previous page visible.
+                return f"[Browser Error] {exc}", "error"
             except Exception as exc:
                 logger.info("CDP interactive failed for %s: %s", url, exc)
-                if enforce_requested_origin:
-                    return (
-                        f"[Browser Error] Unable to verify final origin after navigation: "
-                        f"{type(exc).__name__}: {exc}",
-                        "error",
-                    )
+                # A screenshot is only meaningful after a successful navigation
+                # and origin check, never after a failed read of the active tab.
+                reason = ("Unable to verify final origin after navigation" if enforce_requested_origin
+                          else "All extraction rungs failed")
+                return f"[Browser Error] {reason}: {type(exc).__name__}: {exc}", "error"
 
         if enforce_requested_origin:
             return (
@@ -656,7 +663,7 @@ def register_browser_tools(
             try:
                 effective_tab = tab_id or "default"
                 path = await backend.interactive_screenshot(tab_id=effective_tab, url=url)  # type: ignore[union-attr]
-                if path and not path.startswith("["):
+                if path and not path.startswith(("[", "{")):
                     return json.dumps({
                         "success": True,
                         "type": "image_attachment",
@@ -674,11 +681,28 @@ def register_browser_tools(
 
         return f"[Browser Error] All extraction rungs failed for {url}", "error"
 
+    from .web import grant_page, page_permission
+
+    async def _browser_page_permission(args: dict) -> dict | None:
+        return await page_permission(args, browser=True)
+
+    def _page_url_error(url: str) -> ToolFailure | None:
+        if normalized_origin(url):
+            return None
+        return ToolFailure(
+            "invalid_url",
+            "Only http:// and https:// web pages can be opened. Use read_file for local files. "
+            "To preview a page, serve it on a local web server and open its URL for user approval.",
+            retryable=False,
+        )
+
     # ── browser_open ────────────────────────────────────────────────
 
     async def _browser_open(url: str, *, profile_ref: str = "", extract: bool = True) -> str | ToolFailure:
         if not url or not str(url).strip():
             return "[Browser Error] url is required"
+        if error := _page_url_error(url):
+            return error
         prepare = getattr(manager.backend, 'prepare_open', None)
         if callable(prepare):
             try:
@@ -701,12 +725,14 @@ def register_browser_tools(
                     raise RuntimeError("Live browser navigation is unavailable")
                 await _await_backend_result(navigate(url, tab_id=tab.tab_id))
                 tab = await _sync_interactive_state(tab.tab_id,
-                    expected_origin=normalized_origin(url) if registry.approval_handler is not None else "")
+                    expected_origin=normalized_origin(url) if browser_approvals.enabled() else "")
                 manager.escalate_to(tab.tab_id, BrowserMode.HEADLESS)
             except Exception as exc:
                 with suppress(Exception):
                     await backend.close_connection(tab.tab_id)
                 manager.close_tab(tab.tab_id)
+                if isinstance(exc, BrowserNavigationError):
+                    return _failure(str(exc), code="browser_navigation_failed")
                 return f"[Browser Error] open failed: {sanitize_snapshot(str(exc))}"
             opened = f"Opened tab {tab.tab_id} at {tab.url} (live browser)"
             if not extract:
@@ -785,7 +811,7 @@ def register_browser_tools(
             if manager.backend.capabilities.interactive:
                 try:
                     tab = await _sync_interactive_state(tab.tab_id,
-                        expected_origin=normalized_origin(tab.url) if registry.approval_handler is not None else "")
+                        expected_origin=normalized_origin(tab.url) if browser_approvals.enabled() else "")
                 except Exception as exc:
                     return _failure(f"Live snapshot unavailable: {exc}",
                         recovery_hint=_MOVED_ORIGIN_HINT if isinstance(exc, _OriginMoved) else "")
@@ -808,12 +834,22 @@ def register_browser_tools(
 
     # ── browser_extract (explicit read-only fetch) ──────────────────
 
-    async def _browser_extract(url: str, *, max_length: int = 12000) -> str:
+    async def _browser_extract(url: str, *, max_length: int = 12000) -> str | ToolFailure:
         if not url or not str(url).strip():
-            return "[Browser Error] url is required"
-        content, rung = await _fallback_extract(url, max_length=max_length)
+            return _failure("url is required", code="invalid_url")
+        if error := _page_url_error(url):
+            return error
+        # A standalone read must neither navigate an attached tab nor leave
+        # a binding that prevents subsequent extension reads.
+        temporary = f"extract-{uuid.uuid4().hex}"
+        close = getattr(manager.backend, "close_connection", None)
+        try:
+            content, rung = await _fallback_extract(url, tab_id=temporary, max_length=max_length)
+        finally:
+            if callable(close):
+                await _await_backend_result(close(tab_id=temporary))
         if rung == "error":
-            return content
+            return _failure(content, code="browser_extract_failed")
         return content
 
     # ── interactive: browser_click / browser_type ───────────────────
@@ -1198,6 +1234,7 @@ def register_browser_tools(
             },
             "required": ["url"],
         },
+        permission_check=_browser_page_permission, permission_grant=grant_page, permission_authoritative=True,
         fn=_browser_open, risk="network", approval="never", idempotent=False,
         trace_context=_browser_trace_context,
         group="browser",
@@ -1245,6 +1282,7 @@ def register_browser_tools(
             },
             "required": ["url"],
         },
+        permission_check=_browser_page_permission, permission_grant=grant_page, permission_authoritative=True,
         fn=_browser_extract, risk="network", approval="never", idempotent=True,
         trace_context=_browser_trace_context,
         group="browser",

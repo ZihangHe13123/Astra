@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 
 from agent.cli import memory_consolidation_preferences as memory
-from agent.runtime.json_preferences import update_preferences
+from agent.runtime.json_preferences import UnreadablePreferences, read_preferences, update_preferences
 from agent.runtime.memory_proposals import ConsolidationRoute
 
 _MODEL = "followups_model"
 _EGRESS = "followups_egress"
 _EXECUTOR = "assistance_executor"
 _GRANT = "assistance_egress"
+_WITHDRAWN = "assistance_withdrawn"
 LEVELS = {"low": (1, 12), "active": (2, 4), "high": (4, 2)}
 INHERITED_NOTICE = "当前沿用记忆整理的授权；要停止跟进，请关闭跟进"
 
@@ -26,8 +28,25 @@ def load_followups_mode() -> str:
     return "off" if _settings().get("followups") == "off" else "on"
 
 
+def recording_revision() -> str | None:
+    """An accepted write can wait in the queue through an off/on cycle."""
+    try:
+        settings = read_preferences(memory.consolidation_settings_path())
+    except UnreadablePreferences:
+        return None
+    return None if settings.get("followups") == "off" else settings.get("followups_revision", "")
+
+
 def load_research_mode() -> str:
     return "off" if _settings().get("followups_research") == "off" else "on"
+
+
+def followup_disabled(spec: dict) -> bool:
+    """Recheck an internal job against the live switches, including after it was queued."""
+    settings = _settings()
+    return settings.get("followups") == "off" or (
+        bool(spec.get("check")) and settings.get("followups_research") == "off"
+    )
 
 
 def load_reasoning() -> str:
@@ -48,17 +67,46 @@ def assistance_level(settings: dict | None = None) -> str:
     return level if isinstance(level, str) and level in LEVELS else "off"
 
 
-def assistance_epoch(settings: dict | None = None) -> str:
-    """Invalidate unposted work even when permission is withdrawn and granted again."""
+def record_withdrawal(settings: dict, reason: str) -> None:
+    """The person turned it off or took a permission back. Granting it again does not undo this."""
+    settings[_WITHDRAWN] = f"{reason}.{uuid.uuid4().hex}"
+
+
+def record_consolidation_withdrawal(settings: dict) -> None:
+    """Follow-ups can run on the memory review's grant. Call this before that grant is removed."""
+    if _select(settings).grant == memory._EGRESS:
+        record_withdrawal(settings, "revoked")
+
+
+def assistance_permit(settings: dict | None = None) -> tuple[str | None, str]:
+    """The last withdrawal, or None while off, and the epoch work is recorded under.
+
+    A withdrawal ends everything recorded before it. Any other change, such as another model, a renewed
+    grant or web access, only gives a new epoch: work in progress stops, and what the person was already
+    shown stays. The epoch is empty while the planner has no usable model.
+    """
     settings = _settings() if settings is None else settings
     if settings.get("followups") == "off" or assistance_level(settings) == "off":
-        return ""
+        return None, ""
+    withdrawn = str(settings.get(_WITHDRAWN) or "")
     selected = _select(settings)
     if not selected.status.ready:
-        return ""
+        return withdrawn, ""
     fields = (settings.get("assistance_revision"), selected.status.model, selected.status.destination_id,
               selected.consent, settings.get("assistance_web"))
-    return hashlib.sha256(repr(fields).encode()).hexdigest()
+    epoch = hashlib.sha256(repr(fields).encode()).hexdigest()
+    return withdrawn, f"{withdrawn}:{epoch}" if withdrawn else epoch
+
+
+def assistance_epoch(settings: dict | None = None) -> str:
+    return assistance_permit(settings)[1]
+
+
+def withdrawal(epoch: str, current: str | None) -> str:
+    """Why work recorded under ``epoch`` is withdrawn: "off", "revoked", or "" while it is not."""
+    if current is None:
+        return "off"
+    return "" if epoch.rpartition(":")[0] == current else current.partition(".")[0]
 
 
 def executor(settings: dict | None = None, *, started_model: str = ""):
@@ -72,6 +120,21 @@ def executor(settings: dict | None = None, *, started_model: str = ""):
         except (ValueError, OSError):
             key = ""
     return memory._selection(settings, model_key=key, grants=(_GRANT,), job_worker=True)
+
+
+def check_model(settings: dict | None = None) -> tuple[str, str]:
+    """The chosen model for follow-up checks, and why they have to wait for it.
+
+    Without a choice they run on the main model and need no grant of their own. A chosen model that is not
+    authorized or not usable never falls back to the main one, which can cost far more.
+    """
+    settings = _settings() if settings is None else settings
+    if _EXECUTOR not in settings:
+        return "", ""
+    status = executor(settings).status
+    if status.ready:
+        return status.model, ""
+    return status.model, "unauthorized" if status.reason == "consent_needed" else "unavailable"
 
 
 def web_enabled() -> bool:
@@ -98,16 +161,19 @@ def preferences() -> dict:
             "research": "off" if settings.get("followups_research") == "off" else "on",
             "reasoning": "off" if settings.get("followups_reasoning") == "off" else "high",
             "following": _MODEL not in settings, "model": asdict(selected.status),
+            "checks_paused": check_model(settings)[1],
             "assistance": {"level": assistance_level(settings), "web": settings.get("assistance_web") == "on",
                            "projects": projects_enabled(settings),
                            "following": _EXECUTOR not in settings, "model": asdict(executor(settings).status)}}
 
 
-def set_preference(action: str, value: str = "") -> None:
+def set_preference(action: str, value: str = "", *, before_enable: Callable[[], None] | None = None) -> None:
     def change(settings: dict) -> None:
         if action == "assistance" and value in (*LEVELS, "off"):
             if value == "off" or assistance_level(settings) == "off":
                 settings["assistance_revision"] = uuid.uuid4().hex
+            if value == "off":
+                record_withdrawal(settings, "off")
             settings["assistance"] = value
         elif action == "assistance-web" and value in ("on", "off"):
             settings["assistance_web"] = value
@@ -132,9 +198,17 @@ def set_preference(action: str, value: str = "") -> None:
             if not dest.local:
                 settings[_GRANT] = {**dest.fields, "consent": uuid.uuid4().hex}
         elif action == "executor-revoke":
-            settings.pop(_GRANT, None)
+            if settings.pop(_GRANT, None):
+                record_withdrawal(settings, "revoked")
         elif action in ("on", "off"):
+            # The settings lock serializes off/on across windows. Do not publish
+            # "on" until copies from the previous generation have been removed.
+            if action == "on" and settings.get("followups") == "off" and before_enable:
+                before_enable()
             settings["followups"] = action
+            if action == "off":
+                record_withdrawal(settings, "off")
+                settings["followups_revision"] = settings[_WITHDRAWN]
         elif action == "research" and value in ("on", "off"):
             settings["followups_research"] = value
         elif action == "reasoning" and value in ("off", "high"):
@@ -155,7 +229,8 @@ def set_preference(action: str, value: str = "") -> None:
             if not dest.local:
                 settings[_EGRESS] = {**dest.fields, "consent": uuid.uuid4().hex}
         elif action == "revoke":
-            settings.pop(_EGRESS, None)
+            if settings.pop(_EGRESS, None):
+                record_withdrawal(settings, "revoked")
         else:
             raise ValueError("Invalid follow-ups setting.")
         if action in ("off", "model", "revoke", "executor", "executor-allow", "executor-revoke", "assistance-web"):

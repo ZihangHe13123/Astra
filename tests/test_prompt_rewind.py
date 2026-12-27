@@ -54,7 +54,8 @@ def test_rewind_lists_real_text_prompts_and_copies_the_verified_prefix(tmp_path)
     ]
     store = SessionStore(path)
     store.save(
-        {"messages": messages, "idle_summary": {"prepared": "future"}, "standing_memory_projection": {"future": True}}
+        {"messages": messages, "idle_summary": {"prepared": "future"}, "standing_memory_projection": {"future": True},
+         "recent_chat_projection": {"future": True}}
     )
     branches = ConversationBranches(path)
     page = branches.rewind_page("main")
@@ -71,6 +72,7 @@ def test_rewind_lists_real_text_prompts_and_copies_the_verified_prefix(tmp_path)
     assert branches.resolve()[0] == "main"
     fork = SessionStore(path, branch_id=bid).load(readonly=True)
     assert fork["messages"] == messages[:1] and not fork["idle_summary"] and not fork["standing_memory_projection"]
+    assert not fork["recent_chat_projection"]
     with pytest.raises(BranchConflict):
         branches.select_head(bid, branch_id="main", expected_revision=0)
     physical = branches.resolve(bid)[1]

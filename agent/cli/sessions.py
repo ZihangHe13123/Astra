@@ -7,10 +7,13 @@ import os
 import re
 import time
 import unicodedata
+import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 from agent.runtime.session_journal import move_journal_file
+from agent.runtime.session_records import session_records, stored_session_path
 from agent.runtime.session_store import SessionStore
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
@@ -260,6 +263,11 @@ def startup_session_path() -> Path:
     return session_path(f"session_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}")
 
 
+def fresh_session_path() -> Path:
+    """A reset starts a new Work conversation, even in a named or just-opened window."""
+    return writable_session_path(f"session_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:12]}")
+
+
 def _session_file(root: Path, safe: str, error: str = "Session path escapes session directory") -> Path:
     """Resolve a validated name under a resolved mode root."""
     path = (root / f"{safe}.json").resolve()
@@ -275,9 +283,18 @@ def session_path(name: str) -> Path:
 
 def writable_session_path(name: str, resolve_name: Callable[[str], Path] = session_path) -> Path:
     require_writable_session_name(name)
-    path = resolve_name(name)
+    # A journal can exist without a legacy .json file. Use its exact name
+    # for new task, goal and archive records even when opened via an alias.
+    path = stored_session_path(resolve_name(name))
     require_writable_session_name(path.stem)
     return path
+
+
+def same_saved_session(current: str, target: Path) -> bool:
+    """Match before moving any files. A case-sensitive volume can hold both spellings."""
+    if not current:
+        return False
+    return stored_session_path(Path(current).resolve()) == stored_session_path(target)
 
 
 def api_session_path(session_id: str) -> Path:
@@ -313,14 +330,17 @@ def list_bar_sessions() -> list[str]:
     return sorted(mtimes, key=mtimes.__getitem__, reverse=True)
 
 
-def bar_session_msg_count(name: str) -> int:
-    store = SessionStore(bar_session_path(name))
-    if not store.exists:
-        return 0
+def listed_message_count(path_for: Callable[[str], Path], name: str) -> int:
+    """A count is optional list metadata. Never repair or open a sibling for writing."""
     try:
-        return len(store.load(readonly=True).get("messages", []))
-    except KeyError:
+        store = SessionStore(path_for(name))
+        return len(store.load(readonly=True)["messages"]) if store.exists else 0
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return 0
+
+
+def bar_session_msg_count(name: str) -> int:
+    return listed_message_count(bar_session_path, name)
 
 
 def bar_session_exists(name: str) -> bool:
@@ -355,13 +375,7 @@ def list_minimal_sessions() -> list[str]:
 
 
 def minimal_session_msg_count(name: str) -> int:
-    store = SessionStore(minimal_session_path(name))
-    if not store.exists:
-        return 0
-    try:
-        return len(store.load(readonly=True).get("messages", []))
-    except KeyError:
-        return 0
+    return listed_message_count(minimal_session_path, name)
 
 
 def minimal_session_exists(name: str) -> bool:
@@ -376,14 +390,7 @@ def list_sessions() -> list[str]:
 
 
 def session_msg_count(name: str) -> int:
-    store = SessionStore(session_path(name))
-    if not store.exists:
-        return 0
-    try:
-        data = store.load(readonly=True)
-        return len(data.get("messages", []))
-    except KeyError:
-        return 0
+    return listed_message_count(session_path, name)
 
 
 def session_exists(name: str) -> bool:
@@ -412,7 +419,7 @@ def rename_session(old_name: str, new_name: str) -> None:
 def _rename_session(old_name: str, new_name: str) -> None:
     from agent.runtime.conversation_branches import ConversationBranches
 
-    old_store = SessionStore(session_path(old_name))
+    old_store = SessionStore(stored_session_path(session_path(old_name)))
     new_store = SessionStore(session_path(new_name))
     if not old_store.exists:
         raise FileNotFoundError(f"Session '{old_name}' not found")
@@ -425,6 +432,7 @@ def _rename_session(old_name: str, new_name: str) -> None:
             or ConversationBranches(new_store.logical_path).all_related_paths()):
         raise SessionNameError("Conversation has reply versions and cannot be renamed on disk; change its display title instead")
     old_paths = old_store.related_paths()
+    old_store.discard_abandoned_saves(old_paths)
     pairs = list(zip(old_store.related_paths(include_branches=False), new_store.related_paths(include_branches=False)))
     paired = {old for old, _ in pairs}
     # Preserve legacy subagent journals included by the ownership inventory.
@@ -435,14 +443,23 @@ def _rename_session(old_name: str, new_name: str) -> None:
     for _, destination in pairs:
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Session destination already exists: {destination.name}")
-    old_store.appshot_media.rename_to(new_store.appshot_media)
-    for old_path, new_path in pairs:
-        if old_path.exists():
-            new_path.parent.mkdir(parents=True, exist_ok=True)
-            if old_path in {old_store.jsonl_path, old_store.legacy_path} or old_path.name.endswith((".conv.json", ".conv.jsonl")):
-                move_journal_file(old_path, new_path)
-            else:
-                old_path.rename(new_path)
+    with ExitStack() as undo:
+        with session_records(old_store.logical_path, destination=new_store.logical_path):
+            had_media = old_store.appshot_media.path.exists()
+            old_store.appshot_media.rename_to(new_store.appshot_media)
+            if had_media:
+                undo.callback(new_store.appshot_media.rename_to, old_store.appshot_media)
+            for old_path, new_path in pairs:
+                if old_path.exists():
+                    new_path.parent.mkdir(parents=True, exist_ok=True)
+                    if (old_path in {old_store.jsonl_path, old_store.legacy_path}
+                            or old_path.name.endswith((".conv.json", ".conv.jsonl"))):
+                        move_journal_file(old_path, new_path)
+                        undo.callback(move_journal_file, new_path, old_path)
+                    else:
+                        old_path.rename(new_path)
+                        undo.callback(new_path.rename, old_path)
+        undo.pop_all()
 
     # Both name leases are still held. Cache disposal can fail after the
     # canonical rename committed; callers must still switch to the new path.

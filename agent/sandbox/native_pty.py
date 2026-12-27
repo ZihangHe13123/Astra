@@ -15,20 +15,22 @@ from .wsl_pty import PersistentWslShell
 
 
 class _Input:
-    def __init__(self):
-        self.pending = queue.Queue()
+    def __init__(self, channel):
+        self.channel = channel
         self.stopped = threading.Event()
 
     def write(self, data):
         if self.stopped.is_set():
             raise BrokenPipeError("Native PTY has closed")
-        self.pending.put(data)
+        self.channel.incoming.put(data)
+        self.channel.wake()
 
     async def drain(self):
         return None
 
     def close(self):
         self.stopped.set()
+        self.channel.wake()
 
 
 class _TerminalOutput(asyncio.StreamReader):
@@ -58,11 +60,11 @@ class _TerminalOutput(asyncio.StreamReader):
 
 class _Terminal:
     def __init__(self, owner, policy):
-        self.stdin = _Input()
         self.stdout = _TerminalOutput(asyncio.get_running_loop())
         self.returncode: int | None = None
         self.policy = policy
-        self.channel = native_job.TerminalChannel(self.stdin.pending, self.stdout.emit, self.stdout.capacity)
+        self.channel = native_job.TerminalChannel(queue.Queue(), self.stdout.emit, self.stdout.capacity)
+        self.stdin = _Input(self.channel)
         self.task = asyncio.create_task(self._run(owner))
 
     async def _run(self, owner) -> int:

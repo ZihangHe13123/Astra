@@ -38,6 +38,18 @@ def test_queries_are_confined_even_for_explorers(project, monkeypatch):
             ):
                 result = await registry.execute(name, {})
                 assert not result["error"] and expected in result["output"], result
+            (root / "tracked.txt").write_text("new fixture content \n")
+            for name, args, expected in (
+                ("git_log", {"target": "HEAD", "files": ["tracked.txt"], "full_message": True}, "Author:"),
+                ("git_show", {"patch": True, "files": ["tracked.txt"]}, "+++ b/tracked.txt"),
+                ("git_diff", {"target": "--unstaged"}, "new fixture content"),
+                ("git_diff", {"check": True}, "found problems in the working tree against HEAD"),
+                ("git_diff", {"target": "--staged", "check": True}, "found no problems in the staged changes against HEAD"),
+            ):
+                result = await registry.execute(name, args)
+                assert not result["error"] and expected in result["output"], result
+            failed = await registry.execute("git_diff", {"target": "no-such-ref", "check": True})
+            assert failed["code"] == "git_failed", failed
             sibling = root.parent / "sibling"
             sibling.mkdir()
             git(sibling, "init", "-q")

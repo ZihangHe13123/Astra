@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 
@@ -34,7 +34,7 @@ class AppshotMediaStore:
         return self._windows
 
     @contextmanager
-    def directory(self, create=False, *, final_path=None):
+    def directory(self, create=False, *, final_path=None, expected_source=None):
         if sys.platform == "win32" or not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "getuid"):
             raise AppshotMediaError("session_media_unsupported")
         fd = None
@@ -49,6 +49,8 @@ class AppshotMediaStore:
                 raise AppshotMediaError("session_media_authority")
             fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             st = os.fstat(fd)
+            if expected_source is not None and not os.path.samestat(st, expected_source):
+                raise AppshotMediaError("session_media_authority")
             if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
                 raise AppshotMediaError("session_media_authority")
             yield fd
@@ -217,34 +219,62 @@ class AppshotMediaStore:
             return self.windows().delete()
         if not self.path.exists() and not self.path.is_symlink():
             return
-        with self.directory() as directory:
-            entries = []
-            for name in os.listdir(directory):
-                st = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if (
-                    not re.fullmatch("[0-9a-f]{32}\\.(png|tmp)", name)
-                    or not stat.S_ISREG(st.st_mode)
-                    or st.st_uid != os.getuid()
-                    or stat.S_IMODE(st.st_mode) != 0o600
-                    or st.st_nlink != 1
-                ):
-                    raise AppshotMediaError("session_media_authority")
-                entries.append((name, st))
-            for name, st in entries:
+        with self.pending_delete():
+            pass
+
+    @contextmanager
+    def pending_delete(self, *, expected_source=None):
+        """Validate and pin the staged directory. Only a successful commit releases its files."""
+        if sys.platform == "win32":
+            with self.windows().pending_delete(expected_source=expected_source):
+                yield
+            return
+        # Close the pin separately so an I/O error in the caller's transaction
+        # isn't translated into a media access error by directory().
+        with closing(ExitStack()) as held:
+            directory = held.enter_context(self.directory(expected_source=expected_source))
+            entries = self._delete_inventory(directory)
+            yield
+            if self._delete_inventory(directory) != entries:
+                raise AppshotMediaError("session_media_authority")
+            for name, identity in entries.items():
                 current = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if (st.st_dev, st.st_ino) != (current.st_dev, current.st_ino):
+                if identity != (current.st_dev, current.st_ino):
                     raise AppshotMediaError("session_media_authority")
                 os.unlink(name, dir_fd=directory)
             os.fsync(directory)
         self.path.rmdir()
 
-    def rename_to(self, destination):
+    def _delete_inventory(self, directory):
+        if sys.platform == "win32" or not hasattr(os, "getuid"):
+            raise AppshotMediaError("session_media_unsupported")
+        owner = os.getuid()
+        original = os.fstat(directory)
+        named = os.stat(self.path, follow_symlinks=False)
+        if ((original.st_dev, original.st_ino) != (named.st_dev, named.st_ino)
+                or named.st_uid != owner or stat.S_IMODE(named.st_mode) != 0o700):
+            raise AppshotMediaError("session_media_authority")
+        entries = {}
+        for name in os.listdir(directory):
+            st = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_nlink != 1:
+                raise AppshotMediaError("session_media_authority")
+            # Finder creates .DS_Store with its own permissions. Pin and
+            # recheck this file like every screenshot before removing it.
+            if name != ".DS_Store" and (
+                not re.fullmatch(r"[0-9a-f]{32}\.(png|tmp)", name) or stat.S_IMODE(st.st_mode) != 0o600
+            ):
+                raise AppshotMediaError("session_media_authority")
+            entries[name] = (st.st_dev, st.st_ino)
+        return entries
+
+    def rename_to(self, destination, *, expected_source=None):
         if sys.platform == "win32":
             try:
                 self.path.lstat()
             except FileNotFoundError:
                 return
-            return self.windows().rename_to(destination.path)
+            return self.windows().rename_to(destination.path, expected_source=expected_source)
         if not self.path.exists() and not self.path.is_symlink():
             return
         if destination.path.exists() or destination.path.is_symlink():
@@ -252,7 +282,7 @@ class AppshotMediaStore:
         # Keep the original authority alive across the pathname operation. A
         # replacement may already have moved when detected: fail closed before
         # session history moves, without deleting/moving any unknown directory.
-        with self.directory(final_path=destination.path) as original:
+        with self.directory(final_path=destination.path, expected_source=expected_source) as original:
             expected = os.fstat(original)
             self.path.rename(destination.path)
             with destination.directory() as moved:

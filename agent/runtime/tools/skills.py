@@ -358,6 +358,11 @@ def register_skill_tools(
     def validate_manage(args: dict) -> None:
         if args.get("action") not in {"flag", "resolve"} and not args.get("origin"):
             raise ValueError("origin is required for creating or changing a skill")
+        # Empty strings deliberately replace or delete content. Omitted arguments must never do either.
+        if args.get("action") == "write_file" and "content" not in args:
+            raise ValueError("write_file requires content")
+        if args.get("action") == "patch" and "new_string" not in args:
+            raise ValueError("patch requires new_string")
         if args.get("action") == "flag" and not str(args.get("note") or "").strip():
             raise ValueError("flag needs a concrete problem in note")
 

@@ -1,11 +1,14 @@
 """Long checks must not block local reminders or hide missed deliveries."""
 import json
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from agent.runtime.jobs import scheduler
-from agent.runtime.jobs.store import JobStore
+from agent.runtime.jobs.store import BUDGET_NOTICE, JobStore
 
 
 def test_reminder_is_delivered_while_a_real_check_process_is_waiting(tmp_path, monkeypatch):
@@ -82,3 +85,111 @@ def test_latest_outcome_follows_occurrence_order_when_timestamps_tie(tmp_path, m
     assert store.finish(run["id"], "completed", output="latest slot")
     assert store.job(job["id"])["last_outcome"] == "completed"
     assert store.jobs()[0]["last_outcome"] == "completed"
+
+
+def _controlled_checks(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "home")
+    clock = SimpleNamespace(time=lambda: clock.now, now=1000, strftime=time.strftime, localtime=time.localtime)
+    from agent.runtime.jobs import store as store_module
+
+    monkeypatch.setattr(store_module, "time", clock)
+    monkeypatch.setattr(scheduler, "time", clock)
+    monkeypatch.setattr(scheduler, "budget_exceeded", lambda: False)
+    ran = []
+
+    def execute(db, run, *, service_reminders):
+        with db.run_lock(run["id"]):
+            assert db.start(run["id"])
+            ran.append(run["job_id"])
+            if len(ran) == 1:
+                clock.now += 360
+            assert db.finish(run["id"], "completed", output=run["spec"]["name"])
+
+    monkeypatch.setattr(scheduler, "execute", execute)
+    return store, ran
+
+
+def _check(store, when):
+    return store.add(name=f"check {when}", prompt="check", original_request="check", workdir=store.home,
+                     next_at=when, now=500)["id"]
+
+
+def test_slow_check_does_not_expire_an_on_time_check_in_the_same_tick(tmp_path, monkeypatch):
+    store, ran = _controlled_checks(tmp_path, monkeypatch)
+    stale, slow, other = [_check(store, t) for t in (699, 999, 1000)]
+    execute = scheduler.execute
+
+    def competing_tick(db, run, **kwargs):
+        if not ran:
+            code = """
+import sys
+from pathlib import Path
+from agent.runtime.jobs import scheduler
+from agent.runtime.jobs.store import JobStore
+scheduler.execute = lambda *args, **kwargs: sys.exit(2)
+assert scheduler.tick(JobStore(Path(sys.argv[1])), now=1301)["scheduler"] == "busy"
+"""
+            subprocess.run([sys.executable, "-c", code, str(store.home)], check=True, timeout=20)
+        execute(db, run, **kwargs)
+
+    monkeypatch.setattr(scheduler, "execute", competing_tick)
+    result = scheduler.tick(store)
+    assert ran == [slow, other]
+    assert result["delivered"] == 3
+    [run] = store.history(other)
+    assert (run["state"], run["scheduled_at"], run["created_at"]) == ("completed", 1000, 1360)
+    assert store.history(stale)[0]["state"] == "skipped"
+    assert not scheduler.tick(JobStore(store.home))["executed"]
+
+
+def test_waiting_check_survives_tick_limit_and_restart_and_respects_revocation(tmp_path, monkeypatch):
+    store, ran = _controlled_checks(tmp_path, monkeypatch)
+    slow, other, pause, remove, move = [_check(store, t) for t in range(996, 1001)]
+    scheduler.tick(store, max_runs=1)
+    assert ran == [slow]
+    assert store.history(other) == [] and store.job(other)["state"] == "enabled"
+    reopened = JobStore(store.home)
+    reopened.set_state(pause, "paused")
+    reopened.set_state(remove, "removed")
+    reopened.update(move, at=1001, request="change time")
+    scheduler.tick(reopened)
+    assert ran == [slow, other]
+    assert reopened.history(pause) == reopened.history(remove) == []
+    assert reopened.history(move)[0]["state"] == "skipped"
+    reopened.set_state(pause, "enabled")
+    assert not scheduler.tick(JobStore(store.home))["executed"]
+    assert reopened.history(pause)[0]["state"] == "skipped"
+    assert [r["state"] for r in reopened.history(other)] == ["completed"]
+
+
+def test_crash_after_claim_does_not_replay_or_discard_the_waiting_check(tmp_path, monkeypatch):
+    store, ran = _controlled_checks(tmp_path, monkeypatch)
+    first, second = [_check(store, t) for t in (999, 1000)]
+    with monkeypatch.context() as patch:
+        def fail(db, run, **kwargs):
+            assert db.start(run["id"])
+            raise RuntimeError("simulated scheduler crash")
+
+        patch.setattr(scheduler, "execute", fail)
+        with pytest.raises(RuntimeError, match="simulated"):
+            scheduler.tick(store)
+    result = scheduler.tick(JobStore(store.home), now=1360)
+    assert result["recovered_unknown"] == 1
+    assert ran == [second]
+    assert [r["state"] for r in store.history(first)] == ["unknown"]
+    assert not scheduler.tick(JobStore(store.home), now=1800)["executed"]
+
+
+def test_waiting_checks_still_obey_current_budget_after_v16_upgrade(tmp_path, monkeypatch):
+    store, ran = _controlled_checks(tmp_path, monkeypatch)
+    slow, other = [_check(store, t) for t in (999, 1000)]
+    with store.transaction() as db:
+        db.execute("DROP TABLE IF EXISTS waiting_checks")
+        db.execute("PRAGMA user_version=16")
+    scheduler.tick(JobStore(store.home), max_runs=1)
+    monkeypatch.setattr(scheduler, "budget_exceeded", lambda: True)
+    scheduler.tick(JobStore(store.home))
+    assert ran == [slow]
+    [skipped] = store.history(other)
+    assert (skipped["state"], skipped["detail"]) == ("skipped", BUDGET_NOTICE)
+    assert [entry["job_id"] for entry in store.inbox()] == [slow]

@@ -4,9 +4,14 @@
 
 [本地私人定制](#private-local-customization) · [人格定义与会话状态](#definition-and-session-state) · [酒吧彩蛋](#bar-easter-egg) · [可选的本地模式](#optional-local-mode) · [验证范围](#validation)
 
-Astra 内置一个面向工作和日常交流的公开人格 `lyra`。Lyra 是温和、直接的 AI 协作者：跟随用户语言、依据证据、完成已授权工作并说明不确定性。默认设定不会给用户安排姓名、身世或私人关系，也不会虚构共同经历。
+Astra 内置两个公开人格，都是同一个 Lyra：
 
-用 `/persona` 查看可用配置，用 `/persona lyra` 选择。已保存的选择优先于 `AGENT_PERSONA`，两者都没有时使用默认 `lyra`。`/mode` 单独控制推理强度，`/think` 控制推理显示。公开人格把 temperature 留给服务方配置，除非当前运行模式有自己的采样设置。
+- `lyra`（默认）：面向工作和日常交流，温和、直接，跟随用户语言、依据证据、完成已授权工作并说明不确定性。
+- `lyra-chief`：用在管理项目的对话里，弄清目标、安排谁来做、核对结果，汇报时先说结论。在微信里和 `lyra` 用同一个聊天版本。
+
+两者都不会给用户安排姓名、身世或私人关系，也不会虚构共同经历。
+
+用 `/persona` 查看可用配置，用 `/persona lyra-chief` 选择。选择会同时成为新对话的默认人格；在桌面的个人对话里选择时只对它自己生效，默认人格和其他对话不变。已保存的选择优先于 `AGENT_PERSONA`，两者都没有时使用默认 `lyra`。`/mode` 单独控制推理强度，`/think` 控制推理显示。公开人格把 temperature 留给服务方配置，除非当前运行模式有自己的采样设置。
 
 <a id="private-local-customization"></a>
 

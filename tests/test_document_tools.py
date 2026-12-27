@@ -405,15 +405,11 @@ def test_doc_edit_requires_the_fields_of_its_action(tmp_path):
     assert (tmp_path / "plan.md").read_text(encoding="utf-8") == before
 
 
-def test_documents_group_routing(tmp_path):
+def test_documents_group_holds_the_document_tools(tmp_path):
     registry = make_registry(tmp_path)
     assert registry.tool_names_for_group("documents") == ["doc_check", "doc_create", "doc_outline", "doc_edit", "doc_export"]
     for alias in ("doc_write_section", "doc_add_section", "doc_remove_section", "doc_comments", "doc_resolve_comment"):
         assert registry.get(alias) is not None and not registry.get(alias).expose_by_default
-    for prompt in ("帮我起草一份项目提案", "write a report on sales", "把大纲导出成 PDF", "export notes.md to Word", "inspect saved.xlsx", "check slides.pptx"):
-        assert "documents" in registry.select_groups(prompt), prompt
-    for prompt in ("documentation for the API", "fix the flaky test"):
-        assert "documents" not in registry.select_groups(prompt), prompt
 
 
 def create_nested(registry: ToolRegistry) -> dict:
@@ -507,3 +503,56 @@ def test_a_sub_section_edit_hands_back_the_parent_hash_and_a_stale_one_is_explai
                                           "expected_hash": added["section"]["hash"]})
     assert removed["parent_hashes"] == [{"id": "2-candidates", "hash": hashes()["2-candidates"]}]
     assert removed["parent_hashes"][0]["hash"] != added["parent_hashes"][0]["hash"]
+
+
+@pytest.mark.parametrize("content", [
+    "```python\nprint(1)", "~~~~md\ntext\n~~~", "```\ntext\n~~~",
+    "~~~\r\ntext\r\n~~~ trailing text", "```\ntext\n    ```", "```\ntext\n\t```",
+])
+@pytest.mark.parametrize("entry", ["create", "lead", "write", "add"])
+def test_unclosed_fence_cannot_hide_later_sections(tmp_path, content, entry):
+    registry = make_registry(tmp_path)
+    path = tmp_path / "plan.md"
+    before = None
+    if entry == "create":
+        result = create(registry, sections=[{"heading": "First", "content": content}, {"heading": "Last"}])
+    elif entry == "lead":
+        result = create(registry, lead=content)
+    else:
+        create(registry)
+        before = path.read_bytes()
+        args = {"section_id": "background"} if entry == "write" else {"heading": "Inserted", "after": "background"}
+        result = call(registry, "doc_edit", {"path": "plan.md", "action": entry, "content": content, **args})
+    assert result.get("code") == "invalid_content" and "fence" in result["error"].lower()
+    if before is None:
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == before
+        outline = call(registry, "doc_outline", {"path": "plan.md"})
+        assert [item["id"] for item in outline["sections"]] == ["background", "method", "budget"]
+
+
+@pytest.mark.parametrize("body", [
+    "````md\n```\n## hidden\n````", "   ~~~\ntext\n ~~~~  ", "```a code span```",
+    "```py\r\nprint(1)\r\n```", "    ```", "Plain text with ``` in the middle.",
+    "A separator inside text\u2028~~~", "A page break inside text\f```",
+])
+def test_valid_fences_and_inline_code_keep_successors_visible(tmp_path, body):
+    registry = make_registry(tmp_path)
+    create(registry)
+    result = call(registry, "doc_edit", {
+        "path": "plan.md", "action": "write", "section_id": "background", "content": body,
+    })
+    assert not result.get("error")
+    outline = call(registry, "doc_outline", {"path": "plan.md"})
+    assert [item["id"] for item in outline["sections"]] == ["background", "method", "budget"]
+
+
+def test_manual_unclosed_fence_cannot_swallow_an_appended_section(tmp_path):
+    registry = make_registry(tmp_path)
+    path = tmp_path / "plan.md"
+    before = b"# Manual\n\n## First\n\n```python\nprint(1)\n"
+    path.write_bytes(before)
+    assert not call(registry, "doc_outline", {"path": "plan.md"}).get("error")
+    result = call(registry, "doc_edit", {"path": "plan.md", "action": "add", "heading": "Next"})
+    assert result.get("error") and path.read_bytes() == before
