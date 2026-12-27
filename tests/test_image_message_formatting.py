@@ -52,6 +52,19 @@ def test_ordinary_mentions_never_open_named_images_or_alter_prose(tmp_path, monk
         assert blocks[0].data["text"] == text
 
 
+def test_multi_file_drop_preserves_the_original_text_and_requires_real_files(tmp_path):
+    files = [tmp_path / "first image.png", tmp_path / "second.jpg"]
+    for path in files:
+        path.write_bytes(b"image")
+    raw = f" {files[0]}  {files[1]} "
+    blocks = build_user_message_content(raw)
+    assert blocks[0].data["text"] == raw
+    assert [part.data["source_path"] for part in blocks[1:]] == [str(p.resolve()) for p in files]
+    for prose in (f"{files[0]}  and {files[1]}", f"{files[0]} {tmp_path / 'missing.png'}"):
+        [part] = build_user_message_content(prose)
+        assert part.data["text"] == prose
+
+
 def test_single_pasted_path_with_spaces_and_oversize_fallback(tmp_path):
     image = tmp_path / "测试  file.png"
     image.write_bytes(b"png")

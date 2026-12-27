@@ -1516,8 +1516,8 @@ class AgentContext:
         measure_tokens: Callable[[], int] | None = None, threshold: int | None = None,
         deterministic: bool = False, tokens_before: int | None = None,
         fallback_fits: Callable[["AgentContext"], bool] | None = None,
-    ):
-        """Compact history when enabled and the token budget requires it.
+    ) -> dict[str, Any] | None:
+        """Compact history when needed and return the report for this attempt, if any.
 
         ``threshold`` is the size that triggers it (``compaction_threshold``; the line by default).
         A caller that just measured the request may pass that value as ``tokens_before`` to avoid
@@ -1571,6 +1571,7 @@ class AgentContext:
             self.report_compaction(outcome, before, details=report)
             self._log_compaction(outcome, force=force, trigger=trigger, tokens_before=tokens_before,
                                  messages_before=before, report=report)
+        return report
 
     def _preserve_compacted_results(self, before: list[dict]) -> None:
         branch = self.branch_id
@@ -1674,6 +1675,10 @@ class AgentContext:
                 options["replay"] = replay
             compressed = await self.compressor.compress(prompt, target_tokens, **options)
             if compressed is prompt:
+                if preserve_on_failure and getattr(self.compressor, "summary_report", {}).get("reason") == "failed":
+                    # Manual failure must also leave projected snapshots and the cached prefix intact.
+                    report["summary_unavailable"] = True
+                    return changed
                 # Compressor declined (nothing safely compressible, or the
                 # summary failed on a non-forced pass). Keep history and save
                 # bookkeeping untouched; a forced retry may still act.

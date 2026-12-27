@@ -424,11 +424,12 @@ def _refusal(item: Item, state: Path) -> str:
     return ""
 
 
-def _with_project_handoffs(selected: list[Item]) -> list[Item]:
+def _with_project_handoffs(selected: list[Item], *, retained: list[str]) -> list[Item]:
     """Take the inventory before the session headers and recall database disappear."""
     from agent.runtime.conversation_folder import listing_folder_at
     from agent.runtime.paths import state_dir
     from agent.runtime.session_handoff import handoff_documents
+    from agent.runtime.workspace_artifacts import RUNTIME_DIRECTORIES
 
     state = state_dir()
     roots: dict[str, set[str]] = {}
@@ -512,8 +513,22 @@ def _with_project_handoffs(selected: list[Item]) -> list[Item]:
         except OSError as exc:
             refused(folder, str(exc))
 
+    personal = {item.path for item in selected if item.key.startswith("personal-copies")}
     for folder, sessions, owned in groups.values():
         try:
+            if folder.parent not in personal:
+                # Projects can be shared by several installations. A directory
+                # name is not ownership evidence. Report the paths before losing
+                # the session inventory without walking or deleting their contents.
+                for name in RUNTIME_DIRECTORIES:
+                    if name == "handoffs":
+                        continue
+                    artifact = folder.parent / name
+                    try:
+                        artifact.lstat()
+                    except FileNotFoundError:
+                        continue
+                    retained.append(f"项目恢复资料（可能含文件原文或命令输出）{artifact}")
             documents = handoff_documents(folder, sessions, owned)
             if documents:
                 result.append(Item(f"handoffs:{len(result)}", "项目中的会话交接记录", folder, False, handoffs=documents))
@@ -563,7 +578,8 @@ def plan() -> dict:
     from agent.runtime.paths import state_dir
 
     listed = []
-    for item in _with_project_handoffs(items()):
+    retained = _kept(personal_files=False)
+    for item in _with_project_handoffs(items(), retained=retained):
         # Behind a link nothing is measured, exported or deleted; the wipe reports it.
         refused = _refusal(item, state_dir())
         size = 0
@@ -582,7 +598,7 @@ def plan() -> dict:
                        "present": present, "bytes": size,
                        "export": item.export, "browser": item.browser, "personal": item.personal,
                        **({"refused": refused} if refused else {})})
-    return {"items": listed, "not_exported": list(NOT_EXPORTED), "kept": _kept(personal_files=False),
+    return {"items": listed, "not_exported": list(NOT_EXPORTED), "kept": retained,
             "confirmation": CONFIRMATION}
 
 
@@ -733,6 +749,7 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
         raise ValueError(f"要清除，请准确输入「{CONFIRMATION}」。")
     install = discover(root)
     removed, failed = [], []
+    retained = _kept(personal_files=personal_files)
     # Holding the startup lock: no Astra can start while the data goes.
     with exclusive(install, allow_pending=True):
         running = _others_running(install, desktop=desktop)
@@ -742,7 +759,7 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
         if _outside_agent_running():
             raise ValueError("外部 agent 还在干活，它不随 Astra 退出。等它做完，或打开 Astra 撤回它的任务，再清除。")
         # A folder inside another item's folder goes first, so it is counted (or fails) as itself.
-        for item in sorted(_with_project_handoffs(items()), key=lambda item: -len(item.path.parts)):
+        for item in sorted(_with_project_handoffs(items(), retained=retained), key=lambda item: -len(item.path.parts)):
             if (item.browser and not browser_data) or (item.personal and not personal_files):
                 continue
             try:
@@ -769,7 +786,7 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
                 failed.append({"key": item.key, "label": item.label, "error": error})
             if count:
                 removed.append({"key": item.key, "label": item.label, "files": count})
-    return {"removed": removed, "failed": failed, "kept": _kept(personal_files=personal_files)}
+    return {"removed": removed, "failed": failed, "kept": retained}
 
 
 def _load_data_environment() -> None:

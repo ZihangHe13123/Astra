@@ -230,6 +230,18 @@ def test_find_broad_or_ambiguous_cleanup_keeps_hard_refusal(tmp_path, monkeypatc
     ("timeout 5 rm sample.txt", "delete"),
     ("(rm sample.txt)", "delete"),
     ("pnpm -r publish", "publish"),
+    ("uv publish", "publish"),
+    ("uv --project repo publish", "publish"),
+    ("yarn npm publish", "publish"),
+    ("npm --prefix repo publish", "publish"),
+    ("pnpm --filter package publish", "publish"),
+    ("pnpm -F package publish", "publish"),
+    ("pnpm -f publish", "publish"),
+    ("docker --context fixture push example", "publish"),
+    ("docker --context=fixture image push example", "publish"),
+    ("gh -R org/repo release create v1", "publish"),
+    ("gh --repo=org/repo pr merge 1", "publish"),
+    ("gh pr -R org/repo merge 1", "publish"),
 ])
 def test_wrapped_consequences_are_one_call_only(tmp_path, monkeypatch, blocked_dispatches, command, category):
     from agent.runtime.tools.consequence import command_category
@@ -259,6 +271,16 @@ def test_wrapped_consequences_are_one_call_only(tmp_path, monkeypatch, blocked_d
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX command syntax")
+@pytest.mark.parametrize("command", [
+    "npm run publish", "pnpm --filter publish test", "docker --context push ps", "gh --repo org/repo pr view 1",
+])
+def test_publish_words_in_an_argument_are_not_the_operation(command):
+    from agent.runtime.tools.consequence import command_category
+
+    assert command_category([command]) == ""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX command syntax")
 def test_unparsed_shell_cannot_receive_a_reusable_approval(tmp_path, monkeypatch, blocked_dispatches):
     from agent.runtime.tools.consequence import command_category
 
@@ -270,7 +292,7 @@ def test_unparsed_shell_cannot_receive_a_reusable_approval(tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX glob syntax")
-@pytest.mark.parametrize("pattern", ["*", ".*", "{*,.*}", "./*", "./.*", "./{*,.*}"])
+@pytest.mark.parametrize("pattern", ["*", ".*", "{*,.*}", "./*", "./.*", "./{*,.*}", "**", "./**", "[!.]*"])
 def test_project_wide_glob_refuses_only_at_project_root(tmp_path, monkeypatch, blocked_dispatches, pattern):
     registry, sandbox, work, _ = install(tmp_path, monkeypatch)
     build = work / "build"

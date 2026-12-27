@@ -5,6 +5,13 @@ import Darwin
 import Foundation
 import Testing
 
+@Test func cursorConvertsAboutThePrimaryDisplayForVerticalLayouts() {
+    let primary = CGRect(x: 0, y: 0, width: 1400, height: 900)
+    #expect(appKitCursorPoint(CGPoint(x: 40, y: -1245), primary: primary) == CGPoint(x: 40, y: 2145))
+    #expect(appKitCursorPoint(CGPoint(x: 40, y: 955), primary: primary) == CGPoint(x: 40, y: -55))
+    #expect(appKitCursorPoint(CGPoint(x: -50, y: 10), primary: primary) == CGPoint(x: -50, y: 890))
+}
+
 @Test func cursorProtocolRoundTripsOnlyFiniteBoundedMessages() throws {
     let messages: [CursorMessage] = [
         .show(CGPoint(x: 12, y: 34)),

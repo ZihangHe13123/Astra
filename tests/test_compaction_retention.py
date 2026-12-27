@@ -49,6 +49,29 @@ def continue_history(messages):
     return [*messages, assistant("Reviewed the package scripts."), user("Check the build output.")]
 
 
+@pytest.mark.parametrize("reply", [ConnectionError("offline"), ""])
+def test_classic_manual_compression_retains_conversation_when_summary_unavailable(reply, capsys):
+    from types import SimpleNamespace
+
+    from agent.cli.main import handle_slash
+
+    history = initial_history()
+    context = AgentContext(system_prompt="system")
+    context.messages = history[1:]
+    llm = SummaryLLM(reply)
+    context.compressor = ContextCompressor(llm)
+    agent = SimpleNamespace(context=context, memory_store=None)
+    asyncio.run(handle_slash("/compress", agent))
+    output = capsys.readouterr().out
+    assert llm.prompts
+    assert context.messages == history[1:]
+    assert "unchanged" in output.lower() and "Compressed:" not in output
+    llm.answer = SUMMARY
+    asyncio.run(handle_slash("/compress", agent))
+    assert context.messages != history[1:]
+    assert history[-1] in context.messages
+
+
 def compress(compressor, messages):
     return asyncio.run(compressor.compress(messages, max_prompt_tokens=20_000, force=True))
 

@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from ..deepseek import is_deepseek_model
 from ..delegate_worktree import finalize_worktree as _finalize_detached_worktree, native_git, verify_worker_checkout
 from ..git_readonly import prepare_worktree_git
+from ..workspace_artifacts import ignore_runtime_files
 from ..execution_limits import (
     DELEGATE_FOREGROUND_MAX_MS, POLL_MAX_MS, WORKER_TIMEOUT_DEFAULT_SECONDS, WORKER_TIMEOUT_MAX_SECONDS, validate_wait_ms,
 )
@@ -1586,6 +1587,7 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
     else:
         command, env = native_git(root) if native else prepare_worktree_git(root)
     parent.mkdir(parents=True, exist_ok=True)
+    ignore_runtime_files(parent)
     path = parent / (re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or uuid.uuid4().hex[:12])
     if name and path.exists():
         verify_worker_checkout(root, path, native=native)
@@ -2625,7 +2627,7 @@ def register_delegate_tools(
                         except Exception as exc:
                             tool_result = {"error": str(exc)}
 
-                        if tool_risk != "read" and tool_outcome_unknown(tool_result):
+                        if tool_risk != "read" and tool_outcome_unknown(tool_result, tool_name=tc_name):
                             write_blocked = True
                             tool_result = {**tool_result, "outcome_unknown": True, "recovery_write_blocked": True}
 

@@ -177,6 +177,79 @@ def test_reference_images_are_checked_before_either_exporter(tmp_path, monkeypat
 
 
 @needs_markdown_it
+@pytest.mark.parametrize("engine", ["pandoc", "python-docx"])
+def test_footnote_images_follow_the_same_policy_as_body_images(tmp_path, monkeypatch, engine):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    allowed = png(workspace / "chart.png")
+    markdown = (
+        "Three notes[^1][^2][^3].\n\n"
+        "[^1]: ![good](chart.png)\n\n"
+        "[^2]: ![other](../unapproved.png)\n\n"
+        "[^3]: ![web](https://example.invalid/test.png)\n"
+    )
+    checked = []
+
+    def capture(text, **kwargs):
+        checked.append(text)
+        assert kwargs["images"] == {"chart.png": allowed}
+
+    monkeypatch.setattr(documents_export, "find_pandoc", lambda: "fixture")
+    monkeypatch.setattr(documents_export, "python_docx_available", lambda: True)
+    monkeypatch.setattr(documents_export, "export_with_python_docx", capture)
+    monkeypatch.setattr(documents_export, "export_with_pandoc", lambda _, md, **kw: capture(md, **kw))
+    result = export_document(markdown, base_dir=workspace, output=workspace / "result.docx",
+                             fmt="docx", resolve_image=inside(workspace), engine=engine)
+    assert len(result.warnings) == 2
+    assert "[^1]: ![good](chart.png)" in checked[0]
+    assert "unapproved.png" not in checked[0] and "example.invalid" not in checked[0]
+    assert "[image: web]" in checked[0] and "[image: other]" in checked[0]
+
+
+@needs_docx
+@pytest.mark.parametrize("engine", ["pandoc", "python-docx"])
+def test_exported_footnote_contains_only_the_approved_image(tmp_path, engine):
+    if engine == "pandoc" and not documents_export.find_pandoc():
+        pytest.skip("pandoc is not installed")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    png(workspace / "chart.png")
+    png(tmp_path / "unapproved.png", size=(100, 50))
+    output = workspace / "result.docx"
+    result = export_document(
+        "Notes[^1][^2].\n\n[^1]: ![plot](chart.png)\n\n[^2]: ![skip](../unapproved.png)\n",
+        base_dir=workspace, output=output, fmt="docx", resolve_image=inside(workspace), engine=engine,
+    )
+    assert any("unapproved.png" in warning for warning in result.warnings)
+    with zipfile.ZipFile(output) as doc:
+        media = [doc.read(name) for name in doc.namelist() if name.startswith("word/media/")]
+    assert media == [(workspace / "chart.png").read_bytes()]
+
+
+@needs_markdown_it
+def test_pandoc_writer_never_runs_for_an_image_missing_from_the_checked_set(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    chart = png(tmp_path / "plot.png")
+    output = tmp_path / "result.docx"
+    output.write_bytes(b"previous export")
+
+    def parse_only(args, **kwargs):
+        assert "--sandbox" in args and args[args.index("--to") + 1] == "json"
+        dest = Path(args[args.index("--output") + 1])
+        image = {"t": "Image", "c": [["", [], []], [], ["unreviewed.png", ""]]}
+        dest.write_text(json.dumps({"blocks": [{"t": "Note", "c": [image]}]}), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(documents_export, "_run", parse_only)
+    monkeypatch.setattr(documents_export, "find_pandoc", lambda: "fixture")
+    with pytest.raises(ExportError, match="unchecked image"):
+        export_document("![chart](plot.png)", base_dir=tmp_path, output=output, fmt="docx",
+                        resolve_image=lambda _: chart, engine="pandoc")
+    assert output.read_bytes() == b"previous export"
+
+
+@needs_markdown_it
 def test_check_images_uses_markdown_reference_resolution_and_skips_literal_examples(tmp_path):
     allowed = tmp_path / "ok.png"
     allowed.write_bytes(b"fixture")

@@ -114,7 +114,7 @@ _UNREPORTED_OUTCOME_CODES = frozenset({
 })
 
 
-def tool_outcome_unknown(result: Any) -> bool:
+def tool_outcome_unknown(result: Any, *, tool_name: str = "") -> bool:
     """Whether a mutating call may have taken effect without saying so.
 
     A call that was cut off (timeout, crash, lost connection) or that marks
@@ -136,6 +136,11 @@ def tool_outcome_unknown(result: Any) -> bool:
         return True
     execution = result.get("execution")
     if isinstance(execution, dict):
+        # For process_cancel, cancelled is the requested outcome of a known run.
+        # A surviving child or an inconclusive stop reports status "unknown".
+        if (tool_name == "process_cancel" and execution.get("status") == "cancelled"
+                and execution.get("process_id") and not result.get("error") and not result.get("partial")):
+            return False
         # Python can return partial stdout with an empty error on timeout.
         # A tracked background run is still observable through its handle.
         if execution.get("status") == "running" and not result.get("error"):

@@ -722,7 +722,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
 
     _event_writer = OrderedEventWriter(_runtime_event_stream, _write_event)
 
-    from agent.ui.session_ownership import claim_session
+    from agent.ui.session_ownership import SessionLease, claim_session
     move_from = os.environ.pop("ASTRA_CONVERSATION_MOVE_FROM", "")
     folder_decision = conversation_folder.decide(
         initial_session_path, conversation_folder.current_folder(),
@@ -969,12 +969,17 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         ),
     )
     delegate_statuses: dict[str, dict] = {}
+    # A switched-away conversation can still receive a report or a worker journal
+    # write. Keep its existing writer lease until the parent is opened again.
+    background_sessions: dict[str, tuple[str, SessionLease]] = {}
 
     def _delegate_store(scope: str) -> SessionStore:
         held = agent_holder.get("agent")
         ctx = held.context if held else None
         if re.fullmatch(r"branch_[0-9a-f]{16}_[0-9a-f]{32}", scope):
             branch = scope.rsplit("_", 1)[-1]
+            if scope in background_sessions:
+                return SessionStore(background_sessions[scope][0], branch_id=branch)
             if ctx is None or branch_scope(ctx.session_path, branch) != scope:
                 raise ValueError("Delegate belongs to a different conversation branch")
             return SessionStore(ctx.session_path, branch_id=branch)
@@ -5308,6 +5313,28 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                         code="busy", done=_session_command_done())
         return True
 
+    def _has_background_work(scope: str) -> bool:
+        return bool(completions.holds_session(scope) or delegate_mailbox.session_working(scope)
+                    or delegate_mailbox.undelivered(scope) or delegate_mailbox.lead_waiting(scope)
+                    or any(item.get("session_id") == scope and item.get("status") in {"queued", "running", "idle"}
+                           for item in delegate_statuses.values()))
+
+    def _require_session_change_safe(path: Path) -> None:
+        # claim_session is deliberately reentrant in this process. Check the owner
+        # here as well as keeping other backends out with the kernel lease.
+        plan = wakeups.status()
+        if plan.get("session") == path.stem and plan["state"] in {"scheduled", "running"}:
+            raise SessionNameError("Wait for the session wakeup or stop it with /wakeup cancel first.")
+        ctx = _window().context
+        scopes = [scope for scope, (_, lease) in background_sessions.items() if lease.owns(path)]
+        if same_saved_session(ctx.session_path, path):
+            scopes.append(ctx.session_scope)
+        for scope in scopes:
+            if _has_background_work(scope):
+                raise SessionNameError("This session has background work or pending reports. "
+                                       "Return to it and wait for completion or stop the work first.")
+            background_sessions.pop(scope, None)
+
     async def _session_command(c: str) -> None:
         """/session: list, export, rename, delete or switch saved sessions."""
         # The window's conversation, also while a chat's reply has borrowed agent.context.
@@ -5357,6 +5384,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                         if await _refuse_live_session_change():
                             return
                     # Renaming is synchronous. No new turn can start before the context changes.
+                    _require_session_change_safe(old_path)
+                    _require_session_change_safe(new_path)
                     rename_lease = claim_session(new_path)
                     try:
                         rename_session(old_name, new_name)
@@ -5373,6 +5402,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     name = parts[2]
                     if same_saved_session(current, session_path(name)):
                         raise SessionNameError("Switch to another session before deleting the active session.")
+                    _require_session_change_safe(writable_session_path(name))
                     delete_session(name)
                     _send_session_list()
                     _send_working_memory()
@@ -5407,9 +5437,14 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         except SessionWriteConflict as exc:
             conflict_notice = str(exc)
         candidate = agent.context.stage_session(str(target))
+        scope = agent.context.session_scope
+        if scope != candidate.session_scope and _has_background_work(scope):
+            original = agent.context.session_path
+            background_sessions[scope] = (original, claim_session(original))
         agent.end_session("session_switch")
         agent.reset_conversation()
         agent.context.adopt_session(candidate)
+        background_sessions.pop(agent.context.session_scope, None)
         await durable_io(recover_tool_batch, agent.context, task_store, mark=True)
         notice = conversation_folder.apply_decision(agent.context, decision)
         agent.begin_session()
@@ -5635,10 +5670,13 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     async def _compress_command() -> None:
         before = len(agent.context.messages)
         try:
-            await agent.context.compress_if_needed(force=True)
+            error = await backend_commands.manual_compression(agent.context)
         except SessionWriteConflict as exc:
             _send({"type": "error", "code": exc.code, "message": str(exc)})
             _send({"type": "done"})
+            return
+        if error:
+            _finish_command("compress", "", error, code="summary_unavailable")
             return
         after = len(agent.context.messages)
         maintenance = _run_memory_consolidation(memory_store)

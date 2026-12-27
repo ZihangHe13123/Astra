@@ -111,7 +111,10 @@ _HIGH_IMPACT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in 
 
 # Match localized controls without treating every action in a window such as
 # “查找和替换” as a click on its Replace button.
-_LOCALIZED_CONTROL_EFFECT = re.compile(r"保存|替换|移除|运行|执行")
+_LOCALIZED_CONTROL_EFFECT = re.compile(
+    r"保存|存储|储存|存儲|儲存|另存為|替换|替換|取代|移除|运行|運行|执行|執行"
+    r"|發送|傳送|送出|上傳|匯出|刪除|垃圾桶|覆蓋|安裝|解除安裝|卸載|移動|複製|重新命名|更名"
+)
 
 _PERMISSION_GRANT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"授予.{0,8}(访问|权限)",

@@ -33,7 +33,9 @@ const cases = [
   { name: "question after the attachment", chunks: [first, "看  这里"], prompt: "看  这里", paths: [first] },
   { name: "existing Chinese text", chunks: ["哈", first], prompt: "哈", paths: [first] },
   { name: "fragmented bracketed paste", chunks: ["Hello", "\x1b[200~" + first.slice(0, 12), first.slice(12) + "\x1b[201~"], prompt: "Hello", paths: [first] },
-  { name: "text after the cursor", chunks: ["前面 后面", "\x1b[D", "\x1b[D", first], prompt: "前面 后面", paths: [first] },
+  { name: "text after the cursor", chunks: ["前面 后面", "\x1b[D", "\x1b[D", first], prompt: "前面 后面", paths: [first], at: 3 },
+  { name: "trailing space after a drop", chunks: ["看看这张 ", first + " "], prompt: "看看这张 ", paths: [first] },
+  { name: "two files with a trailing space", chunks: ["比较 ", first + " " + second + " "], prompt: "比较 ", paths: [first, second] },
   { name: "successive images", chunks: ["对照", first, second], prompt: "对照", paths: [first, second] },
   { name: "relative image", chunks: ["哈", "second.jpg"], prompt: "哈", paths: ["second.jpg"] },
   { name: "quoted image path", chunks: ["hello", `"${first}"`], prompt: "hello", paths: [first] },
@@ -61,13 +63,16 @@ for (const fixture of cases) {
         await settle();
       }
       const labels = fixture.paths.map((_path, index) => `[Image #${index + 1}]`).join(" ");
-      assert.equal(ref.current!.snapshot().draft.text, `${labels} ${fixture.prompt}`);
+      const expected = (value: string) => fixture.at === undefined ? `${value} ${fixture.prompt}` :
+        fixture.prompt.slice(0, fixture.at) + value + fixture.prompt.slice(fixture.at);
+      assert.equal(ref.current!.snapshot().draft.text, expected(labels));
       assert.equal(submitted.length, 0, "pasting must not submit the message");
       stdin.write("\r");
       await settle();
-      assert.deepEqual(submitted.map(s => s.text), [`${fixture.paths.join(" ")} ${fixture.prompt}`]);
+      assert.deepEqual(submitted.map(s => s.text), [expected(fixture.paths.join(" "))]);
       assert.deepEqual(submitted[0].imagePaths, fixture.paths);
-      assert.equal(formatImageInputDisplay(submitted[0].text, submitted[0].imagePaths), `${fixture.prompt}\n${labels}`);
+      assert.equal(formatImageInputDisplay(submitted[0].text, submitted[0].imagePaths),
+        fixture.at === undefined ? `${fixture.prompt}\n${labels}` : expected(labels));
     } finally {
       instance.unmount();
     }

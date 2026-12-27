@@ -596,6 +596,60 @@ def test_the_mode_is_saved_and_an_older_on_off_setting_still_reads(tmp_path, mon
     assert execute_memory_command(store, ["consolidation", "always"], session_id="s", consolidation=scheduler)[1]
 
 
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("expiration", [None, "keep", "clear", "later"])
+def test_consolidation_revision_distinguishes_inherited_and_changed_expiry(tmp_path, monkeypatch, auto, expiration):
+    from agent.ui import memory_page
+
+    now = datetime.now(timezone.utc)
+    end = (now + timedelta(days=4)).date().isoformat()
+    extended = (now + timedelta(days=12)).date().isoformat()
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    original, _ = store.remember(kind="user_fact", summary="车位在 B1", valid_until=end,
+                                 last_confirmed_at=(now - timedelta(days=1)).isoformat())
+    revision = {"action": "revise", "memory_id": original.record_id[:8],
+                "content": "车位在 B2", "evidence": [ids["u2"]]}
+    if expiration is not None:
+        revision["valid_until"] = extended if expiration == "later" else expiration
+    model = ScriptedModel({"proposals": [revision]})
+    if auto:
+        _run_auto(store, archive, model)
+    else:
+        _run(store, archive, model)
+    [saved] = json.loads(model.requests[0][-1]["content"])["saved_memories"]
+    assert saved["valid_until"] == end
+    waiting = store.record_store.proposals()
+    if auto and expiration is not None:
+        assert not waiting
+    else:
+        [proposal] = waiting
+        assert store.resolve_record(original.record_id, active_only=True)
+        monkeypatch.setattr(memory_page, "_store", lambda: store)
+        [card] = memory_page.memory_overview()["proposals"]
+        assert end in card["expiry_note"] and end in memory_proposals.format_proposals(waiting)
+        if expiration == "later":
+            assert extended in card["expiry_note"]
+        if expiration == "clear":
+            assert "取消" in card["expiry_note"]
+        decision = memory_proposals.accept_proposal_result(store, proposal, archive=archive)
+        assert decision.outcome == "applied"
+    [revised] = [r for r in store.record_store.list_records() if r.supersedes_id == original.record_id]
+    assert revised.valid_until == {"clear": "", "later": extended}.get(expiration, end)
+
+
+@pytest.mark.parametrize("invalid", ["", None, "forever", "2000-01-01", "2099-02-30"])
+def test_malformed_expiry_cannot_become_an_automatic_permanent_revision(tmp_path, invalid):
+    now = datetime.now(timezone.utc)
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    old, _ = store.remember(kind="user_fact", summary="车位在 B1", valid_until=(now + timedelta(days=4)).isoformat(),
+                            last_confirmed_at=(now - timedelta(days=1)).isoformat())
+    model = ScriptedModel({"proposals": [{"action": "revise", "memory_id": old.record_id[:8],
+                                         "content": "车位在 B2", "evidence": [ids["u2"]], "valid_until": invalid}]})
+    _run_auto(store, archive, model)
+    assert store.resolve_record(old.record_id, active_only=True).valid_until == old.valid_until
+    assert not store.record_store.proposals()
+
+
 def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path, monkeypatch):
     store, archive, ids, changes = _world(tmp_path, [
         *CHAT, ("u5", "user", "我已经不养猫了，把那条忘掉吧。"),

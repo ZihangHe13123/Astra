@@ -1900,7 +1900,9 @@ func boundedAXValueResult(_ value: CFTypeRef?) -> BoundedAXStringResult {
     return boundedAXStringResult(value)
 }
 
-func boundedAXStringResult(_ value: CFTypeRef?) -> BoundedAXStringResult {
+func boundedAXStringResult(
+    _ value: CFTypeRef?, maximumCharacters: Int = maximumAXStringCharacters
+) -> BoundedAXStringResult {
     guard let value, CFGetTypeID(value) == CFStringGetTypeID() else {
         return BoundedAXStringResult(value: nil, status: .failed)
     }
@@ -1913,7 +1915,7 @@ func boundedAXStringResult(_ value: CFTypeRef?) -> BoundedAXStringResult {
     }
     let result = truncateUTF8WithStatus(
         bounded as String,
-        maximumCharacters: maximumAXStringCharacters,
+        maximumCharacters: maximumCharacters,
         maximumBytes: maximumAXReadStringBytes
     )
     return BoundedAXStringResult(

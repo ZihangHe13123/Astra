@@ -472,6 +472,11 @@ class AgentChannelRouter:
                                 # the entire tool/task loop completes.
                                 await flush_phase()
                             elif event.get("type") == "error":
+                                if event.get("cancelled") is True or event.get("code") == "cancelled":
+                                    # The runtime has saved the interrupted turn and translated
+                                    # cancellation into a UI event. The transport must still see
+                                    # cancellation so it retains the pending input, not a partial reply.
+                                    raise asyncio.CancelledError
                                 chunk = f"[Error: {event.get('message', 'Request failed')}]"
                                 if event.get("recoverable"):
                                     # The runtime discarded a response and asked again, or stopped the tools and

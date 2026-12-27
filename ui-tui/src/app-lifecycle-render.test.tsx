@@ -417,6 +417,22 @@ test("an earlier turn's replayed done does not end the turn that started after i
   } finally { h.app.unmount(); }
 });
 
+test("outer spaces on a slash command do not send it as user prose or skip its local effect", async () => {
+  const h = await setup();
+  try {
+    const count = h.child.commands.length;
+    await h.submit(" /theme dark ");
+    assert.equal(h.child.commands.length, count);
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /[Tt]heme.*dark/i);
+    await h.submit("/reset  ");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/reset" });
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /Context cleared/);
+    await h.submit("  /compress  ");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/compress" });
+    assert.match(h.stdout.chunks.map(stripAnsi).join(""), /Compressing context/);
+  } finally { h.app.unmount(); }
+});
+
 test("replayed task starts do not lock an idle composer", async () => {
   const h = await setup();
   try {

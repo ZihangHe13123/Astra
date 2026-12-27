@@ -522,8 +522,10 @@ class WikiStore:
                         claims[cid] = claim
             next_page = int(self._meta(db, "wiki_next_page", 1))
         new = [claims[cid] for cid in requested if cid in claims and cid not in retained_only]
-        # An update must be able to keep all existing citations. Leave an unverifiable page intact.
+        # Keep the database heads intact for optimistic concurrency checks. Only the
+        # projected bodies below can be sent to the merge model or carried into an update.
         visible = {c.id for c in new}
+        projected = {}
         protected_titles = set()
         for pid, record in list(heads.items()):
             page = record.metadata["page"]
@@ -533,6 +535,22 @@ class WikiStore:
             # with a namesake if the model fails to select the original.
             if cited & (retained_only | forgotten):
                 protected_titles.add((page["scope"], workspace or "", page["title"].strip().casefold()))
+            removed = cited & (forgotten - retained_only)
+            # The title can itself disclose the withdrawn fact. It may reappear
+            # only when independent evidence already names it in this scope.
+            title = page["title"].strip().casefold()
+            if (removed and only_page is None and title and cited - removed <= claims.keys()
+                    and any((page["scope"] != "project" or claim.workspace == workspace)
+                            and (title == claim.subject.strip().casefold() or title in claim.text.casefold())
+                            for claim in new)):
+                # A forgotten memory may affect an entire sentence, its summary and
+                # questions without citations. Keep the title and version so fresh
+                # evidence can revise this page without resurrecting those statements.
+                page = {**page, "summary": "Evidence withdrawn. Rebuild from the remaining and new claims."}
+                for section in SECTIONS:
+                    page[section] = [line for line in page[section] if line.get("cites")
+                                     and removed.isdisjoint(line["cites"])]
+                cited = page_claims(page)
             if not cited <= claims.keys() or any(
                 not _keeps_citation(record, claims[c]) for c in cited & retained_only
             ) or (page["scope"] == "project" and any(
@@ -540,6 +558,7 @@ class WikiStore:
             )):
                 del heads[pid]
                 continue
+            projected[pid] = {"active": True, "versions": [page]}
             visible.update(cited)
             if page["scope"] == "project":
                 projects[page["project"]] = record.metadata["workspace_key"]
@@ -558,7 +577,7 @@ class WikiStore:
             c.project = names[c.workspace]
         wiki = Wiki(claims, projects, single_line_headings=True)
         wiki.next_page = next_page
-        wiki.pages = {pid: {"active": True, "versions": [r.metadata["page"]]} for pid, r in heads.items()}
+        wiki.pages = projected
         return Snapshot(wiki, heads, new, forgotten=forgotten, protected_titles=protected_titles)
 
     @staticmethod

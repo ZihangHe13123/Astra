@@ -373,6 +373,7 @@ class ContextCompressor:
         fallback = not body
         if not body:
             if not force or preserve_on_failure:
+                self.summary_report = {"source": "none", "reason": "failed"}
                 logger.info("Summary unavailable; preserving history")
                 return messages
             n_dropped = compress_end - compress_start

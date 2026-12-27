@@ -5,7 +5,10 @@ import stat
 from pathlib import Path
 
 
-RUNTIME_DIRECTORIES = ("checkpoints", "turn-changes", "processes", "process-output", "handoffs", "tool-results")
+RUNTIME_DIRECTORIES = (
+    "checkpoints", "turn-changes", "processes", "process-output", "handoffs", "tool-results",
+    "file-transactions", "delegate-worktrees",
+)
 
 
 def _write_ignore(path: str | Path, directory_fd: int | None) -> None:

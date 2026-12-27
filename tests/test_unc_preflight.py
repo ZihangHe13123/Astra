@@ -128,6 +128,37 @@ def test_unc_denial_precedes_every_path_api(guarded, tier, tool, args):
     assert events == ["asked"]
 
 
+@pytest.mark.parametrize("tool,args", [
+    ("read_image", {"path": REMOTE.replace("txt", "png")}),
+    ("inspect_image_metadata", {"path": REMOTE.replace("txt", "png").replace("\\", "/")}),
+    ("git_status", {"path": REMOTE}),
+    ("git_add", {"path": REMOTE, "files": "."}),
+    ("git_diff", {"files": [REMOTE]}),
+    ("git_checkout", {"files": f'"{REMOTE}"'}),
+])
+def test_image_and_git_network_operands_require_confirmation_before_dispatch(guarded, tool, args):
+    from agent.runtime.tools.git import register_git_tools
+    from agent.runtime.tools.image import register_image_tools
+
+    registry, policy, events = guarded
+    register_image_tools(registry, str(policy.workspace))
+    register_git_tools(registry, str(policy.workspace))
+    registry.approval_tier = "yolo"
+
+    async def deny(card):
+        events.append("asked")
+        assert "fixture.invalid" in str(card["target"]) and card["choices"] == ["once", "deny"]
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = asyncio.run(registry.execute(tool, args))
+    assert result["code"] == "approval_denied" and result["not_executed"], result
+    assert events == ["asked"]
+    if registry.get(tool).risk == "read":
+        result = registry.check_cached(registry.get(tool), args, {}, ("session", "main"))
+        assert result.code == "approval_required" and events == ["asked"]
+
+
 def test_unc_patch_paths_are_rejected_as_nonrelative_before_io(guarded):
     registry, _, events = guarded
     patch = f"*** Begin Patch\n*** Add File: {REMOTE}\n+fixture\n*** End Patch"

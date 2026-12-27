@@ -15,6 +15,7 @@ and local images must lie inside the filesystem policy's allowed roots.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -118,6 +119,24 @@ def _clean_src(raw: str) -> str:
     return src
 
 
+def _markdown_parser(*, html: bool = False):
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_block import reference
+
+    parser = MarkdownIt("commonmark", {"html": html, "store_labels": True}).enable(["table", "strikethrough"])
+
+    def ordinary_reference(state, start, end, silent):
+        # GFM treats [^id]: as a footnote. Do not let CommonMark hide its
+        # contents (including images) in the table of link definitions.
+        pos = state.bMarks[start] + state.tShift[start]
+        if state.src.startswith("[^", pos):
+            return False
+        return reference(state, start, end, silent)
+
+    parser.block.ruler.at("reference", ordinary_reference)
+    return parser
+
+
 def check_images(markdown: str, resolve_image: ImageResolver, warnings: list[str]) -> tuple[str, dict[str, Path]]:
     """Resolve every image reference; replace unusable ones with their alt text.
 
@@ -165,10 +184,9 @@ def check_images(markdown: str, resolve_image: ImageResolver, warnings: list[str
             )
         return "".join(lines), resolved
 
-    from markdown_it import MarkdownIt
     from markdown_it.rules_inline import image
 
-    parser = MarkdownIt("commonmark", {"html": False, "store_labels": True}).enable(["table", "strikethrough"])
+    parser = _markdown_parser()
     # This pass only inspects sources. Include schemes hidden by the HTML
     # renderer so the same policy runs before handing Markdown to Pandoc.
     parser.validateLink = lambda url: True
@@ -270,6 +288,37 @@ def _run(args: list[str], *, timeout: int, cwd: Path | None = None) -> subproces
 # ---- pandoc ------------------------------------------------------------------------------
 
 
+def _checked_pandoc_tree(pandoc: str, source: Path, images: dict[str, Path], *, html: bool) -> Path:
+    """Check the writer's actual inputs, including images nested in notes and tables."""
+    tree = source.with_suffix(".json")
+    parsed = _run([pandoc, str(source), "--sandbox", "--from", "gfm", "--to", "json", "--output", str(tree)],
+                  timeout=60, cwd=source.parent)
+    if parsed.returncode or not tree.is_file():
+        raise ExportError("invalid_image_reference", "Pandoc could not safely inspect the document images.")
+    try:
+        document = json.loads(tree.read_text(encoding="utf-8"))
+        pending = [document]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, list):
+                pending.extend(node)
+            elif isinstance(node, dict):
+                pending.extend(node.values())
+                if node.get("t") != "Image":
+                    continue
+                target = node["c"][2]
+                approved = _lookup(images, target[0])
+                if approved is None:
+                    raise ExportError("invalid_image_reference", "Pandoc found an unchecked image destination.")
+                if not html:
+                    target[0] = approved.absolute().as_uri()
+        # Render this exact tree. Never resolve a Markdown reference a second time.
+        tree.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError, IndexError, KeyError, TypeError, RecursionError) as exc:
+        raise ExportError("invalid_image_reference", "Invalid Pandoc image data.") from exc
+    return tree
+
+
 def export_with_pandoc(
     pandoc: str,
     markdown: str,
@@ -280,14 +329,18 @@ def export_with_pandoc(
     title: str | None,
     template: Path | None,
     warnings: list[str],
+    images: dict[str, Path],
     paper: str = "a4",
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="astra-export-") as work:
         source = Path(work) / "input.md"
         source.write_text(markdown, encoding="utf-8")
+        if "![" in markdown:
+            source = _checked_pandoc_tree(pandoc, source, images, html=fmt == "html")
         target = Path(work) / f"output{SUFFIXES['html' if fmt == 'html' else 'docx']}"
         args = [
-            pandoc, str(source), "--from", "gfm", "--to", "html5" if fmt == "html" else "docx",
+            pandoc, str(source), "--from", "json" if source.suffix == ".json" else "gfm",
+            "--to", "html5" if fmt == "html" else "docx",
             "--output", str(target), f"--resource-path={base_dir}",
         ]
         if fmt == "html":
@@ -533,9 +586,7 @@ img { max-width: 100%; }
 
 
 def export_html(markdown: str, *, output: Path, title: str | None, images: dict[str, Path]) -> None:
-    from markdown_it import MarkdownIt
-
-    parser = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+    parser = _markdown_parser()
     tokens = parser.parse(markdown)
     for token in tokens:
         for child in token.children or []:
@@ -625,9 +676,7 @@ class _DocxBuilder:
     # -- rendering --
 
     def render(self, markdown: str, title: str | None) -> None:
-        from markdown_it import MarkdownIt
-
-        parser = MarkdownIt("commonmark", {"html": True}).enable(["table", "strikethrough"])
+        parser = _markdown_parser(html=True)
         tokens = parser.parse(markdown)
         headings = [token for token in tokens if token.type == "heading_open"]
         self.title_mode = bool(
@@ -1004,7 +1053,7 @@ def export_document(
             assert pandoc is not None
             export_with_pandoc(
                 pandoc, markdown, base_dir=base_dir, output=stage, fmt="docx" if fmt == "pdf" else fmt,
-                title=title, template=template, warnings=warnings, paper=paper,
+                title=title, template=template, warnings=warnings, images=images, paper=paper,
             )
         elif fmt == "html":
             export_html(markdown, output=stage, title=title, images=images)

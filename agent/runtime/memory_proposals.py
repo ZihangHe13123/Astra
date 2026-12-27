@@ -109,6 +109,7 @@ Rules:
 - Write the summary (one line, at most 160 characters) and the content in the language the person used.
 - scope is "project" only for a fact about the project its messages came from, all from the same project. Messages with project "" cannot back a project memory: use "global" only for a fact about the person; otherwise propose nothing.
 - Revise or forget a project memory only with messages from its own project.
+- An existing valid_until is the expiry of the saved fact. On revise, set valid_until to "keep" if the same deadline still applies, "clear" only if the person says it no longer expires, or a new YYYY-MM-DD date through which it holds. If unclear, omit it for human review.
 - When unsure, propose nothing.
 
 Reply with JSON only:
@@ -444,6 +445,7 @@ def _saved_memories(memories: dict[str, MemoryRecord], store: MemoryStore, label
         "scope": str(record.metadata.get("scope") or "global"),
         "project": labels.get(str(record.metadata.get("workspace_key") or ""), "")
         if record.metadata.get("scope") == "project" else "", "summary": store.memory_summary(record),
+        **({"valid_until": record.valid_until} if record.valid_until else {}),
         **({"standing": record.metadata["standing"], "confirmed": local_date(record.last_confirmed_at)}
            if record.metadata.get("standing") in STANDING_GROUPS and record.kind != "episode" else {}),
     } for key, record in memories.items()]
@@ -614,6 +616,16 @@ def parse_proposals(
                     if not content:
                         continue
                     payload.update(summary=_clean(item.get("summary"), MEMORY_SUMMARY_CHARS), content=content)
+                    if target.valid_until or "valid_until" in item:
+                        payload["previous_expiry"] = target.valid_until
+                        if "valid_until" in item:
+                            expiry = item["valid_until"]
+                            if expiry not in ("keep", "clear") and not (
+                                isinstance(expiry, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", expiry)
+                                and holds_at(expiry, at)
+                            ):
+                                continue
+                            payload["valid_until"] = expiry
                     if target.kind != "episode" and item.get("standing") in (*STANDING_GROUPS, "none"):
                         payload.update(standing=item["standing"], **_standing_version(target))
                 targeted.add(target.record_id)
@@ -918,6 +930,8 @@ def _propose_revision(store: MemoryStore, proposal: dict[str, Any], saved: Memor
     payload = {k: proposal[k] for k in ("summary", "content", "reason", "standing") if k in proposal}
     previous = _clean(saved.content[:MEMORY_SUMMARY_CHARS], MEMORY_SUMMARY_CHARS)
     payload.update(action="revise", memory_id=saved.record_id, previous=previous)
+    if saved.valid_until:
+        payload["previous_expiry"] = saved.valid_until
     store.record_store.update_pending_proposal(pid, payload)
     return (f"P{pid} was not applied: #{saved.record_id[:8]} has the same summary with different text.\n"
             f"  saved: {saved.content}\n  proposed: {proposal['content']}\n"
@@ -934,6 +948,8 @@ def _stale_target(store: MemoryStore, proposal: dict[str, Any], saved: MemoryRec
         target = store.resolve_record(proposal["memory_id"], active_only=True)
         if target is None or not holds_at(target.valid_until, time.time()):
             return proposal["memory_id"]
+        if "previous_expiry" in proposal and proposal["previous_expiry"] != target.valid_until:
+            return target.record_id
     if "standing" in proposal:
         version = _standing_version(target)
         if any(key in proposal and proposal[key] != value for key, value in version.items()):
@@ -981,6 +997,15 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
         if proposal.get("standing") and record.metadata.get("standing") != proposal["standing"]:
             standing_unchanged = True
     elif action == "revise":
+        expiry = proposal.get("valid_until")
+        if automatic and expiry is None:
+            target = store.resolve_record(proposal["memory_id"], active_only=True)
+            if target is not None and target.valid_until:
+                return ProposalDecision("pending_revision", "Review the existing expiry before applying this revision.")
+        if expiry not in (None, "keep"):
+            if expiry != "clear" and not holds_at(expiry, time.time()):
+                raise ValueError("The proposed memory expiry has passed.")
+            dates["valid_until"] = "" if expiry == "clear" else expiry
         record = store.revise(proposal["memory_id"], content=proposal["content"],
                               summary=proposal.get("summary", ""), **source, **dates)
         result = f"Revised #{proposal['memory_id'][:8]} as #{record.record_id[:8]}: {store.memory_summary(record)}"
@@ -1019,6 +1044,18 @@ def evidence_date(ref: dict[str, Any]) -> str:
     return local_date(str(ref.get("at") or "")) or str(ref.get("date") or "")
 
 
+def expiry_note(proposal: dict[str, Any]) -> str:
+    if proposal.get("action") != "revise" or "previous_expiry" not in proposal:
+        return ""
+    old = proposal["previous_expiry"] or "不限期"
+    choice = proposal.get("valid_until")
+    if choice is None:
+        return f"未指定新期限，采纳后仍保留原有效期 {old}"
+    if choice == "keep":
+        return f"保留原有效期 {old}"
+    return f"有效期 {old} → " + ("取消到期日" if choice == "clear" else choice)
+
+
 def format_proposals(proposals: list[dict[str, Any]]) -> str:
     if not proposals:
         return "No memory proposals are waiting."
@@ -1036,6 +1073,8 @@ def format_proposals(proposals: list[dict[str, Any]]) -> str:
         latest_date = max(map(evidence_date, evidence), default="")
         date_note = f"（据 {latest_date[5:]} 的消息）" if latest_date else ""
         lines.append(f"P{item['id']} {head}{date_note}")
+        if note := expiry_note(item):
+            lines.append(f"   {note}")
         for ref in evidence[:EVIDENCE_EXCERPTS]:
             lines.append(f"   {evidence_date(ref)} you said: {ref.get('text', '')}")
         if item.get("reason"):
@@ -1050,7 +1089,10 @@ def _brief(proposal: dict[str, Any]) -> dict[str, Any]:
     if proposal["action"] == "standing":
         return {"id": proposal["id"], "action": "standing", "summary": _standing_description(proposal)}
     text = proposal.get("summary") or proposal.get("content") or proposal.get("previous") or ""
-    return {"id": proposal["id"], "action": proposal["action"], "summary": " ".join(str(text).split())[:80]}
+    brief = " ".join(str(text).split())[:80]
+    if note := expiry_note(proposal):
+        brief += f" · {note}"
+    return {"id": proposal["id"], "action": proposal["action"], "summary": brief}
 
 
 class ConsolidationScheduler:

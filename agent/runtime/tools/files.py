@@ -709,10 +709,27 @@ class FilesystemPolicy:
         }
 
     def network_preflight(self, tool: ToolDef, args: dict) -> dict[str, dict]:
-        if os.name != "nt" or (tool.group != "files" and tool.name != "str_replace_editor"):
+        if os.name != "nt":
             return {}
         paths = [args.get("path")]
-        if tool.name in {"commit_file_write", "write_file_chunk", "abort_file_write"} and tool.policy_targets:
+        if tool.group == "git":
+            from .git import _path_tokens
+            files = args.get("files")
+            if isinstance(files, str):
+                paths.extend(_path_tokens(files))
+            elif isinstance(files, list):
+                paths.extend(files)
+            paths.extend(args.get(key) for key in ("url", "remote", "target", "commit"))
+        elif tool.name in {"read_image", "inspect_image_metadata"}:
+            from .image import image_operand
+            raw = args.get("path")
+            if not isinstance(raw, str) or not raw:
+                return {}
+            request = self.network_request(image_operand(raw), write=False, operation=tool.name)
+            return {raw: request} if request else {}
+        elif tool.group != "files" and tool.name != "str_replace_editor":
+            return {}
+        elif tool.name in {"commit_file_write", "write_file_chunk", "abort_file_write"} and tool.policy_targets:
             paths = [path for path, _ in tool.policy_targets(args)]
         write = tool.risk == "write" and not (tool.name == "str_replace_editor" and args.get("command") == "view")
         return {path: request for path in paths if isinstance(path, str) and path

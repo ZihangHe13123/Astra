@@ -90,3 +90,17 @@ def test_worker_uncertainty_follows_structured_receipts(receipt, unknown):
     from agent.runtime.subagent_resume import tool_outcome_unknown
 
     assert tool_outcome_unknown(receipt) is unknown
+
+
+def test_only_a_confirmed_stop_of_a_tracked_process_is_a_known_cancellation():
+    from agent.runtime.subagent_resume import tool_outcome_unknown
+    from agent.runtime.tool_execution import execution_metadata
+
+    stopped = {"status": "cancelled", "process_id": "p-stop", "exit_code": -1}
+    receipt = {"execution": execution_metadata(stopped)}
+    assert not tool_outcome_unknown(receipt, tool_name="process_cancel")
+    assert tool_outcome_unknown(receipt, tool_name="execute_python")
+    assert tool_outcome_unknown({**receipt, "outcome_unknown": True}, tool_name="process_cancel")
+    assert tool_outcome_unknown({**receipt, "error": "lost"}, tool_name="process_cancel")
+    uncertain = execution_metadata({**stopped, "stop_outcome": "unknown"})
+    assert tool_outcome_unknown({"execution": uncertain}, tool_name="process_cancel")

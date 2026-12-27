@@ -350,6 +350,9 @@ def register_git_tools(
 ):
     """注册 12 个 Git 工具，可选择是否允许工作区同级路径。"""
     root = Path(workdir).resolve()
+    if os.name == "nt" and registry.filesystem_policy is None:
+        from .files import FilesystemPolicy
+        registry.filesystem_policy = FilesystemPolicy(root)
     approvals = ScopedApprovalStore(approved_scopes=registry.approved_permission_scopes)
 
     def _native():

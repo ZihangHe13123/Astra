@@ -22,6 +22,14 @@ if TYPE_CHECKING:
 EXACT_COMMANDS = ("/permissions", "/search")
 
 
+async def manual_compression(context: AgentContext) -> str:
+    """Return an error for an unavailable summary, but not for a short conversation."""
+    report = await context.compress_if_needed(force=True, preserve_on_failure=True)
+    if report and report.get("summary_unavailable"):
+        return "Summary unavailable. History is unchanged. Check your connection and model access, then try again."
+    return ""
+
+
 def command_parts(command: str) -> list[str]:
     parts = shlex.split(command.strip())
     if not parts:

@@ -3,7 +3,7 @@
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 
 import pytest
 
@@ -76,15 +76,48 @@ def test_unknown_risk_tag_never_allows_or_retries(tmp_path, decision, tags, vali
 
 def _nowhere(run, text):
     """Not in the database files, the events, the report or the backend's own output."""
-    for path in run.root.rglob("*"):
-        # Windows does not let another process read a locked file. SQLite's -shm index and Astra's own .lock files,
-        # which the backend holds while it runs, have no content to check.
-        if (path.is_file() and path.name != "fixture.json" and path.suffix not in {".db-shm", ".lock"}
-                and path.stat().st_size < 50_000_000):
-            assert text.encode() not in path.read_bytes(), path
+    with ExitStack() as readers:
+        # A short-lived backend connection can otherwise unlink a WAL between
+        # enumeration and read. Pin a snapshot instead of skipping that file.
+        for database in run.root.glob("*.db"):
+            db = readers.enter_context(closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)))
+            if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                db.execute("BEGIN")
+                db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        for path in run.root.rglob("*"):
+            # Windows does not let another process read a locked file. SQLite's -shm index and Astra's own .lock files,
+            # which the backend holds while it runs, have no content to check.
+            if (path.is_file() and path.name != "fixture.json" and path.suffix not in {".db-shm", ".lock"}
+                    and path.stat().st_size < 50_000_000):
+                assert text.encode() not in path.read_bytes(), path
     assert text not in json.dumps(run.seen, ensure_ascii=False)
     with closing(sqlite3.connect(run.db)) as db:
         assert text not in json.dumps(make_report(db), ensure_ascii=False)
+
+
+def test_review_scan_checks_the_live_wal_even_if_the_writer_closes(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    events = tmp_path / "events.db"
+    wal = tmp_path / "events.db-wal"
+    with closing(sqlite3.connect(events)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE events(body TEXT)")
+        writer.execute("INSERT INTO events VALUES (?)", (PRIVATE,))
+        writer.commit()
+        assert PRIVATE.encode() in wal.read_bytes() and PRIVATE.encode() not in events.read_bytes()
+        read = Path.read_bytes
+
+        def close_at_read(path):
+            if path == wal:
+                writer.close()
+            return read(path)
+
+        monkeypatch.setattr(Path, "read_bytes", close_at_read)
+        run = SimpleNamespace(root=tmp_path, db=tmp_path / "approvals.db", seen=[])
+        with pytest.raises(AssertionError, match="events.db-wal"):
+            _nowhere(run, PRIVATE)
 
 
 @pytest.mark.parametrize("policy", [False, True], ids=["plain", "preferences-sent"])

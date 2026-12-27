@@ -245,7 +245,8 @@ class HostPaths:
         foreign = dialect == "wsl"
         # A final whole-directory glob affects its parent, including a root or a live environment.
         parent, slash, pattern = raw.replace("\\", "/").rpartition("/")
-        whole = not literal and pattern in {"*", ".*", "{*,.*}"} and (bool(slash) or destructive)
+        whole = (not literal and (bool(slash) or destructive)
+                 and (pattern == "{*,.*}" or bool(re.fullmatch(r"(?:\.|\[[!^]\.\])?\*+", pattern))))
         if whole:
             raw = (parent or "/") if slash else "."
         if not literal and (

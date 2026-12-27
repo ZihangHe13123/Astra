@@ -775,6 +775,49 @@ def test_recovery_blocks_team_task_mutation_but_allows_board_read(tmp_path, monk
     asyncio.run(scenario())
 
 
+def test_worker_can_write_after_confirmed_background_process_stop(tmp_path, monkeypatch):
+    from agent.runtime.tools.code import register_code_tools
+    from agent.runtime.tools.files import register_file_tools
+    from agent.sandbox.local import LocalSandbox
+
+    async def scenario():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(timeout=30, workdir=str(tmp_path))
+        manager = register_code_tools(registry, sandbox)
+        register_file_tools(registry, str(tmp_path))
+        start = _calls("execute_python")
+        start["tool_calls"][0]["arguments"] = json.dumps({"code": "import time; time.sleep(20)", "background": True})
+        cancel = _calls("process_cancel")
+        write = _calls("write_file")
+        write["tool_calls"][0]["arguments"] = json.dumps({"path": "result.txt", "content": "verified"})
+        llm = RecordingLLM([start, cancel, write, {"content": "Done", "tool_calls": []}])
+        harness = Harness(tmp_path, monkeypatch, llm, registry=registry)
+
+        def schedule_cancel(kwargs):
+            if len(llm.requests) == 2:
+                run = json.loads(kwargs["messages"][-1]["content"])["execution"]
+                assert run["status"] == "running"
+                cancel["tool_calls"][0]["arguments"] = json.dumps({"process_id": run["process_id"]})
+
+        llm.before_request = schedule_cancel
+        try:
+            _, spawned = await harness.spawn(mode="worker")
+            await harness.wait(spawned["process"]["process_id"])
+            stopped = next(json.loads(m["content"]) for m in reversed(llm.requests[2]) if m["role"] == "tool")
+            assert stopped["execution"]["status"] == "cancelled"
+            written = next(m["content"] for m in reversed(llm.requests[3]) if m["role"] == "tool")
+            assert "recovery_write_blocked" not in written
+            assert (tmp_path / "result.txt").read_text() == "verified"
+            agent = harness.teams.get_agent(spawned["agent"]["id"])
+            assert _load_closed(agent["conv_path"])["state"]["write_blocked"] is False
+        finally:
+            for process in manager.list(include_completed=False):
+                await manager.cancel(manager.get(process["process_id"]))
+            await sandbox.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("timeout", [True, False])
 def test_python_execution_receipt_controls_worker_writes_in_batch_later_and_after_restart(
         tmp_path, monkeypatch, timeout):

@@ -2257,7 +2257,11 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   }, [addMessage, enterViewerScreen]);
 
   const submit = useCallback((submission: InputSubmission) => {
-    const text = submission.text;
+    // Normalize commands once for local dispatch and the wire. Keep ordinary
+    // prose and dragged paths byte-for-byte, including POSIX paths starting in /.
+    const stripped = submission.text.trim();
+    const text = !submission.appshots.length && !submission.imagePaths?.length && stripped.startsWith("/")
+      && (/^\/image\s/i.test(stripped) || !parseImageInput(stripped)) ? stripped : submission.text;
     const images = submission.imagePaths?.length ? { image_paths: submission.imagePaths } : {};
     if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|approval(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
       if (submission.submissionId) appshotInputRef.current?.rejectSubmission(submission.submissionId);

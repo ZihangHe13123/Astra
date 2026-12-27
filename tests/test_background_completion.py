@@ -98,7 +98,9 @@ def test_a_stopped_turns_runs_wait_for_the_user_and_other_sessions_keep_theirs(t
 
         # Nothing starts a turn for the stopped one, but the next turn still gets it.
         assert completions.pending("session") == []
+        assert completions.holds_session("session")
         assert [d for _, d in completions.drain("session")] == ["后台命令结束：echo stopped-turn（完成）"]
+        assert not completions.holds_session("session") and completions.holds_session("elsewhere")
         assert completions.pending("elsewhere") == [other.label]
         completions.forget("elsewhere")
         assert completions.drain("elsewhere") == []

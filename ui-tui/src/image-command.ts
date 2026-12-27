@@ -6,12 +6,19 @@ import { inputChange } from "./paste-command.js";
 
 const DEFAULT_IMAGE_PROMPT = "Describe this image.";
 const DRIVE_PATH = /^[A-Za-z]:[\\/](?![\\/])/;
-export type ImageInputAttachment = { label: string; path: string };
+export type ImageInputAttachment = { label: string; path: string; inline?: boolean };
 
 /** Inspect one insertion, never scan the rest of the draft for things that look like paths. */
 export function pastedImages(text: string, workspace: string): string[] {
   const value = text.trim();
-  if (value !== text || !/\.(?:png|jpe?g|webp|gif)["']?$/i.test(value) || /[\r\n\0]/.test(value)) return [];
+  if (!/\.(?:png|jpe?g|webp|gif)["']?$/i.test(value) || /[\r\n\0]/.test(text)) return [];
+  const exists = (path: string) => {
+    if (!isImagePath(path)) return false;
+    try {
+      return Boolean(statSync(path.startsWith("~/") ? resolve(homedir(), path.slice(2))
+        : resolve(workspace, path), { throwIfNoEntry: false })?.isFile());
+    } catch { return false; }
+  };
   let paths: string[];
   if (/^["']/.test(value)) {
     paths = [];
@@ -24,15 +31,11 @@ export function pastedImages(text: string, workspace: string): string[] {
     }
   } else {
     // Explorer may paste multiple absolute drive paths with no separator.
-    paths = DRIVE_PATH.test(value) ? value.split(/(?<=\.(?:png|jpe?g|webp|gif))\s*(?=[a-z]:[\\/])/i) : [value];
+    if (exists(value)) return [value];
+    paths = DRIVE_PATH.test(value) ? value.split(/(?<=\.(?:png|jpe?g|webp|gif))\s*(?=[a-z]:[\\/])/i)
+      : value.split(/(?<=\.(?:png|jpe?g|webp|gif))\s+/i);
   }
-  if (!paths.every(isImagePath)) return [];
-  try {
-    return paths.every(path => statSync(path.startsWith("~/") ? resolve(homedir(), path.slice(2))
-      : resolve(workspace, path), { throwIfNoEntry: false })?.isFile()) ? paths : [];
-  } catch {
-    return [];
-  }
+  return paths.every(exists) ? paths : [];
 }
 
 export function insertImageInputValue(
@@ -47,20 +50,22 @@ export function insertImageInputValue(
     return { value: current.slice(0, offset) + text + current.slice(offset), cursor: offset + text.length, attachments };
   }
 
-  // The attachment strip precedes the question. Leave every character in the
-  // question in place, even if the cursor was in the middle when the file was pasted.
+  // At a caret inside a sentence, the file belongs between those words.
+  // Drops at the edge of the draft still use the attachment strip.
+  const inline = cursor > 0 && cursor < current.length;
   let number = 1;
   const added = paths.map(path => {
     let label;
     do { label = `[Image #${number++}]`; } while (current.includes(label));
-    return { label, path };
+    return { label, path, ...(inline ? {inline: true} : {}) };
   });
-  const prefix = attachments.map(a => a.label).join(" ");
-  const at = current.startsWith(prefix) ? prefix.length : 0;
+  const prefix = attachments.filter(a => !a.inline).map(a => a.label).join(" ");
+  const at = inline ? cursor : current.startsWith(prefix) ? prefix.length : 0;
   const labels = added.map(a => a.label).join(" ");
-  const inserted = (at ? " " : "") + labels + (!at && current ? " " : "");
+  const inserted = inline ? labels : (at ? " " : "") + labels + (!at && current ? " " : "");
   const value = current.slice(0, at) + inserted + current.slice(at);
-  return { value, cursor: value.length, attachments: [...attachments, ...added] };
+  return { value, cursor: inline ? at + inserted.length : value.length,
+    attachments: [...attachments, ...added].sort((a, b) => value.indexOf(a.label) - value.indexOf(b.label)) };
 }
 
 export function reconcileImageInput(
@@ -68,14 +73,14 @@ export function reconcileImageInput(
 ) {
   if (!attachments.length) return { displayText: value, attachments };
   const change = inputChange(previous, value);
-  for (const { label } of attachments) {
+  for (const { label, inline } of attachments) {
     const start = previous.indexOf(label);
     const end = start + label.length;
     if (start < 0 || change.start < start || change.previousEnd > end || value.includes(label)) continue;
     // An edit inside the placeholder removes that attachment, never the inserted text.
     const before = previous.slice(0, start);
     const after = previous.slice(end);
-    if (change.inserted) value = before + change.inserted + after;
+    if (change.inserted || inline) value = before + change.inserted + after;
     else value = after.startsWith(" ") ? before + after.slice(1) : before.replace(/ $/, "") + after;
     break;
   }
@@ -107,7 +112,16 @@ export function parseImageInput(text: string): { path: string; prompt: string } 
 export function formatImageInputDisplay(text: string, paths: string[] = []): string | null {
   if (!paths.length) return null;
   const prefix = paths.join(" ");
-  if (text !== prefix && !text.startsWith(prefix + " ")) return null;
+  if (text !== prefix && !text.startsWith(prefix + " ")) {
+    let display = "", start = 0;
+    for (const [index, path] of paths.entries()) {
+      const offset = text.indexOf(path, start);
+      if (offset < 0) return null;
+      display += text.slice(start, offset) + `[Image #${index + 1}]`;
+      start = offset + path.length;
+    }
+    return display + text.slice(start);
+  }
   const prompt = text.slice(prefix.length + 1);
   const labels = paths.map((_, index) => `[Image #${index + 1}]`).join(" ");
   return prompt ? `${prompt}\n${labels}` : labels;

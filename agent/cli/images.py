@@ -105,7 +105,26 @@ def _standalone_images(text: str) -> list[str]:
         # Quoted and adjacent Windows paths are a common multi-file drag.
         paths, remainder = _leading_images(value)
         return paths if not remainder else []
-    return [value] if _local_image(value) else []
+    if not _local_image(value):
+        return []
+    # Prefer a single real filename, even when it includes spaces and an
+    # extension. Split only an entire drop, never paths embedded in prose.
+    matches = list(re.finditer(r"\.(?:png|jpe?g|webp|gif)(?=\s|$)", value, re.IGNORECASE))
+    if len(matches) < 2:
+        return [value]
+    paths = []
+    start = 0
+    for match in matches:
+        paths.append(value[start:match.end()].lstrip())
+        start = match.end()
+    try:
+        if _resolve_path(value).is_file():
+            return [value]
+        if all(_local_image(path) and _resolve_path(path).is_file() for path in paths):
+            return paths
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return []
 
 
 def build_user_message_content(

@@ -120,13 +120,50 @@ def test_runtime_stores_keep_ignored_file_contents_out_of_git(project, via_tool,
 @pytest.mark.parametrize("args", [{}, {"files": "-A"}, {"path": "nested", "files": "--all"}])
 def test_git_add_protects_legacy_artifacts_without_ignore_files(project, args):
     for base in (project, project / "nested"):
-        for name in ("checkpoints", "turn-changes", "processes", "process-output", "handoffs", "tool-results"):
+        for name in ("checkpoints", "turn-changes", "processes", "process-output", "handoffs", "tool-results",
+                     "file-transactions", "delegate-worktrees"):
             directory = base / ".astra" / name
             directory.mkdir(parents=True)
             (directory / "private").write_bytes(b"test only")
     (project / "nested" / "code.py").write_text("pass\n", encoding="utf-8")
     assert not stage(project, **args)["error"]
     assert staged(project) == PUBLIC | {"nested/code.py"}
+
+
+@pytest.mark.parametrize("via_tool", [True, False])
+def test_unfinished_private_write_and_nested_worker_checkout_are_never_staged(project, via_tool):
+    import json
+
+    from agent.runtime.tools.delegate import _create_detached_worktree
+    from agent.runtime.tools.files import register_file_tools
+
+    registry = ToolRegistry()
+    register_file_tools(registry, str(project))
+
+    async def write_part():
+        start = await registry.execute("begin_file_write", {"path": ".env", "overwrite": False})
+        write_id = json.loads(start["output"])["write_id"]
+        result = await registry.execute("write_file_chunk", {
+            "write_id": write_id, "sequence": 0, "content": "private test value",
+        })
+        assert not result["error"]
+        assert (project / ".astra/file-transactions" / f"{write_id}.part").read_bytes() == b"private test value"
+
+    asyncio.run(write_part())
+    worker = _create_detached_worktree(LocalSandbox(workdir=str(project)), "test")
+    try:
+        assert (worker / ".git").is_file()
+        if via_tool:
+            # Simulate recovery from a release that did not create these files.
+            for name in ("file-transactions", "delegate-worktrees"):
+                (project / ".astra" / name / ".gitignore").unlink(missing_ok=True)
+            assert not stage(project)["error"]
+        else:
+            git(project, "add", ".")
+        assert staged(project) == PUBLIC
+    finally:
+        registry.hooks.dispatch_session_end("test", "session_switch")
+        git(project, "worktree", "remove", str(worker))
 
 
 @pytest.mark.parametrize("files", ["--all", "-u", "*.py"])

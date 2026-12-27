@@ -649,6 +649,28 @@ def _handoffs(project: Path, session="chat"):
     return generated, folder / "latest.md"
 
 
+def test_plan_and_wipe_identify_recovery_files_remaining_in_shared_projects(tmp_path):
+    home, root, project = tmp_path / "state", install_root(tmp_path), tmp_path / "shared"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions/chat.header.json").write_text(json.dumps({"workspace": str(project)}))
+    recovery = ["tool-results", "checkpoints", "turn-changes", "processes", "file-transactions", "delegate-worktrees"]
+    for name in [*recovery, "skills"]:
+        folder = project / ".astra" / name
+        folder.mkdir(parents=True)
+        (folder / "example").write_text("from another installation")
+    for args in (["plan"], ["wipe", "--root", str(root), "--confirm", "清除"]):
+        code, result = data(environment(home), *args)
+        assert code == 0
+        retained = " ".join(result["kept"])
+        for name in recovery:
+            assert str(project / ".astra" / name) in retained
+        assert str(project / ".astra/skills") not in retained
+        assert "from another installation" not in retained
+    assert not (home / "sessions/chat.header.json").exists()
+    for name in [*recovery, "skills"]:
+        assert (project / ".astra" / name / "example").read_text() == "from another installation"
+
+
 def test_wipe_finds_project_copies_before_discarding_session_and_archive_indexes(tmp_path):
     home, root = tmp_path / "state", install_root(tmp_path)
     sessions = home / "sessions"

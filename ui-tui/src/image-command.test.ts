@@ -48,7 +48,11 @@ try {
   assert.deepEqual(pastedImages(`"${first}" "${second}"`, workspace), [first, second]);
   assert.equal(parseImageInput("/reset /tmp/first.png"), null);
   const question = "  对比  第一张和第二张。  ";
-  const initial = insertImageInputValue(question, first, 3, [], workspace);
+  const middle = insertImageInputValue(question, first, 3, [], workspace);
+  assert.equal(resolveImageInputSubmitText(middle.value, middle.attachments), question.slice(0, 3) + first + question.slice(3));
+  assert.equal(middle.cursor, 3 + "[Image #1]".length);
+  assert.equal(reconcileImageInput(middle.value, middle.value.replace("[Image #1]", ""), middle.attachments).displayText, question);
+  const initial = insertImageInputValue(question, first, 0, [], workspace);
   const both = insertImageInputValue(initial.value, second, initial.cursor, initial.attachments, workspace);
   assert.equal(both.value, "[Image #1] [Image #2] " + question);
   assert.equal(resolveImageInputSubmitText(both.value, both.attachments), `${first} ${second} ${question}`);

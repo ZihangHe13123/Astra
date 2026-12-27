@@ -4,6 +4,11 @@ import Foundation
 public let maximumCursorMessageBytes = 512
 public let maximumVirtualCursorCoordinate = 1_000_000.0
 
+/// Quartz points are relative to the primary display, even if another screen is above it.
+public func appKitCursorPoint(_ point: CGPoint, primary: CGRect = CGDisplayBounds(CGMainDisplayID())) -> CGPoint {
+    CGPoint(x: point.x, y: primary.height - point.y)
+}
+
 public enum CursorProtocolError: Error, Equatable {
     case oversizedFrame
     case malformedFrame

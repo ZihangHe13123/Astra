@@ -213,13 +213,14 @@ func catalogWindowJSON(
 
     var values: [String: JSONValue] = [
         "window_ref": .string(windowRef),
-        "title": .string(String(title.prefix(maximumAXStringCharacters))),
+        "title": .string(String(title.unicodeScalars.prefix(maximumAXStringCharacters))),
         "bounds": CGRectJSON.encode(bounds),
         "bindable": .bool(accessibilityTrusted && exactAXWindowFound),
         "binding_status": .string(bindingStatus),
     ]
-    if let documentPath {
-        values["document_path"] = .string(String(documentPath.prefix(maximumAXStringCharacters)))
+    // The document is used for identity matching. A prefix can name a different file.
+    if let documentPath, !documentPath.isEmpty, documentPath.unicodeScalars.count <= maximumAXStringCharacters {
+        values["document_path"] = .string(documentPath)
     }
     if accessibilityTrusted, exactAXWindowFound, let windowIdentityRef {
         values["window_identity_ref"] = .string(String(windowIdentityRef.prefix(maximumAXStringCharacters)))
@@ -893,6 +894,31 @@ struct WindowCandidate {
     let isRegularApplication: Bool
 }
 
+private func windowScreens() -> [(CGDirectDisplayID, CGFloat)] {
+    NSScreen.screens.compactMap { screen in
+        guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return nil }
+        return (id.uint32Value, screen.backingScaleFactor)
+    }
+}
+
+func windowCatalogDisplayBounds() -> [CGRect] {
+    let active = activeDisplayBounds()
+    // A sleeping display can still have on-screen windows. Recover only
+    // their catalog geometry. Input delivery still requires an active display.
+    return active.isEmpty ? windowScreens().map { CGDisplayBounds($0.0) } : active
+}
+
+func windowCaptureScale(
+    for frame: CGRect,
+    screens: [(CGDirectDisplayID, CGFloat)],
+    bounds: (CGDirectDisplayID) -> CGRect = CGDisplayBounds
+) -> CGFloat {
+    // SCWindow.frame and CGDisplayBounds share a top-left origin. The
+    // corresponding NSScreen.frame instead increases upwards.
+    screens.first { bounds($0.0).intersects(frame) }?.1 ?? 1
+}
+
 func eligibleWindowCandidates(_ candidates: [WindowCandidate], displays: [CGRect]) -> [WindowCandidate] {
     candidates.filter { candidate in
         candidate.isOnScreen && !candidate.isDesktop && candidate.isRegularApplication &&
@@ -1256,6 +1282,7 @@ final class SystemWindowObserver: WindowObserving {
     private let windowServerInventory: () -> Set<CGWindowID>?
     private let catalogBuilder: (() throws -> WindowCatalogObservation)?
     private let catalogWindows: (() throws -> [CatalogSCWindow])?
+    private let catalogDisplayBounds: () -> [CGRect]
     private let catalogAXWindowMatcher: ((AXUIElement, WindowTarget) -> AXUIElement?)?
     private let catalogAXWindows: ((pid_t) -> [CatalogAXWindowRecord])?
     private let catalogAXIdentityHash: (AXUIElement) -> CFHashCode
@@ -1348,6 +1375,7 @@ final class SystemWindowObserver: WindowObserving {
         artifactSession: SnapshotArtifactSession = .inherited(),
         catalogBuilder: (() throws -> WindowCatalogObservation)? = nil,
         catalogWindows: (() throws -> [CatalogSCWindow])? = nil,
+        catalogDisplayBounds: @escaping () -> [CGRect] = windowCatalogDisplayBounds,
         catalogAXWindowMatcher: ((AXUIElement, WindowTarget) -> AXUIElement?)? = nil,
         catalogAXIdentityHash: @escaping (AXUIElement) -> CFHashCode = { CFHash($0) },
         catalogAXWindows: ((pid_t) -> [CatalogAXWindowRecord])? = nil,
@@ -1369,6 +1397,7 @@ final class SystemWindowObserver: WindowObserving {
         self.artifactSession = artifactSession
         self.catalogBuilder = catalogBuilder
         self.catalogWindows = catalogWindows
+        self.catalogDisplayBounds = catalogDisplayBounds
         self.catalogAXWindowMatcher = catalogAXWindowMatcher
         self.catalogAXIdentityHash = catalogAXIdentityHash
         self.targetRecordProvider = targetRecordProvider
@@ -1515,7 +1544,7 @@ final class SystemWindowObserver: WindowObserving {
             appVersion: String?,
             windows: [JSONValue]
         )] = [:]
-        let displayBounds = NSScreen.screens.map(\.frame)
+        let displayBounds = catalogDisplayBounds()
         for window in windows where localTargets.count < maximumObservedWindows && window.isOnScreen && window.bounds.width > 1 && window.bounds.height > 1 {
             guard !window.isTerminated,
                   window.isRegularApplication,
@@ -1577,12 +1606,9 @@ final class SystemWindowObserver: WindowObserving {
                 }
             } else { axWindow = nil }
             let documentPath: String?
-            if let axWindow,
-               let rawDocument = AXNodeReader.stringAttribute(
-                   axWindow,
-                   kAXDocumentAttribute
-               ).value {
-                documentPath = normalizedDocumentPath(rawDocument)
+            if let axWindow {
+                let (error, rawDocument) = observationAXAttribute(axWindow, kAXDocumentAttribute)
+                documentPath = error == .success ? catalogDocumentPath(rawDocument) : nil
             } else {
                 documentPath = nil
             }
@@ -2069,9 +2095,7 @@ final class SystemWindowObserver: WindowObserving {
         } else {
             let geometry = WindowGeometry(
                 bounds: window.frame,
-                backingScale: NSScreen.screens.first(where: {
-                    $0.frame.intersects(window.frame)
-                })?.backingScaleFactor ?? 1
+                backingScale: windowCaptureScale(for: window.frame, screens: windowScreens())
             )
             captureBounds = CGRect(origin: .zero, size: window.frame.size)
             observationBounds = window.frame
@@ -4666,7 +4690,7 @@ final class SystemWindowObserver: WindowObserving {
 
     private func opaqueReference(prefix: String) -> String { "\(prefix)_\(UUID().uuidString.lowercased())" }
 
-    private func bounded(_ value: String) -> String { String(value.prefix(maximumAXStringCharacters)) }
+    private func bounded(_ value: String) -> String { String(value.unicodeScalars.prefix(maximumAXStringCharacters)) }
 
     private func appName(_ value: JSONValue) -> String {
         guard case let .object(object) = value, case let .string(name)? = object["name"] else { return "" }
@@ -5726,6 +5750,16 @@ func trustedFocusedElement(
     let strictlySmaller = focusedBounds.width < targetBounds.width - 1 ||
         focusedBounds.height < targetBounds.height - 1
     return strictlySmaller && targetBounds.insetBy(dx: -1, dy: -1).contains(focusedBounds)
+}
+
+func catalogDocumentPath(_ value: CFTypeRef?) -> String? {
+    // A percent-encoded file URL can be many times longer than the decoded path.
+    // Keep the AX byte bound and check completeness before decoding anything.
+    let raw = boundedAXStringResult(value, maximumCharacters: maximumAXReadStringBytes)
+    guard raw.status == .complete, let address = raw.value, !address.contains("\0"),
+          let path = normalizedDocumentPath(address), !path.contains("\0"),
+          path.unicodeScalars.count <= maximumAXStringCharacters else { return nil }
+    return path
 }
 
 func normalizedDocumentPath(_ value: String) -> String? {

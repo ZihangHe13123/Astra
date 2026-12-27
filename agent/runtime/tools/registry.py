@@ -1632,7 +1632,7 @@ class ToolRegistry:
         file_read = review_sources.is_file_read(tool.name, args)
         with approval_policy.active(policy):
             preflight = getattr(self.filesystem_policy, "network_preflight", None)
-            if file_read and preflight is not None and preflight(tool, args):
+            if preflight is not None and preflight(tool, args):
                 policy.tool_rules()
                 return ToolFailure("approval_required", "This network read needs a fresh approval.", False)
             policy.check(args, cached_file_origin=(cached.get("_file_origin") or "") if file_read else None)

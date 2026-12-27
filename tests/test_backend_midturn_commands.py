@@ -46,6 +46,44 @@ def saved(tmp_path, name):
     return SessionStore(tmp_path / "sessions" / f"{name}.json").load(readonly=True)
 
 
+def test_manual_compress_offline_reports_failure_and_keeps_saved_history(tmp_path):
+    history = [{"role": role, "content": f"turn-{n}-{role}"} for n in range(30) for role in ("user", "assistant")]
+    work = tmp_path / "project"
+    work.mkdir()
+    store = SessionStore(tmp_path / "seed" / "offline.json")
+    store.save({"workspace": str(work), "messages": history})
+    attempted = threading.Event()
+
+    class Unavailable(_OneToolCallHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            attempted.set()
+            self.send_error(400, "Summary unavailable")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Unavailable)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proc, _, _, wait = _start_question_protocol_backend(
+        tmp_path, server.server_port, "offline", workdir=work,
+        env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_WORKSPACE": str(work),
+                       "SANDBOX_WORKDIR": str(work), "ASTRA_HOME": str(tmp_path / "home"),
+                       "AGENT_SESSION_DIR": str(tmp_path / "seed"), "ASTRA_ENV_FILE": str(tmp_path / "no.env")},
+    )
+    try:
+        wait(lambda event: event["type"] == "startup_banner")
+        send(proc, {"type": "command", "cmd": "/compress"})
+        reply = wait(lambda event: event["type"] == "tool_result" and event.get("name") == "compress")
+        wait(lambda event: event["type"] == "done")
+    finally:
+        _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()
+    assert attempted.is_set()
+    assert reply["code"] == "summary_unavailable" and "unchanged" in reply["error"].lower()
+    assert [(m["role"], m["content"]) for m in store.load(readonly=True)["messages"]] == [
+        (m["role"], m["content"]) for m in history
+    ]
+
+
 @pytest.mark.parametrize("cmd", ["/think on", "/think off", "/compress", "/reset"])
 def test_command_while_tool_runs_preserves_next_request_and_reopened_session(tmp_path, window, cmd):
     proc, seen, wait, server, work = window

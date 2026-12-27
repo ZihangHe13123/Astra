@@ -85,6 +85,14 @@ class Script:
             if not tools_run:
                 return _call("execute_shell", command="sleep 2 && echo slow-check-ok", background=True)
             return "Started the check."
+        if user == "Hold a background command":
+            if not tools_run:
+                return _call("execute_python", background=True, code=(
+                    "from pathlib import Path\nimport time\nend = time.monotonic() + 30\n"
+                    "while not Path('release').exists():\n    assert time.monotonic() < end\n    time.sleep(.05)\n"
+                    "print('finished-original-command')"
+                ))
+            return "Started the check."
         if user == "Run a quick check while you work":
             if not tools_run:
                 return _call("execute_shell", command="echo quick-check-ok", background=True)
@@ -200,6 +208,65 @@ def wakes(seen: list[dict], state: str = "started") -> list[dict]:
 
 def tool_outputs(messages: list[dict]) -> list[str]:
     return [_text(m) for m in messages if m["role"] == "tool"]
+
+
+def session_command(proc, wait, command):
+    send(proc, {"type": "command", "cmd": "/session " + command})
+    result = wait(lambda event: event["type"] == "tool_result" and event.get("name") == "session")
+    wait(lambda event: event["type"] == "done")
+    return result
+
+
+@pytest.mark.parametrize("job", ["command", "delegate"])
+def test_background_work_retains_its_session_across_switches_until_the_report_is_delivered(tmp_path, model, job):
+    from agent.ui.session_ownership import session_may_be_in_use
+
+    proc, seen, wait, _ = start(tmp_path, model, LLM_MAX_CONCURRENT_REQUESTS="2")
+    script = model[1]
+    script.worker_gate.clear()
+    original = tmp_path / "sessions" / "background_session.json"
+    try:
+        if job == "delegate":
+            assert "".join(turn(proc, wait, "Delegate the survey")) == "Dispatched the survey."
+        else:
+            assert "".join(turn(proc, wait, "Hold a background command")) == "Started the check."
+        denied = session_command(proc, wait, "rename background_session renamed")
+        assert denied["error"] and "background" in denied["error"].lower()
+        assert not session_command(proc, wait, "other")["error"]
+        assert session_may_be_in_use(original)  # a separate history-deletion process cannot claim it
+        assert session_command(proc, wait, "delete background_session")["error"]
+        assert session_command(proc, wait, "rename background_session renamed")["error"]
+        assert "".join(turn(proc, wait, "A separate question")) == "Answered: A separate question"
+        assert not session_command(proc, wait, "rename other unrelated")["error"]
+        assert not session_command(proc, wait, "background_session")["error"]
+        script.worker_gate.set()
+        (tmp_path / "work" / "release").touch()
+        wait(lambda event: event.get("type") == "background_wakeup" and event.get("state") == "started")
+        wait(lambda event: event["type"] == "done")
+        expected = "Survey report: three notes found." if job == "delegate" else "finished-original-command"
+        assert any(expected in _text(m) and WAKE in _text(m) for m in script.parent_requests[-1])
+        assert len(wakes(seen)) == 1
+        assert not session_command(proc, wait, "rename background_session renamed")["error"]
+        assert not session_may_be_in_use(original)
+    finally:
+        script.worker_gate.set()
+        (tmp_path / "work" / "release").touch()
+        _stop_protocol_backend(proc)
+
+
+def test_scheduled_wakeup_blocks_rename_until_cancelled(tmp_path, model):
+    proc, _, wait, _ = start(tmp_path, model)
+    try:
+        turn(proc, wait, "ready")
+        send(proc, {"type": "command", "cmd": "/wakeup after 900 check the job"})
+        wait(lambda e: e.get("type") == "wakeup_status" and e["plan"]["state"] == "scheduled")
+        denied = session_command(proc, wait, "rename background_session renamed")
+        assert denied["error"] and "wakeup" in denied["error"].lower()
+        send(proc, {"type": "command", "cmd": "/wakeup cancel"})
+        wait(lambda e: e.get("type") == "wakeup_status" and e["plan"]["state"] == "cancelled")
+        assert not session_command(proc, wait, "rename background_session renamed")["error"]
+    finally:
+        _stop_protocol_backend(proc)
 
 
 def test_a_background_command_that_ends_after_the_reply_starts_one_turn_with_its_output(tmp_path, model):

@@ -31,8 +31,11 @@ test("a core file's room warns past nine tenths", () => {
 });
 
 test("a revision with an unchanged summary still shows the proposed replacement", () => {
-  const proposal = { action: "revise", summary: "包管理器", previous: "用 yarn", content: "用 pnpm" } as never;
+  const proposal = { id: 1, action: "revise", decision: "one", reason: "", memory_id: "record", evidence: [],
+    summary: "包管理器", previous: "用 yarn", content: "用 pnpm" };
   assert.equal(proposalText(proposal), "包管理器（用 yarn → 用 pnpm）");
+  assert.match(proposalText({ ...proposal, expiry_note: "有效期 2030-02-01 → 取消到期日" }),
+    /2030-02-01 → 取消到期日/);
 });
 
 test("saved memories read as the person would name them", () => {

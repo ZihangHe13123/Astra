@@ -385,7 +385,9 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
     elif command == "/compress":
         before = len(agent.context.messages)
-        await agent.context.compress_if_needed(force=True)
+        if error := await backend_commands.manual_compression(agent.context):
+            print(f"  {error}\n")
+            return None
         after = len(agent.context.messages)
         savings = before - after
         if savings > 0:

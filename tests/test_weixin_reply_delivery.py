@@ -28,6 +28,71 @@ def accepted(server, recipient=OWNER):
             if not status and msg["to_user_id"] == recipient]
 
 
+@pytest.mark.parametrize("stage", ["tool", "stream"])
+def test_stop_during_a_real_turn_keeps_an_unfinished_notice_and_never_delivers_partial_text(
+        ilink, tmp_path, monkeypatch, stage):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", "full")
+    calls, archive = [], []
+
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def step():
+            calls.append("step")
+            entered.set()
+            await asyncio.Event().wait()
+
+        class Model:
+            config = LLMConfig(model="fixture", base_url="http://localhost", context_limit=128000)
+
+            async def chat_stream(self, messages, tools, **kwargs):
+                calls.append("model")
+                if stage == "tool":
+                    yield {"type": "tool_calls", "content": "", "calls": [
+                        {"id": "call-step", "name": "step", "arguments": "{}"}]}
+                else:
+                    yield {"type": "chunk", "content": "half of an answer"}
+                    entered.set()
+                    await asyncio.Event().wait()
+
+        async def save(_session, role, text, **kwargs):
+            archive.append((role, text))
+
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        tasks = TaskStore(tmp_path / "tasks.db")
+        registry = ToolRegistry()
+        registry.register(ToolDef("step", "Fixture task", {"type": "object", "properties": {}}, step))
+        agent = ReActAgent("channel", Model(), registry, system_prompt="system", task_store=tasks,
+                           query_profile_enabled=False, timing_log_enabled=False)
+        agent.context.set_session(str(tmp_path / "desktop.json"))
+        router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path, tasks=tasks, archive=save)
+        first = adapter(ilink, store, router.handle)
+        await first.start()
+        try:
+            ilink.inbound.put(ilink.text_message("unfinished work"))
+            await asyncio.wait_for(entered.wait(), 10)
+        finally:
+            await first.stop()
+        [task] = TaskStore(tmp_path / "tasks.db").list_tasks()
+        assert task["status"] == "cancelled"
+        assert archive == [("user", "unfinished work")]
+        assert not accepted(ilink)
+        second = adapter(ilink, WeixinStore(tmp_path / "weixin"), router.handle)
+        await second.start()
+        try:
+            await until(lambda: accepted(ilink) and not store.pending(), "unfinished notice after restart")
+            [notice] = accepted(ilink)
+            assert "还没处理完" in notice and "half of an answer" not in notice
+            assert calls == (["model", "step"] if stage == "tool" else ["model"])
+        finally:
+            await second.stop()
+
+    asyncio.run(scenario())
+
+
 def test_midturn_refusals_preserve_all_tools_and_deliver_only_missing_text_after_restart(ilink, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))

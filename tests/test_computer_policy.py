@@ -173,6 +173,10 @@ def test_external_side_effect_targets_are_high_impact(label):
 @pytest.mark.parametrize("english,chinese", [
     ("Save", "保存"), ("Replace", "替换"), ("Remove", "移除"), ("Run", "运行"), ("Execute", "执行"),
     ("Replace All", "全部替换"), ("Run Script", "运行脚本"),
+    ("Save", "存储"), ("Save As", "存储为…"), ("Save", "储存"), ("Save", "儲存"),
+    ("Upload", "上傳"), ("Delete", "刪除"), ("Copy", "複製"), ("Replace", "取代"),
+    ("Remove", "移除"), ("Execute", "執行"), ("Submit", "送出"), ("Move", "移動"),
+    ("Send", "傳送"), ("Run", "運行"), ("Install", "安裝"), ("Rename", "重新命名"),
 ])
 @pytest.mark.parametrize("field", ["title", "label"])
 def test_localized_action_controls_have_identical_one_time_approval(english, chinese, field):

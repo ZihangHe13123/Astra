@@ -356,6 +356,63 @@ def test_forgotten_memory_source_cannot_be_kept_as_page_evidence(wiki_home, sour
     assert h.writer.storage.history(1)[0]["operations"][0]["cause"] == "duplicate_title"
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_forgotten_memory_can_be_removed_on_the_next_page_revision(wiki_home, mixed):
+    h = wiki_home
+    h.session()
+    h.on()
+
+    def initial(cid):
+        draft = page(cid, "Local topic", text="withdrawn detail")
+        draft["summary"] = "withdrawn summary"
+        draft["open"] = [{"text": "withdrawn question"}]
+        return [draft]
+
+    on_merge(h, initial)
+    h.run()
+    if mixed:
+        h.session("second")
+
+        def extend(cid):
+            change = update("p1", 1, cid, "Still supported")
+            change["current"].append({"text": "withdrawn detail", "cites": ["c1"]})
+            change["summary"] = "withdrawn summary"
+            return [change]
+
+        on_merge(h, extend)
+        h.run(manual=True)
+    memory = h.memory.add_record(kind="observation", content="old observation", source_message_id="turn-archive:1")
+    assert h.memory.forget_record(memory.record_id)
+    original = active(h)["p1"]
+    version = original.metadata["page"]["version"]
+    start = len(h.sent)
+
+    def revise(request, packet):
+        prompt = packet["messages"][-1]["content"]
+        if prompt.startswith("Session:"):
+            return h.answer(request, packet)
+        cid = re.search(r"(?m)^(c\d+) \|", prompt)[1]
+        if f"p1 version {version}:" not in prompt:
+            return {"operations": [page(cid, "Local topic")]}
+        return {"operations": [update("p1", version, cid, f"Current fact {version}")]}
+
+    h.handler = revise
+    for name in ("third", "fourth"):
+        h.session(name)
+        h.run(manual=True)
+        assert set(active(h)) == {"p1"}
+        revised = active(h)["p1"]
+        assert revised.metadata["page"]["version"] == version + 1
+        assert f"Current fact {version}" in revised.content and "withdrawn detail" not in revised.content
+        assert (revised.record_id, 1) not in citations(h)
+        version += 1
+    prompts = "\n".join(text for _, text, _ in h.sent[start:])
+    for old in ("withdrawn detail", "withdrawn summary", "withdrawn question"):
+        assert old not in prompts
+    if mixed:
+        assert "Still supported" in prompts
+
+
 def test_same_title_is_allowed_in_distinct_project_scopes(wiki_home):
     h = wiki_home
     h.session()

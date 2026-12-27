@@ -14,7 +14,7 @@ from typing import Any
 
 from agent.runtime import memory
 from agent.runtime.memory import CORE_FILES, MemoryStore, StandingSectionFull, default_memory_path
-from agent.runtime.memory_proposals import EVIDENCE_EXCERPTS, accept_proposal_result, evidence_date
+from agent.runtime.memory_proposals import EVIDENCE_EXCERPTS, accept_proposal_result, evidence_date, expiry_note
 from agent.runtime.memory_records import instant, local_timestamp
 
 SAVED_LIMIT = 500
@@ -79,6 +79,7 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
                   "previous": (original.get(str(item.get("memory_id", "")), item.get("previous", ""))
                                if item.get("action") == "revise" else item.get("previous", "")),
                   "memory_id": item.get("memory_id", ""), "reason": item.get("reason", ""),
+                  **({"expiry_note": note} if (note := expiry_note(item)) else {}),
                   **({"standing": item["standing"], "previous_standing": item.get("previous_standing", "")}
                      if item.get("action") == "standing" else {}),
                   "evidence": [{"date": evidence_date(ref), "text": ref.get("text", "")}
