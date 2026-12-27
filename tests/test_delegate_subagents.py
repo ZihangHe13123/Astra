@@ -280,8 +280,10 @@ def test_committed_worker_result_can_be_recovered_from_its_session(tmp_path, mon
 
     class CommittedWork:
         async def chat(self, **_kwargs):
-            tree, = (root / ".astra" / "delegate-worktrees").iterdir()
+            parent = root / ".astra" / "delegate-worktrees"
+            tree, = (entry for entry in parent.iterdir() if entry.is_dir())
             (tree / "added-1.txt").write_text("1\n")
+            assert not git(root, "status", "--porcelain", "--untracked-files=all", "--", ".astra/delegate-worktrees")
             git(tree, "add", "added-1.txt")
             git(tree, "commit", "-qm", "finished work")
             assert not git(tree, "status", "--porcelain")
