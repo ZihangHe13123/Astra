@@ -740,9 +740,12 @@ class LocalSandbox(Sandbox):
         job = None
         try:
             pins.enter_context(checked.pin_native_scripts())
+            # A one-shot command has no input channel. Inheriting the backend's protocol pipe
+            # can consume its next request or block startup behind a pending Windows read.
             if resolved_environment == "wsl" and sys.platform == "win32":
                 proc = await asyncio.create_subprocess_exec(
                     *self._wsl_args(command),
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
@@ -752,6 +755,7 @@ class LocalSandbox(Sandbox):
             elif resolved_environment == "posix":
                 proc = await asyncio.create_subprocess_exec(
                     "/bin/bash", "-o", "pipefail", "-lc", command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
@@ -761,6 +765,7 @@ class LocalSandbox(Sandbox):
             else:
                 proc = await asyncio.create_subprocess_shell(
                     command,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
