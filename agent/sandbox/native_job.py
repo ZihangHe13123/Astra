@@ -338,9 +338,11 @@ class TerminalChannel:
         self.pending = b""
         self.fds = {}
         self.coalition = None
-        self._sender = None
+        self._reader: socket.socket | None = None
+        self._sender: socket.socket | None = None
+        self._events: selectors.BaseSelector | None = None
 
-    def open(self, folder, stack):
+    def open(self, folder: Path, stack: ExitStack):
         if sys.platform == "win32":
             raise OSError("Native terminal pipes require macOS")
         for key in ("stdin", "stdout", "stderr"):
@@ -356,10 +358,11 @@ class TerminalChannel:
         self._sender = stack.enter_context(writer)
         reader.setblocking(False)
         writer.setblocking(False)
-        self._events = stack.enter_context(selectors.DefaultSelector())
-        self._events.register(reader, selectors.EVENT_READ)
+        events = stack.enter_context(selectors.DefaultSelector())
+        events.register(reader, selectors.EVENT_READ)
         for key in ("stdout", "stderr"):
-            self._events.register(self.fds[key], selectors.EVENT_READ)
+            events.register(self.fds[key], selectors.EVENT_READ)
+        self._events = events
 
     def wake(self):
         if self._sender is not None:
@@ -372,6 +375,8 @@ class TerminalChannel:
     def wait(self, timeout):
         # macOS can coalesce background sleeps far beyond the interval. A long command
         # exchanges many acknowledgements, so wake on both input and actual shell output.
+        if self._events is None or self._reader is None:
+            raise RuntimeError("Native terminal channel has not opened")
         if self.pending or self.capacity() <= 0:
             time.sleep(timeout)
             return
