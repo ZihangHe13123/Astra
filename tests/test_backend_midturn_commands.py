@@ -1,5 +1,6 @@
 """A real backend, a local model fixture, and a command held inside an actual tool."""
 
+import json
 import sys
 import threading
 import time
@@ -46,7 +47,8 @@ def saved(tmp_path, name):
     return SessionStore(tmp_path / "sessions" / f"{name}.json").load(readonly=True)
 
 
-def test_manual_compress_offline_reports_failure_and_keeps_saved_history(tmp_path):
+@pytest.mark.parametrize("failure", ["offline", "length", "content_filter"])
+def test_manual_compress_offline_reports_failure_and_keeps_saved_history(tmp_path, failure):
     history = [{"role": role, "content": f"turn-{n}-{role}"} for n in range(30) for role in ("user", "assistant")]
     work = tmp_path / "project"
     work.mkdir()
@@ -56,9 +58,17 @@ def test_manual_compress_offline_reports_failure_and_keeps_saved_history(tmp_pat
 
     class Unavailable(_OneToolCallHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            if "messages" not in request:
+                self._json({"total_tokens": 100})
+                return
             attempted.set()
-            self.send_error(400, "Summary unavailable")
+            if failure == "offline":
+                self.send_error(400, "Summary unavailable")
+                return
+            self._json({"id": "fixture", "object": "chat.completion", "model": "Qwen3.6-35B-A3B",
+                        "choices": [{"index": 0, "finish_reason": failure,
+                                     "message": {"role": "assistant", "content": "## Active Task\nPartial..."}}]})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Unavailable)
     threading.Thread(target=server.serve_forever, daemon=True).start()

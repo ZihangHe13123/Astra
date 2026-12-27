@@ -287,3 +287,82 @@ private final class FakeAppshotCarbonAPI: AppshotCarbonAPI {
   }
   #expect(api.registeredIDs.isEmpty)
 }
+
+@Test func appshotStartupWaitsForUsableLayoutWithoutSavingAnUnavailableReplacement() throws {
+  for initial in [nil, KeyboardLayout(plain: [:]), KeyboardLayout(plain: [6: "z", 16: "z"], command: [6: "z"])] {
+    let api = FakeAppshotCarbonAPI()
+    let store = FakeSettingsStore(current: .default)
+    var layout = initial
+    var callbacks: [UUID: () -> Void] = [:]
+    let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { layout }, observe: { callback in
+      let id = UUID()
+      callbacks[id] = callback
+      return { callbacks[id] = nil }
+    })
+    var captures = 0
+    let controller = try AppshotShortcutController(registrar: registrar, store: store)
+    try controller.start { finish in captures += 1; finish() }
+    #expect(callbacks.count == 1 && !controller.isRegistered && api.registeredIDs.isEmpty)
+    #expect(throws: AppshotError.hotKeyRegistrationFailed) {
+      try controller.replace(with: AppshotChord.parse("Control+Option+K"))
+    }
+    #expect(store.saved.isEmpty && controller.settings.shortcut == .default && callbacks.count == 1)
+    layout = .testUS
+    callbacks.values.first?()
+    callbacks.values.first?()
+    #expect(controller.isRegistered && api.keyCodes == [6])
+    let id = try #require(api.registeredIDs.first)
+    registrar.dispatch(identifier: id, pressed: true)
+    registrar.dispatch(identifier: id, pressed: false)
+    #expect(captures == 1)
+    controller.stop()
+    #expect(callbacks.isEmpty && !controller.isRegistered && api.unregisteredCount == 1)
+    registrar.dispatch(identifier: id, pressed: true)
+    #expect(captures == 1)
+  }
+}
+
+@Test func appshotCommandLayerLocatesOnlyAnUnambiguousNonLatinLetter() throws {
+  var layout = KeyboardLayout(plain: [:], command: [6: "z"], commandShifted: [6: "Z"])
+  let api = FakeAppshotCarbonAPI()
+  let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { layout })
+  var captures = 0
+  let token = try registrar.register(.default) { finish in captures += 1; finish() }
+  #expect(token.chord == .default && api.keyCodes == [6])
+  #expect(KeyboardLayout.shortcut("z", command: false, shift: true, read: { layout }) == nil)
+  let id = try #require(api.registeredIDs.first)
+  registrar.dispatch(identifier: id, pressed: true)
+  registrar.dispatch(identifier: id, pressed: false)
+  #expect(captures == 1)
+  layout = KeyboardLayout(plain: [:], command: [6: "z", 7: "z"])
+  registrar.dispatch(identifier: id, pressed: true)
+  registrar.dispatch(identifier: id, pressed: false)
+  #expect(captures == 1)
+  token.cancel()
+  for candidate in [
+    KeyboardLayout(plain: [0: "a"], command: [6: "z"]),
+    KeyboardLayout(plain: [6: ";"], command: [6: "z"]),
+    KeyboardLayout(plain: [:], command: [6: "z", 7: "z"]),
+    KeyboardLayout(plain: [:], command: [6: "z"], commandShifted: [7: "Z"]),
+  ] {
+    layout = candidate
+    #expect(throws: AppshotError.hotKeyRegistrationFailed) {
+      _ = try registrar.register(.default) { _ in Issue.record("unexpected capture") }
+    }
+  }
+  #expect(api.keyCodes == [6])
+}
+
+@Test @MainActor func appshotReadsInstalledNonLatinTablesWithoutSwitchingLayouts() throws {
+  for name in ["Russian", "Greek"] {
+    let query = [kTISPropertyInputSourceID as String: "com.apple.keylayout.\(name)"] as CFDictionary
+    let sources = TISCreateInputSourceList(query, true)?.takeRetainedValue() as? [TISInputSource]
+    guard let source = sources?.first else { continue }
+    let layout = try #require(KeyboardLayout.read(source))
+    let api = FakeAppshotCarbonAPI()
+    let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { layout })
+    let token = try registrar.register(.default) { _ in Issue.record("unexpected capture") }
+    #expect(token.chord == .default && api.keyCodes == [6])
+    token.cancel()
+  }
+}

@@ -2256,13 +2256,13 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     setToolDetailOffset(0);
   }, [addMessage, enterViewerScreen]);
 
-  const submit = useCallback((submission: InputSubmission) => {
+  const submit = useCallback((submission: InputSubmission, inlineDisplay?: string) => {
     // Normalize commands once for local dispatch and the wire. Keep ordinary
     // prose and dragged paths byte-for-byte, including POSIX paths starting in /.
     const stripped = submission.text.trim();
     const text = !submission.appshots.length && !submission.imagePaths?.length && stripped.startsWith("/")
       && (/^\/image\s/i.test(stripped) || !parseImageInput(stripped)) ? stripped : submission.text;
-    const images = submission.imagePaths?.length ? { image_paths: submission.imagePaths } : {};
+    const images = submission.imagePaths ? { image_paths: submission.imagePaths } : {};
     if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|approval(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
       if (submission.submissionId) appshotInputRef.current?.rejectSubmission(submission.submissionId);
       addMessage("system", "Restart is pending. Use /restart cancel before starting more work.");
@@ -2290,7 +2290,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         appshotInputRef.current?.unknownSubmission(id);
         return;
       }
-      addMessage("user", text);
+      addMessage("user", inlineDisplay ?? text);
       clearTimeout(appshotStatusTimerRef.current);
       appshotStatusTimerRef.current = setTimeout(() => {
         if (appshotInputRef.current?.snapshot().pending?.submissionId === id)
@@ -2381,14 +2381,14 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       // Auto-steering: send as a normal message; the backend routes it
       // into the running agent's steering queue instead of rejecting.
       if (!trimmedText.startsWith("/")) {
-        addMessage("user", `⟡ ${text}`);
+        addMessage("user", `⟡ ${inlineDisplay ?? text}`);
         send({ type: "message", text, ...images });
       } else {
         addMessage("system", `Finish or cancel the current reply before using ${trimmedText.split(/\s+/)[0]}. /yolo and Ctrl+Y are available while it runs.`);
       }
       return;
     }
-    const imageDisplay = formatImageInputDisplay(text, submission.imagePaths);
+    const imageDisplay = inlineDisplay ?? formatImageInputDisplay(text, submission.imagePaths);
     const quietBarAction = isQuietBarAction(trimmedText, runtimeMode);
     if (!quietBarAction) addMessage("user", imageDisplay ?? text);
     if (streamLifecycle === "clear") clearStreamingDisplay();
@@ -2537,7 +2537,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       return;
     }
 
-    if (send({ type: "message", text })) {
+    if (send({ type: "message", text, ...images })) {
       busyRef.current = true;
       setBusy(true);
       setActiveTools([]);

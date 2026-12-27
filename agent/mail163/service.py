@@ -240,6 +240,43 @@ class MailService:
             raise MailError("message_not_found", "Cached message was not found", 4)
         return {"item": item, **self._result_metadata(report, canonical)}
 
+    def refetch(self, folder: str, uidvalidity: int, uid: int) -> dict[str, object]:
+        """Explicitly refresh the decoded text of one cached message, outside normal folder sync."""
+        canonical = resolve_folder(folder, self.config.sent_folder)
+        account = self.config.account
+        if not account or not self.config.auth_code or self.store.read_only:
+            raise MailError("account_required", "Select a configured online mailbox to refetch a message", 2)
+        if not all(type(value) is int and 0 < value < 2**32 for value in (uidvalidity, uid)):
+            raise MailError("usage_error", "A valid UIDVALIDITY and UID are required", 2)
+        try:
+            state = self.store.folder_state(account, canonical)
+            original = self.store.read(account, canonical, uidvalidity, uid)
+            if not state or state.uidvalidity != uidvalidity or not original or original["remote_removed"]:
+                raise MailError("message_not_found", "This message is not in the current mailbox cache", 4)
+            with self.client_factory(self.config) as client:
+                message = client.refetch_message(canonical, uidvalidity, uid)
+            if message.fetch_error:
+                raise MailError("refetch_failed", "The message could not be retrieved. The cached copy was kept", 4)
+            if ((message.folder, message.uidvalidity, message.uid) != (canonical, uidvalidity, uid)
+                    or (original["message_id"] and original["message_id"] != message.message_id)
+                    or (original["size"] and original["size"] != message.size)):
+                raise MailError("message_changed", "The retrieved message does not match the cached message", 4)
+            parts = {(a.part_id, a.content_type, a.size) for a in message.attachments}
+            saved = original["attachments"]
+            if isinstance(saved, list) and any((a["part_id"], a["content_type"], a["size"]) not in parts for a in saved):
+                raise MailError("message_changed", "The attachment list changed. The cached message was kept", 4)
+            fields = ("sender", "recipients", "subject", "body_text")
+            if ((message.body_truncated and not original["body_truncated"])
+                    or any((original[k] and not getattr(message, k)) or "\ufffd" in getattr(message, k) for k in fields)):
+                raise MailError("refetch_failed", "Could not decode the full message. The cached copy was kept", 4)
+            updated = self.store.replace_cached_text(account, original, message)
+            if updated is None:
+                raise MailError("cache_changed", "The cached message changed during the request", 4)
+        except Exception as error:  # noqa: BLE001 - protect credentials and server details
+            raise self._mail_error(error) from None
+        return {"item": updated, "refetched": True, "cache_used": False, "sync_status": "ok",
+                "last_success": state.last_success, "errors": []}
+
     def folder_state(self, folder: str) -> Any:
         """What the last look at one folder found (its generation, and whether that look succeeded), from the cache."""
         self._require_cache()

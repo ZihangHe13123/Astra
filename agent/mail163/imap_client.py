@@ -188,6 +188,14 @@ class Imap163Client:
             raise MailProtocolError("IMAP message UID was not present in the folder snapshot")
         return tuple(self._fetch_message(folder, uidvalidity, uid) for uid in requested)
 
+    def refetch_message(self, folder: str, uidvalidity: int, uid: int) -> RemoteMessage:
+        """Read one stable UID without enumerating the mailbox or fetching attachments."""
+        uidvalidity = self._validate_uid_value(uidvalidity, "UIDVALIDITY")
+        uid = self._validate_uid_value(uid, "UID")
+        if self._select_read_only(folder) != uidvalidity:
+            raise MailProtocolError("IMAP mailbox generation changed")
+        return self._fetch_message(folder, uidvalidity, uid)
+
     def download_attachment(self, folder: str, uidvalidity: int, uid: int, part_id: str) -> bytes:
         uidvalidity = self._validate_uid_value(uidvalidity, "UIDVALIDITY")
         uid = self._validate_uid_value(uid, "UID")

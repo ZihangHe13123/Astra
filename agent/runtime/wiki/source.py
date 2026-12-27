@@ -17,10 +17,11 @@ from ..context_compressor import ContextCompressor
 from ..conversation_branches import ConversationBranches
 from ..history_receipts import Sources, _stamp, matching_chain, sources
 from ..session_recall import turn_receipts
+from ..session_identity import RETAINED_PREFIX
 from ..session_store import SessionStore
 from . import input_coverage
 from .clean import _mapping, clean_session, continuation_entry, parts
-from .common import ARCHIVE_SKEW, child, compact, local_day
+from .common import ARCHIVE_SKEW, child, compact, input_identity, local_day
 from .history import (
     History,
     JournalReplay,
@@ -45,7 +46,7 @@ def eligible_key(key: str) -> bool:
         and key not in {".", ".."}
         and "/" not in key
         and "\\" not in key
-        and not key.lower().startswith(("hermes:", "session_api_"))
+        and not key.lower().startswith(("hermes:", "session_api_", RETAINED_PREFIX))
         and not (key.startswith("channel_") and "_group_" in key)
         and not re.match(r"^(?:test|pytest|scheduled|scheduled_job)(?:$|[_:-])", key, re.I)
     )
@@ -77,19 +78,38 @@ class JournalAdvanced(Exception):
     """The session grew again while its paid prefix was being verified."""
 
 
-def journal_grew(before: str, after: str) -> bool:
-    old, new = json.loads(before), json.loads(after)
-    # Manifest, legacy file and snapshot must match. The normal append also rewrites the header.
-    journal, current = old[3], new[3]
+def _same_journal_grew(journal, current) -> bool:
     return bool(
-        old[:3] == new[:3]
-        and journal
+        journal
         and current
         and len(journal) == len(current) == 5
         and journal[:2] == current[:2]
         and journal[1]
         and current[2] > journal[2]
     )
+
+
+def journal_grew(before: str, after: str) -> bool:
+    old, new = json.loads(before), json.loads(after)
+    # Manifest, legacy file and snapshot must match. The normal append also rewrites the header.
+    return old[:3] == new[:3] and _same_journal_grew(old[3], new[3])
+
+
+def journal_renamed(before: str, after: str) -> bool:
+    # A same-volume rename can change ctime. A simultaneous append can also
+    # grow the same journal and rewrite its header. The writer verifies the
+    # staged byte prefix and the archive before keeping any paid part.
+    old, new = json.loads(before), json.loads(after)
+    if len(old) != 5 or len(new) != 5 or old[0] != new[0]:
+        return False
+
+    def same(a, b):
+        return a == b or (isinstance(a, list) and isinstance(b, list)
+                          and len(a) == len(b) == 5 and a[1] and a[:4] == b[:4])
+
+    if not same(old[1], new[1]) or not same(old[2], new[2]):
+        return False
+    return (same(old[3], new[3]) and same(old[4], new[4])) or _same_journal_grew(old[3], new[3])
 
 
 def _resume(store, handle, cursor, signature, length, *, prove_prefix=False):
@@ -99,8 +119,15 @@ def _resume(store, handle, cursor, signature, length, *, prove_prefix=False):
     old = json.loads(previous["signature"])
     new = json.loads(signature)
     # Receipt signatures include the legacy file, snapshot, journal and header stamps.
-    if old[:3] != new[:3] or (old[3] or [])[:2] != (new[3] or [])[:2]:
+    if (old[3] or [])[:2] != (new[3] or [])[:2]:
         return False
+    if old[:3] != new[:3]:
+        # Moving the same snapshot changes ctime. Before carrying a held
+        # notification across it, prove both the snapshot and the journal bytes.
+        if (not cursor.checkpoint.get("owner_moved") or not journal_renamed(previous["signature"], signature)
+                or previous.get("base_hash") != SessionSource.base_hash(store)):
+            return False
+        prove_prefix = True
     if cursor.offset == 0:
         return True
     if handle is None:
@@ -217,17 +244,7 @@ class Candidate:
 
 
 def _input_identity(candidate: Candidate, receipts: dict[int, str]) -> str:
-    return sha256(
-        compact(
-            [
-                candidate.session_id,
-                candidate.workspace,
-                candidate.root,
-                candidate.store.branch_id,
-                sorted(receipts.items()),
-            ]
-        ).encode()
-    ).hexdigest()
+    return input_identity(candidate.session_id, candidate.workspace, candidate.root, candidate.store.branch_id, receipts)
 
 
 @dataclass
@@ -543,6 +560,9 @@ class SessionSource:
                     and stamp != state["stamp"]
                     and journal_grew(state["stamp"], stamp)
                 )
+                if (not appended and state and branch == state["branch"] and stamp != state["stamp"]
+                        and journal_renamed(state["stamp"], stamp)):
+                    appended = bool(self.storage.staged(key, state["stamp"]).get("renamed_from"))
                 self.storage.observe(key, branch, stamp, appended=appended)
                 if not store.exists or now - modified < input_coverage.IDLE_SECONDS:
                     continue

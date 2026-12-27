@@ -209,6 +209,8 @@ ASTRA_163_AUTH_CODE=your-client-authorization-code
 
 不带子命令时，`checkmail` 刷新默认 `INBOX` 和 `已发送`，然后显示收件箱最近 30 封。还支持明确同步、缓存搜索、稳定 UID 读取、文件夹列表和状态。对 `recent`、`search`、`read`、`folders` 加 `--offline` 可只读已有缓存（离线时也按地址找到各邮箱的缓存）；刷新失败且缓存存在时返回明确标注的缓存结果，离线访问缺失缓存会失败且不新建数据库。
 
+如果升级前缓存的邮件仍显示乱码，可按原结果中的邮箱、文件夹、UID 和 UIDVALIDITY，使用 `read --refetch` 联网重新获取这一封邮件。它保留已读状态和已下载的附件。获取失败或邮箱的 UID 世代已变化时，原缓存保持不变。
+
 Windows：
 
 ```powershell
@@ -216,6 +218,7 @@ Windows：
 .\scripts\checkmail.bat sync --json
 .\scripts\checkmail.bat search "invoice" --from billing@example.com --window 200 --json
 .\scripts\checkmail.bat read 352 --folder INBOX --json
+.\scripts\checkmail.bat --account main read 352 --folder INBOX --uidvalidity 77 --refetch --json
 .\scripts\checkmail.bat recent --offline --recent 10 --json
 ```
 
@@ -228,6 +231,7 @@ macOS/Linux：
 ./scripts/checkmail.sh sync --json
 ./scripts/checkmail.sh search "invoice" --from billing@example.com --window 200 --json
 ./scripts/checkmail.sh read 352 --folder INBOX --json
+./scripts/checkmail.sh --account main read 352 --folder INBOX --uidvalidity 77 --refetch --json
 ./scripts/checkmail.sh recent --offline --recent 10 --json
 ./scripts/checkmail.sh attachment --folder INBOX --uidvalidity 77 --uid 352 --part 2 --json
 ```

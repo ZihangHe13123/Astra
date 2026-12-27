@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import uuid
 from collections.abc import Callable
@@ -183,12 +184,14 @@ class LearnedSkills:
             self._recover()
             yield
 
-    def _replace(self, name: str, files: dict[str, str], *, category: str | None = None) -> None:
+    def _replace(self, name: str, files: dict[str, str], *, category: str | None = None,
+                 restore_modes: dict[str, int] | None = None) -> None:
         current = self._snapshot(name, category=category)
         for relative, content in files.items():
             if current.get(relative) != content:
                 SkillStore._atomic_write(self._path(name, relative, category=category), content, private=True,
-                                         script=relative.startswith("scripts/"))
+                                         script=relative.startswith("scripts/"),
+                                         restored_mode=(restore_modes or {}).get(relative))
         for relative in current.keys() - files.keys():
             self._path(name, relative, category=category).unlink()
         directory = self._path(name, category=category).parent
@@ -246,7 +249,8 @@ class LearnedSkills:
         self._visibility(record.get("visibility"), rollback=True)
         for name, before in record["before"].items():
             if before != record["after"][name]:
-                self._replace(name, before, category=categories[name])
+                self._replace(name, before, category=categories[name],
+                              restore_modes=record.get("removed_script_modes", {}).get(name))
         self._json(self.home / "index.json", record["state_before"])
         record["status"] = "interrupted"
         self._json(self.home / "runs" / (record["id"] + ".json"), record)
@@ -255,7 +259,8 @@ class LearnedSkills:
     def commit(self, *, kind: str, state: dict, after: dict[str, dict[str, str]],
                actions: list[dict], source: dict | None = None,
                expected: dict[str, dict[str, str]] | None = None, visibility: dict | None = None,
-               run_id: str = "", ledger_scope: str = "", expected_state: dict | None = None) -> dict:
+               run_id: str = "", ledger_scope: str = "", expected_state: dict | None = None,
+               restore_modes: dict[str, dict[str, int]] | None = None) -> dict:
         """Commit under locked(); recover all files together on failure."""
         original = self._state()
         if expected_state is not None and original != expected_state:
@@ -270,6 +275,16 @@ class LearnedSkills:
                   "time": _now(), "kind": kind, "status": "applying", "actions": actions,
                   "source": source or {}, "before": before, "after": after,
                   "state_before": original, "state_after": state}
+        # Edits keep the live mode. Deletions need a private copy of the old
+        # owner bits so both undo and crash recovery can recreate the script.
+        if os.name == "posix":
+            for name, files in before.items():
+                removed = {
+                    rel: self._path(name, rel, category=categories[name]).lstat().st_mode & 0o700
+                    for rel in files.keys() - after[name].keys() if rel.startswith("scripts/")
+                }
+                if removed:
+                    record.setdefault("removed_script_modes", {})[name] = removed
         if ledger_scope:
             # Reviews and migrations can have no affected files to identify their ledger.
             record["ledger_scope"] = ledger_scope
@@ -282,7 +297,7 @@ class LearnedSkills:
                 if self._snapshot(name, category=categories[name]) != before[name]:
                     raise ValueError(f"{name} changed during commit; preserving the newer files")
                 if files != before[name]:
-                    self._replace(name, files, category=categories[name])
+                    self._replace(name, files, category=categories[name], restore_modes=(restore_modes or {}).get(name))
             self._visibility(visibility)
             self._json(self.home / "index.json", state)
             record["status"] = "applied"
@@ -690,5 +705,6 @@ class LearnedSkills:
                     state.get("legacy_migrations", {}).pop(key, None)
             # Undo does not rewind other sessions' progress or unrelated skills.
             result = self.commit(kind="undo", state=state, after=before, actions=[action], expected=after,
-                                 visibility=reverse, ledger_scope=record.get("ledger_scope", ""), expected_state=checked)
+                                 visibility=reverse, ledger_scope=record.get("ledger_scope", ""), expected_state=checked,
+                                 restore_modes=record.get("removed_script_modes"))
             return self._display(result, scope_key(learning_scope(workspace)))

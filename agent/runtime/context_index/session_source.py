@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..session_identity import retained_sql
 from ..session_recall import CJK_PAIRS_TABLE, CJK_PAIRS_THROUGH, SESSION_TITLE_SQL, SessionRecall, _hidden_clause
 from .models import (
     OPEN_OUTPUT_LIMIT,
@@ -186,7 +187,9 @@ def _eligible_rows(
     relevance: bool,
     plan: QueryPlan | None = None,
 ) -> list[_PreparedSessionRow]:
-    prepared = _prepare_rows(rows, workspace, current_session_id=current_session_id,
+    # Preserved history remains available to explicit global search, but never
+    # becomes automatic context in the conversation that reused its old name.
+    prepared = _prepare_rows([row for row in rows if not row["retained"]], workspace, current_session_id=current_session_id,
                              current_message_id=current_message_id, active_fingerprints=active_fingerprints)
 
     def ordering(row: _PreparedSessionRow) -> tuple[object, ...]:
@@ -315,6 +318,14 @@ def _pair_index(connection: sqlite3.Connection) -> PairIndex | None:
 
 def _is_deadline(exc: sqlite3.DatabaseError) -> bool:
     return getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+
+
+def _automatic_archive_guard(connection: sqlite3.Connection, field: str = "m.session_id") -> str:
+    """Drop retired history before each LIMIT, including inferred workspace pools."""
+    if not any(r[1] == "source_session_key" for r in connection.execute("PRAGMA table_info(sessions)")):
+        return ""
+    # Use the source-key index once per pool, not a correlated lookup for every message.
+    return f"AND {field} NOT IN (SELECT s.id FROM sessions s WHERE {retained_sql()} AND s.id IS NOT NULL) "
 
 
 class SessionRecommendationSource:
@@ -530,6 +541,7 @@ class SessionRecommendationSource:
                 m.role,
                 m.content,
                 m.timestamp,
+                {retained_sql("source_session_key" in columns)} AS retained,
                 s.title, {title} AS display_title,
                 {workspace_key} AS workspace_key,
                 COALESCE((
@@ -570,6 +582,7 @@ class SessionRecommendationSource:
                      active_fingerprints: frozenset[str]) -> LexicalQuery:
         lexical = LexicalQuery.from_text(query, use_switches=True)
         guards, _ = self._pool_guards()
+        guards += _automatic_archive_guard(connection)
         eligible = f"m.role IN ('user', 'assistant') {guards} AND m.id != ?"
         if active_fingerprints:
             connection.create_function("context_index_outside_active", 1,
@@ -611,7 +624,7 @@ class SessionRecommendationSource:
         )
 
         guards, _ = self._pool_guards()
-
+        guards += _automatic_archive_guard(connection)
         pools: list[tuple[str, tuple[object, ...]]] = []
 
         if has_workspace_key and workspace.key:
@@ -680,6 +693,7 @@ class SessionRecommendationSource:
             return []
         pool_limit = _candidate_pool_limit(len(active_fingerprints))
         guards, _ = self._pool_guards()
+        guards += _automatic_archive_guard(connection)
         # A self-hit must not consume a pool slot or suppress partial matches.
         guards += " AND m.id != ? "
         pools = [""]
@@ -809,6 +823,7 @@ class SessionRecommendationSource:
         pool_limit = _candidate_pool_limit(len(active_fingerprints))
         predicates = " AND ".join("m.content LIKE ?" for _ in terms)
         guards, _ = self._pool_guards()
+        guards += _automatic_archive_guard(connection)
         del current_session_id, current_message_id
 
         inferred_ids = self._inferred_session_ids(
@@ -875,6 +890,7 @@ class SessionRecommendationSource:
         pool_limit = _candidate_pool_limit(len(active_fingerprints))
         seeds: list[tuple[int, float]] = []
         guards, guard_params = self._pool_guards(current_session_id, recent=True)
+        guards += _automatic_archive_guard(connection)
         if has_workspace_key and workspace.key:
             # A bounded timestamp prefix handles dense, recently active
             # workspaces without sorting their full history. LIMIT is inside
@@ -971,11 +987,13 @@ class SessionRecommendationSource:
             if has_workspace_key
             else ""
         )
+        visible = _automatic_archive_guard(connection, "s.id")
         session_ids = [
             str(row["id"])
             for row in connection.execute(
-                "SELECT id FROM sessions "
+                "SELECT id FROM sessions AS s "
                 f"WHERE {workspace_predicate}lower(title) LIKE ? AND started_at <= context_index_cutoff() "
+                f"{visible}"
                 "ORDER BY started_at DESC, id DESC LIMIT 64",
                 (label_pattern,),
             )
@@ -988,6 +1006,7 @@ class SessionRecommendationSource:
                 "JOIN messages AS m ON m.rowid = messages_fts.rowid "
                 "JOIN sessions AS s ON s.id = m.session_id "
                 "WHERE messages_fts MATCH ? AND m.timestamp <= context_index_cutoff() "
+                f"{visible}"
                 + (
                     "AND (s.workspace_key IS NULL OR s.workspace_key = '') "
                     if has_workspace_key
@@ -1001,6 +1020,7 @@ class SessionRecommendationSource:
                 "SELECT DISTINCT m.session_id FROM messages AS m "
                 "JOIN sessions AS s ON s.id = m.session_id "
                 "WHERE m.content LIKE ? AND m.timestamp <= context_index_cutoff() "
+                f"{visible}"
                 + (
                     "AND (s.workspace_key IS NULL OR s.workspace_key = '') "
                     if has_workspace_key
@@ -1032,6 +1052,7 @@ class SessionRecommendationSource:
             WITH seed(id, native_query_rank) AS (VALUES {values})
             SELECT
                 m.id, m.session_id, m.role, m.content, m.timestamp, s.title, {title} AS display_title,
+                {retained_sql(has_source_key)} AS retained,
                 {workspace_key} AS workspace_key,
                 COALESCE((
                     SELECT first_message.content

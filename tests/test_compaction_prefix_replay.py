@@ -143,7 +143,8 @@ def test_a_summary_from_an_excerpt_reports_a_changed_model_a_lost_cache_or_a_cha
 @pytest.mark.parametrize("answer, reason", [
     ({"content": "", "tool_calls": [{"id": "call-1", "type": "function",
                                      "function": {"name": "lookup", "arguments": "{}"}}]}, "tool_call"),
-    ({"content": "  "}, "empty")])
+    ({"content": "  "}, "empty"),
+    ({"content": "partial", "finish_reason": "length"}, "failed")])
 def test_an_unusable_answer_is_the_reason_for_the_excerpt(answer, reason):
     llm, agent = past_the_line()
     llm.first_summary_answer = answer

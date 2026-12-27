@@ -1264,10 +1264,26 @@ try {
  await menu('改名后的会话'); await page.screenshot({path:join(output,'session-menu.png')});
  await page.getByRole('menuitem',{name:'删除会话',exact:true}).click();
  await page.getByRole('button',{name:'取消',exact:true}).click(); assert.ok(existsSync(menuPath));
+ // A pre-upgrade task only named its conversation, and another mode has the same name.
+ const namesake=join(folder,'sessions','minimal',menuName+'.json');
+ mkdirSync(join(folder,'sessions','minimal'),{recursive:true});
+ writeFileSync(namesake,JSON.stringify({messages:[{role:'user',content:'独立极简历史'}]}));
+ execFileSync(env.AGENT_PYTHON,['-c',[
+  'from agent.runtime.task_store import TaskStore',
+  'import sys',
+  'db=TaskStore()',
+  'task=db.start_run("older-menu", "retained", session_id=sys.argv[1])',
+  'db.finish_run(task["id"],"completed")',
+ ].join('\n'),menuName],{cwd:root,env,timeout:15000,windowsHide:true});
  await menu('改名后的会话'); await page.getByRole('menuitem',{name:'删除会话',exact:true}).click();
  await page.getByRole('button',{name:'确认删除',exact:true}).click();
  await page.getByRole('dialog',{name:'删除会话'}).waitFor({state:'hidden'});
  assert.equal(existsSync(menuPath),false); assert.ok(existsSync(target));
+ await expect(page.locator('.toast')).toContainText('已单独保留');
+ assert.match(readFileSync(namesake,'utf8'),/独立极简历史/);
+ await page.getByRole('button',{name:'关闭提示',exact:true}).click();
+ await page.evaluate(name=>window.astra.sessionAction('delete',{name,mode:'minimal'}),menuName);
+ passed('deleting one of two namesakes explains the retained legacy task and preserves the other history');
  assert.equal(await page.getByRole('button',{name:'会话操作：改名后的会话',exact:true}).count(),0);
  passed('session menu renames, pins, exports, cancels deletion and deletes only the confirmed history');
  // Empty special modes are real namespaces; New must return to a generic blank page.

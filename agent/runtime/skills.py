@@ -367,7 +367,8 @@ class SkillStore:
         self._atomic_write(target, content, script=relative.startswith("scripts/"))
 
     @staticmethod
-    def _atomic_write(path: Path, content: str, *, private: bool = False, script: bool = False) -> None:
+    def _atomic_write(path: Path, content: str, *, private: bool = False, script: bool = False,
+                      restored_mode: int | None = None) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Ordinary skill files follow the user's umask. The learning journal
         # and its managed writes have always been private.
@@ -376,7 +377,10 @@ class SkillStore:
             try:
                 previous = path.lstat()
             except FileNotFoundError:
-                pass  # A newly created script does not get execute permission.
+                # Only a private journal may restore a removed script. New
+                # scripts and old journals without permissions stay private.
+                if private and type(restored_mode) is int:
+                    script_mode = restored_mode & 0o700
             else:
                 if not stat.S_ISREG(previous.st_mode):
                     raise ValueError("A skill script must be a regular file")

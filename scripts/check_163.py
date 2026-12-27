@@ -114,6 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     read_parser.add_argument("uid", type=_positive_int, help="IMAP UID, never a sequence number")
     read_parser.add_argument("--folder", default="INBOX", help="folder or stable alias")
     read_parser.add_argument("--uidvalidity", type=_positive_int, help="explicit UIDVALIDITY generation")
+    read_parser.add_argument("--refetch", action="store_true",
+                             help="fetch just this cached message again to repair garbled text (requires --uidvalidity)")
 
     folders_parser = subparsers.add_parser("folders", help="list remote folders and local sync state")
     _add_output_options(folders_parser, child=True)
@@ -260,6 +262,8 @@ def _execute(args: argparse.Namespace, service: Any) -> SyncReport | dict[str, o
             kwargs["include_removed"] = True
         return service.search(query, **kwargs)
     if args.command == "read":
+        if args.refetch:
+            return service.refetch(_resolve_cli_folder(args.folder), args.uidvalidity, args.uid)
         return service.read(
             _resolve_cli_folder(args.folder),
             args.uid,
@@ -470,6 +474,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(_translate_legacy(raw_argv))
+        if args.command == "read" and args.refetch and args.uidvalidity is None:
+            parser.error("--refetch requires --uidvalidity")
     except _UsageError:
         failure = MailError("usage_error", "Invalid mail command arguments", 2)
         if "--json" not in raw_argv:
@@ -483,7 +489,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as error:
         return int(error.code or 0)
 
-    if args.offline and args.command in {"sync", "attachment"}:
+    if args.offline and (args.command in {"sync", "attachment"} or (args.command == "read" and args.refetch)):
         error = MailError(
             "offline_not_supported",
             "This command requires a read-only 163 server connection",

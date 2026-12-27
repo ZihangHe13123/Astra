@@ -17,6 +17,10 @@ from agent.core.msg import Msg
 from agent.runtime import auto_authorization  # noqa: F401 - globals used by the executed backend closures
 from agent.runtime.async_io import durable_io, routine_io  # noqa: F401 - globals used by the executed backend closures
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
+from agent.runtime.background_completion import BackgroundCompletions
+from agent.runtime.task_store import TaskStore
+from agent.runtime.tools.delegate import DelegateMailbox, DelegateMailboxStore
+from agent.runtime.tools.processes import ProcessManager
 from agent.runtime.peer_link import HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, LostTasks, PeerError, PeerLink, default_name, fallback_name, handed_background, incoming_prompt  # noqa: F401 - globals used by the executed backend closures
 
 
@@ -40,6 +44,8 @@ def harness(tmp_path):
     context = SimpleNamespace(session_scope="conversation", session_path=str(tmp_path / "conversation.json"), branch_id="main", messages=[])
     idle = {"busy": False}
     launched, events = [], []
+    processes = ProcessManager(artifact_dir=tmp_path / "processes")
+    delegates = DelegateMailbox(ProcessManager(artifact_dir=tmp_path / "workers"))
     ns = dict(globals(), agent=SimpleNamespace(context=context, llm=SimpleNamespace(config=SimpleNamespace(connection_required=False))),
               peer_link=receiver, peer_lock=asyncio.Lock(), peer_clock={"heartbeat": time.monotonic(), "inbox": 0.0},
               _turn_busy=lambda: idle["busy"], _response_regenerating=False, restart=SimpleNamespace(draining=False),
@@ -49,14 +55,14 @@ def harness(tmp_path):
               _start_message=lambda msg, text, **_: launched.append(msg) or True, handed_turn={}, logger=logging.getLogger(__name__),
               _send=events.append, creating_approvals=set(), pending_tool_approvals={}, approval_resolutions={},
               question_broker=SimpleNamespace(pending_count=0, queued_request_ids=[]), launching={"messages": 0},
-              wakeups=SimpleNamespace(status=lambda: {"state": "idle"}), process_manager=SimpleNamespace(list=lambda **kw: []),
-              delegate_mailbox=SimpleNamespace(manager=SimpleNamespace(list=lambda **kw: [])), delegate_statuses={},
+              wakeups=SimpleNamespace(status=lambda: {"state": "idle"}), process_manager=processes,
+              completions=BackgroundCompletions(processes), delegate_mailbox=delegates, delegate_statuses={},
               personal_thread=False, personal_path=tmp_path / "personal.json", channel_router_holder={},
               lost_tasks=LostTasks(receiver), work_items=None, delivery_revision=0,
               task_entry=None, current_model_key="")
     # _window is the window's own conversation; with no chat turn borrowing the agent it is agent.context.
     backend_functions(ns, {"_peer", "_peer_sync_locked", "_peer_snapshot", "_items_snapshot", "_task_model", "_peer_tick", "_response_guard",
-                           "_response_head_current", "_window", "_background_turn_allowed"})
+                           "_response_head_current", "_window", "_background_turn_allowed", "_has_background_work"})
     return ns, receiver, sender, context, idle, launched
 
 
@@ -192,6 +198,20 @@ def test_response_guard_accepts_question_property_and_rejects_open_peer_work(tmp
         with pytest.raises(ValueError, match="peer tasks"):
             await ns["_response_guard"]()
         await ns["_peer_tick"]()
+        await ns["_response_guard"]()
+
+        # An empty peer inbox does not acknowledge a worker's persistent report.
+        tasks = TaskStore(tmp_path / "tasks.db")
+        run = tasks.start_run("before", "prepare", session_id=context.session_scope, session_path=context.session_path)
+        tasks.finish_run(run["id"], "completed")
+        reports = DelegateMailboxStore(tasks.path)
+        reports.upsert(run["id"], {"process_id": "worker", "session_id": context.session_scope,
+                                    "status": "completed", "payload": {"result": "ready"}})
+        ns["delegate_mailbox"] = DelegateMailbox(ns["delegate_mailbox"].manager, reports, scoped_recovery=True)
+        with pytest.raises(ValueError, match="pending background results"):
+            await ns["_response_guard"]()
+        assert not reports.rows()[0]["delivered"]
+        assert reports.mark_delivered(run["id"], "worker", session=context.session_scope)
         await ns["_response_guard"]()
     asyncio.run(run())
 

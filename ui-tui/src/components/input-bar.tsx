@@ -54,7 +54,7 @@ export interface AppshotInputHandle extends AppshotConsumer {
   discardSubmission(id: string): void;
 }
 interface Props {
-  onSubmit: (submission: InputSubmission) => void;
+  onSubmit: (submission: InputSubmission, inlineDisplay?: string) => void;
   literalDraft?: string;
   onRewind?: () => void;
   rewindIdentity?: string;
@@ -183,6 +183,8 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   const modelMenuOpenRef = useRef<string | null>(null);
   const inputRef = useRef(literalDraft ?? "");
   const attachmentsRef = useRef<ImageInputAttachment[]>([]);
+  // A rejected automatic drop stays text even if the files change before Enter.
+  const skipImageInference = useRef(false);
   const pastedTextRef = useRef<PastedTextAttachment[]>([]);
   const cursorOffsetRef = useRef(literalDraft?.length ?? 0);
   const lastEscape = useRef<number>();
@@ -195,6 +197,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   const stagedRef = useRef(new Map<string, AppshotInputOffer>());
   const pendingAuxRef = useRef<{
     images: ImageInputAttachment[];
+    skipImageInference: boolean;
     pastes: PastedTextAttachment[];
   }>();
   const [pendingHint, setPendingHint] = useState("");
@@ -236,6 +239,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     if (result === "rejected" && pendingAuxRef.current) {
       // Rename newer independent placeholders before concatenation, preserving each payload.
       const old = pendingAuxRef.current;
+      skipImageInference.current ||= old.skipImageInference;
       let draft = state.draft;
       const nextNumber = (items: Array<{label:string}>) =>
         Math.max(0, ...items.map(item => Number(item.label.match(/#(\d+)/)?.[1] ?? 0))) + 1;
@@ -397,7 +401,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     modelMenuOpenRef.current = isOpen ? providerId : null;
   }, [input, onModelMenuOpen]);
 
-  const commitInput = (nextValue: string, nextCursor: number) => {
+  const commitInput = (nextValue: string, nextCursor: number, imageAt?: number) => {
     if (literalDraft !== undefined) {
       inputRef.current = nextValue;
       cursorOffsetRef.current = nextCursor;
@@ -406,7 +410,14 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
       return;
     }
     const before=appshotRef.current;
-    const reconciled=reconcileAppshotInput(before.draft,nextValue);
+    // Adjacent labels share a leading "[". A text diff can mistake a drop
+    // before a label for an edit inside it. Use the known insertion point.
+    const reconciled = imageAt === undefined ? reconcileAppshotInput(before.draft, nextValue) : {
+      ...before.draft,
+      text: nextValue,
+      attachments: before.draft.attachments.map(a => a.start < imageAt ? a :
+        { ...a, start: a.start + nextValue.length - before.draft.text.length }),
+    };
     appshotRef.current={...before,draft:reconciled};
     releaseRemoved(before,appshotRef.current);
     // Use the same identity markers on both sides of paste reconciliation, then
@@ -415,7 +426,9 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
       a => [a.requestId, `ASTRA_APPSHOT_${randomUUID().replace(/-/g, '')}`],
     ));
     const shield = (draft: typeof reconciled) => projectAppshotText(draft, a => markers.get(a.requestId)!);
-    const pasteUpdate = updatePastedTextInput(shield(before.draft), shield(reconciled), pastedTextRef.current);
+    const pasteUpdate = imageAt === undefined
+      ? updatePastedTextInput(shield(before.draft), shield(reconciled), pastedTextRef.current)
+      : { displayText: shield(reconciled), attachments: pastedTextRef.current };
     let value = pasteUpdate.displayText;
     pastedTextRef.current = pasteUpdate.attachments;
     setPastedText(pasteUpdate.attachments);
@@ -446,6 +459,8 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     const cursor = transformed ? value.length : Math.max(0, Math.min(nextCursor, value.length));
     reportMenuVisibility(menuVisibilityForInput(value));
     inputRef.current = value;
+    // Inserting quotes or an explicit command is how the user resolves an ambiguity.
+    if (!value || /^(?:["']|\/image\s)/i.test(value.trimStart())) skipImageInference.current = false;
     attachmentsRef.current = nextAttachments;
     cursorOffsetRef.current = cursor;
     setInput(value);
@@ -461,9 +476,14 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
       return;
     }
     const inserted = insertImageInputValue(inputRef.current, text, cursorOffsetRef.current, attachmentsRef.current,
-      sessionFolder || process.env.SANDBOX_WORKDIR || process.env.ASTRA_WORKSPACE || process.cwd());
+      sessionFolder || process.env.SANDBOX_WORKDIR || process.env.ASTRA_WORKSPACE || process.cwd(),
+      [...appshotRef.current.draft.attachments, ...pastedTextRef.current]);
     attachmentsRef.current = inserted.attachments;
-    commitInput(inserted.value, inserted.cursor);
+    commitInput(inserted.value, inserted.cursor, inserted.insertedAt);
+    if ("notice" in inserted && inserted.notice) {
+      skipImageInference.current = true;
+      setSubmissionHint(inserted.notice);
+    }
   };
 
   const applyCommandCompletion = () => {
@@ -505,6 +525,10 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     const trimmed = submission.text.trim();
     if (!trimmed || submittedValueRef.current === trimmed) return;
     const selected = attachmentsRef.current.filter(a => submission.text.includes(a.label));
+    // The same path may also appear as ordinary prose. Preserve its exact
+    // placement for the local echo before expanding any file paths.
+    const inlineDisplay = selected.some(a => a.inline)
+      ? resolvePastedTextSubmitText(submission.text, pastedTextRef.current) : undefined;
     const withImages = resolveImageInputSubmitText(submission.text, selected);
     const expanded = resolvePastedTextSubmitText(withImages, pastedTextRef.current);
     const decision = selected.length ? {kind: "none"} as const : resolveSlashCommandSubmission(
@@ -524,12 +548,16 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     reportMenuVisibility(false);
     submittedValueRef.current = trimmed;
     setSubmissionHint("");
+    const images = selected.length || skipImageInference.current ? { imagePaths: selected.map(a => a.path) } : {};
     if(draft.attachments.length){
-      pendingAuxRef.current={images:attachmentsRef.current,pastes:pastedTextRef.current};
+      pendingAuxRef.current = {
+        images: attachmentsRef.current, pastes: pastedTextRef.current, skipImageInference: skipImageInference.current,
+      };
       appshotRef.current=freezeAppshotSubmission(appshotRef.current,submission.submissionId!);
     } else appshotRef.current={...appshotRef.current,draft:emptyDraft(draft.nextNumber)};
     inputRef.current = "";
     attachmentsRef.current = [];
+    skipImageInference.current = false;
     pastedTextRef.current = [];
     cursorOffsetRef.current = 0;
     bracketedPasteBufferRef.current = null;
@@ -541,7 +569,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     setMenuDismissed(false);
     publishAppshots();
     // Freeze and clear refs before invoking parent: synchronous rejection cannot erase restored edits.
-    onSubmit({ ...submission, text, ...(selected.length ? { imagePaths: selected.map(a => a.path) } : {}) });
+    onSubmit({ ...submission, text, ...images }, inlineDisplay);
     setTimeout(() => {
       submittedValueRef.current = null;
     }, 0);

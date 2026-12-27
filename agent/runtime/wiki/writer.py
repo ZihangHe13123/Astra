@@ -41,7 +41,7 @@ from .pages import (
 )
 from .preferences import AuthorizedRoute, Paused, WikiPreferences
 from .prompts import DIGEST_PROMPT, MERGE_PROMPT, MERGE_REPAIR_PROMPT, VERSION_REPAIR_PROMPT
-from .source import Batch, JournalAdvanced, SessionSource, journal_grew
+from .source import Batch, JournalAdvanced, SessionSource, journal_grew, journal_renamed
 from .store import WikiStore, _claim
 
 LIMIT = {"digest": 80, "merge": 40}
@@ -403,7 +403,8 @@ class WikiScheduler:
                 cached["created"] < self.clock() - STAGING_TTL
                 or cached["authorization"] != access.authorization
                 or cached["controls"] != access.controls
-                or (stamp != candidate.stamp and not journal_grew(stamp, candidate.stamp))
+                or (stamp != candidate.stamp and not journal_grew(stamp, candidate.stamp)
+                    and not (cached.get("renamed_from") and journal_renamed(stamp, candidate.stamp)))
             ):
                 self.storage.discard_staged(candidate.key)
                 cached = {}
@@ -420,12 +421,26 @@ class WikiScheduler:
                 return None
             cached = {}
 
-        def batch_id(file_identity):
+        def batch_id(file_identity, *, owner: str | None = None):
+            texts = [part.text for part in batch.inputs]
+            evidence_fields = [vars(v) for v in batch.session.clean.evidence.values()]
+            if owner is not None:
+                # An empty owner normalizes just the generated name fields.
+                # For older stages reconstruct the exact old hash, keeping a
+                # custom title, every block boundary and the original evidence.
+                if candidate.title == candidate.key:
+                    texts = [f"Session: {owner}\n" + text.partition("\n")[2] for text in texts]
+                evidence_fields = [item.copy() for item in evidence_fields]
+                for item in evidence_fields:
+                    ref = item.get("ref")
+                    if isinstance(ref, str) and ref.startswith((f"tool:{candidate.key}:", f"delivery:{candidate.key}:")):
+                        kind, _, value = ref.partition(":")
+                        item["ref"] = f"{kind}:{owner}{value[len(candidate.key):]}"
             fields = [
                 file_identity,
                 batch.cursor.row_id,
-                [part.text for part in batch.inputs],
-                [vars(v) for v in batch.session.clean.evidence.values()],
+                texts,
+                evidence_fields,
             ]
             return sha256(compact(fields).encode()).hexdigest()
 
@@ -443,6 +458,12 @@ class WikiScheduler:
             previous_id = cached.get("identity")
             if previous_id == identity:
                 return batch, cached
+            if previous := cached.get("renamed_from"):
+                normalized = batch_id(batch.identity, owner="")
+                if (cached.get("rename_identity") == normalized or
+                        ("rename_identity" not in cached and previous_id == batch_id(batch.identity, owner=previous))):
+                    cached.update(identity=identity, renamed_from=candidate.key, rename_identity=normalized)
+                    return batch, cached
             # The first writer captured an older cursor's missing base hash *after*
             # calculating the batch id. Its bytes have now passed verify_prefix.
             if (
@@ -456,7 +477,9 @@ class WikiScheduler:
         return batch, {
             "stamp": batch.read_stamp,
             "identity": identity,
+            "rename_identity": batch_id(batch.identity, owner=""),
             "evidence": evidence,
+            "users": sorted(batch.receipts),
             "prefix": batch.identity["segments"],
             "base_hash": batch.identity["base_hash"],
             "authorization": access.authorization,

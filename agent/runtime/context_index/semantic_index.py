@@ -19,6 +19,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
 from ..activity_store import _redact_text
+from ..session_identity import retained_sql
 from . import embedder
 from .record_source import _eligible_metadata, _epoch, _revision, record_kind_sql
 from .session_source import session_revision
@@ -58,10 +59,12 @@ class IndexItem:
 def canonical_items(path: Path, source: str, *, limit: int = ARCHIVE_LIMIT) -> list[IndexItem]:
     with open_readonly(path, deadline_ms=2000) as db:
         if source == "session":
+            has_source_key = any(r[1] == "source_session_key" for r in db.execute("PRAGMA table_info(sessions)"))
             rows = db.execute(
                 "SELECT m.id, m.session_id, m.role, m.content, m.timestamp FROM messages m "
                 "JOIN sessions s ON s.id = m.session_id "
                 "WHERE m.role IN ('user', 'assistant') AND length(trim(m.content)) > 1 "
+                f"AND NOT {retained_sql(has_source_key)} "
                 "ORDER BY m.timestamp DESC, m.id DESC LIMIT ?", (limit,),
             ).fetchall()
             return [

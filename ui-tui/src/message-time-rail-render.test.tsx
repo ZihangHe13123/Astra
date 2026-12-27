@@ -283,6 +283,9 @@ for (const frame of [streamed, complete]) {
 for (const source of [
   "*.py、*.ts 和 src/**/a.py 或 src/**/b.py", "$5，$10 与 $10 + $5",
   "src/**/test/*.ts 和 **重点**", "**/x.py 和 **重点**", "**/x.py，**重点**",
+  "输入 $0.27/M tokens，输出 $1.10/M tokens", "单价：$5；总价：$50",
+  "2 * 3 * 4", "$HOME/bin 和 $PATH",
+  "命令 $HOME/bin 和 $PATH，费用 $5", "环境 $HOME/bin 和 $PATH，公式 $2+3$。",
 ]) {
   const streamedLiteral = new StreamingMarkdownCoordinator();
   streamedLiteral.start("assistant", handoffRail);
@@ -298,7 +301,7 @@ for (const source of [
   const live = await captureLines("glitchcity", "work", sequence, 72);
   const whole = await capture("glitchcity", "work", "assistant", "09:44", "absolute", source, 72);
   assert.equal(live.plain, whole.plain);
-  assert.equal(whole.plain, "09:44│LYRA›  " + source.replace("**重点**", "重点"));
+  assert.equal(whole.plain, "09:44│LYRA›  " + source.replace("**重点**", "重点").replace("$2+3$", "2+3"));
   assert.ok(stringWidth(live.plain) <= 72);
 }
 

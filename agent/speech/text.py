@@ -14,7 +14,18 @@ _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 # A full-width sentence boundary always ends the URL. This also lets two
 # adjacent links be removed independently, keeping the words between them.
 _URL_STOPS = _CJK_HARD + _CJK_SOFT + "“”‘’（）《》【】"
-_URL = re.compile(rf"(?:https?|file)://[^\s{_URL_STOPS}]+", re.I)
+# Match a closing delimiter before the following prose, even when the
+# opening parenthesis was omitted. Keep balanced parentheses in the URL.
+_URL_CHAR = rf"[^\s{_URL_STOPS}()]"
+_URL_BODY = rf"(?:{_URL_CHAR}|\((?:{_URL_CHAR}|\({_URL_CHAR}*\))*\))+"
+_URL = re.compile(
+    rf"(?P<delimited>\((?:https?|file)://{_URL_BODY}\)"
+    # An unmatched ')' can itself be part of a path or a query value.
+    # A following query assignment still belongs to the URL.
+    rf"|https?://{_URL_BODY}\)(?![^\s{_URL_STOPS}()?&]*[?&]{_URL_CHAR}*=)"
+    r"(?=[㐀-鿿]|[a-z]+(?=\s|$|[.!?,;:](?:\s|$))))"
+    rf"|(?:https?|file)://[^\s{_URL_STOPS}]+", re.I,
+)
 _URL_SUFFIX = re.compile(r"(?<=[a-zA-Z0-9_~/-])[㐀-鿿]")
 _CODE = re.compile(r"`([^`]*)`")
 _UNSAYABLE_CODE = re.compile(r"[/\\=(){}\[\]<>|$#]|[0-9a-f]{7,}|\w+\.\w{1,4}\b")
@@ -27,6 +38,8 @@ _LEADING = re.compile(r"^[\s，。、；：！？,.;:!?…—\-~～]+")
 
 
 def _after_url(match: re.Match[str]) -> str:
+    if match["delimited"]:
+        return ""
     scheme, _, address = match[0].partition("://")
     if scheme.lower() == "file":
         return ""

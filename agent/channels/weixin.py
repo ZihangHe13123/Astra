@@ -700,8 +700,11 @@ async def _finish(task: asyncio.Task, timeout: float) -> None:
 
 # Stop at Chinese sentence marks adjacent to a link so its trailing
 # explanation can still be formatted. Keep ASCII query punctuation.
-_LINK = r"(?:https?://|~/)[^\s。！？；，、”’」』》】]+"
-_PATH_OR_LINK = re.compile(_LINK + r"|(?<![^\s：，、（“。])(?:[a-z]:|[\w.-]+)?[/\\][^\s。！？；，、”’」』》】]+", re.I)
+_LINK_START = r"(?:https?://|~/)"
+_LINK_STOPS = r"\s。！？；，、”’」』》】"
+_LINK_CHAR = rf"[^{_LINK_STOPS}]"
+_LINK = _LINK_START + _LINK_CHAR + "+"
+_PATH_OR_LINK = re.compile(_LINK + r"|(?<![^\s：，、（“。])(?:[a-z]:|[\w.-]+)?[/\\]" + _LINK_CHAR + "+", re.I)
 
 
 def split_reply(text: str, limit: int) -> list[str]:
@@ -727,11 +730,21 @@ def split_reply(text: str, limit: int) -> list[str]:
 
 
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+# A query field with a following field/fragment is unambiguously part of
+# the URL. Keep a literal =**value** and stars inside a filename, too.
+_MARKDOWN_LINK = (
+    rf"{_LINK_START}(?:(?<=[?&])[^{_LINK_STOPS}=&?#]+=[^{_LINK_STOPS}&#]*(?=[&#])"
+    rf"|(?<==)\*\*(?![./\\])[^{_LINK_STOPS}*&=#]+\*\*"
+    r"|(?<=[a-z0-9_.-])\*\*[a-z0-9_.-]+\*\*(?!(?:and|or)\*\*)(?=[a-z0-9_/-]|\.[a-z0-9])"
+    # Stop before an adjacent bold phrase. A glob such as **/*.py stays literal.
+    rf"|(?!\*\*[^*/\\.\s]){_LINK_CHAR})+"
+)
 _MARKDOWN = re.compile(
-    r"`[^`]*`|" + _LINK +
+    r"`[^`]*`|" + _MARKDOWN_LINK +
     # A recursive wildcard is not an emphasis delimiter. A highlighted
     # absolute path, e.g. **/usr/local/bin**, is still real emphasis.
-    r"|(?<=[/\\])\*\*"
+    # Distinguish src/**请**跟进** from /dir/**请看**和**保存**.
+    r"|(?<=[/\\])\*\*(?=[/\\.\s]|$|[^*\s]+\*\*[^*\s]+\*\*(?![^*]*\S\*\*))"
     r"|\*\*(?=[/\\])(?=(?:(?!\*\*).)*\*\*(?:[/\\]|[^*\s]+\*\*))"
     r"|\*\*(.+?)\*\*|(?<![\w./\\])__((?:(?!__).)+)__(?![\w/\\]|\.\w)",
     re.I,

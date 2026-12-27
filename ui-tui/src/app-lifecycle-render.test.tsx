@@ -480,6 +480,59 @@ for (const prompt of ["哈", ""]) {
   });
 }
 
+test("an inline image is displayed at its selected occurrence when prose mentions the same path", async () => {
+  const path = join(settingsHome, "photo.png");
+  writeFileSync(path, "fixture");
+  const h = await setup(240, 35);
+  try {
+    const prefix = "原路径 " + path + " 插入位置";
+    await h.key(prefix + "。");
+    await h.key("\x1b[D");
+    await h.key(path);
+    const before = h.stdout.chunks.length;
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "message", text: prefix + path + "。", image_paths: [path] });
+    const output = stripAnsi(h.stdout.chunks.slice(before).join(""));
+    assert.ok(output.includes(prefix + "[Image #1]。"), output);
+  } finally { h.app.unmount(); }
+});
+
+test("an ambiguous file list remains text even if a conflicting file disappears before Enter", async () => {
+  const h = await setup(120, 35);
+  try {
+    h.child.event({ type: "session_list", sessions: [], workspace: settingsHome });
+    await settle();
+    const text = "first.png copy.jpg";
+    for (const path of [text, "first.png", "copy.jpg"]) writeFileSync(join(settingsHome, path), "fixture");
+    await h.key(text);
+    assert.match(h.frame(), /引号/);
+    rmSync(join(settingsHome, text));
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "message", text, image_paths: [] });
+    h.child.event({ type: "done" });
+    await settle();
+    await h.submit("hello");
+    assert.deepEqual(h.child.commands.at(-1), { type: "message", text: "hello" });
+  } finally { h.app.unmount(); }
+});
+
+test("quoting an ambiguous filename in the current draft allows that explicit selection", async () => {
+  const h = await setup(120, 35);
+  try {
+    h.child.event({ type: "session_list", sessions: [], workspace: settingsHome });
+    await settle();
+    const text = "a.png b.jpg";
+    for (const path of [text, "a.png", "b.jpg"]) writeFileSync(join(settingsHome, path), "fixture");
+    await h.key(text);
+    assert.match(h.frame(), /引号/);
+    await h.key('"');
+    for (let i = 0; i <= text.length; i++) await h.key("\x1b[D");
+    await h.key('"');
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "message", text: `"${text}"` });
+  } finally { h.app.unmount(); }
+});
+
 test("new approval leaves tool details before accepting a decision", async () => {
   const h = await setup(); try {
     await tool(h);

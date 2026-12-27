@@ -151,7 +151,8 @@ def test_route_backoff_only_suspends_its_own_stage(wiki_home, blocked):
         assert summary(h)["pending"] == 3 and summary(h)["pages"] == 0
 
 
-def test_digest_model_change_recovers_only_skipped_part_and_its_archive_links(wiki_home):
+@pytest.mark.parametrize("rename", [False, True])
+def test_digest_model_change_recovers_only_skipped_part_and_its_archive_links(wiki_home, monkeypatch, rename):
     h = wiki_home
     two_parts(h)
     h.on()
@@ -161,6 +162,11 @@ def test_digest_model_change_recovers_only_skipped_part_and_its_archive_links(wi
     h.run(manual=True)
     old = h.rows("SELECT id,status,claims,end_offset FROM wiki_digests ORDER BY id")
     assert [r["status"] for r in old] == ["merged", "skipped_invalid"]
+    if rename:
+        from agent.cli import sessions
+
+        monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+        sessions.rename_session("desktop", "renamed")
     h.command("model", "digest", "local::other")
     assert h.rows("SELECT status FROM wiki_digests WHERE id=?", (old[1]["id"],))[0]["status"] == "digest_retry"
     h.handler = h.answer

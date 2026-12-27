@@ -446,3 +446,22 @@ def test_classic_working_memory_follows_selected_branch_across_reset_and_reopen(
 
     launch(main_prompt)
     assert notes() == ["back", None]
+
+
+def test_cli_resume_rejects_a_task_with_the_same_name_in_another_directory(tmp_path, capsys):
+    from types import SimpleNamespace
+    from agent.runtime.context import AgentContext
+
+    tasks = TaskStore(tmp_path / "tasks.db")
+    original = tmp_path / "first" / "work.json"
+    other = tmp_path / "other" / original.name
+    run = tasks.start_run("first", "private request", session_id=original.stem, session_path=original)["id"]
+    tasks.finish_run(run, "interrupted")
+    agent = SimpleNamespace(context=AgentContext(), task_store=tasks)
+    agent.context.set_session(str(other))
+    assert asyncio.run(cli.handle_slash(f"/resume {run}", agent)) is None
+    assert "private request" not in capsys.readouterr().out
+    assert tasks.get_task(run)["status"] == "interrupted"
+    agent.context.set_session(str(original))
+    resumed = asyncio.run(cli.handle_slash(f"/resume {run}", agent))
+    assert resumed and resumed.metadata["task_id"] == run

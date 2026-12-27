@@ -136,7 +136,7 @@ def _page_tools(monkeypatch, content_type, body):
         return ""
 
     async def no_browser(*args):
-        pytest.fail("a recognized binary response does not need a browser")
+        pytest.fail("a recognized download does not need a browser")
 
     def response(request):
         headers = {"Content-Type": content_type} if content_type else {}
@@ -175,7 +175,10 @@ def test_public_get_and_extraction_decode_chinese_before_reading_html(monkeypatc
 @pytest.mark.parametrize(("content_type", "signature"), [
     ("application/pdf", b"sample"), ("image/png", b"sample"), ("application/zip", b"sample"),
     ("text/plain", b"%PDF-1.5"), ("", b"\x89PNG\r\n\x1a\n"), ("text/html", b"PK\x03\x04"),
-    ("application/octet-stream", b"sample"), ("", b"\x00\x01\x02"),
+    ("application/octet-stream", b"sample\x00"), ("", b"\x00\x01\x02"),
+    ("application/octet-stream", b"%PDF-1.7"), ("application/octet-stream", b"GIF89a"),
+    ("application/octet-stream; charset=latin-1", b"sample\xff"), ("application/x-sh", b"test\x1b"),
+    ("application/sql", b"-" * 8192 + b"\x00"), ("application/octet-stream", b"\xef\xbb\xbf\x00"),
 ])
 def test_binary_download_is_a_clear_nonretryable_failure_across_page_tools(monkeypatch, content_type, signature):
     registry = _page_tools(monkeypatch, content_type, signature + b"private-payload" * 30)
@@ -197,6 +200,48 @@ def test_mime_detection_keeps_short_text_and_json(monkeypatch, media, text, enco
     registry = _page_tools(monkeypatch, media, text.encode(encoding))
     result = asyncio.run(registry.execute("fetch_url", {"url": "https://93.184.216.34/status"}))
     assert not result["error"] and result["output"].endswith(text)
+
+
+@pytest.mark.parametrize("media, filename, text", [
+    ("application/octet-stream", "README", "运行说明，先检查设置。"),
+    ("application/octet-stream", "SHA256SUMS", "a" * 64 + "  app.zip"),
+    ("application/x-sh", "build.sh", "#!/bin/sh\necho hello"),
+    ("application/x-shellscript", "start.sh", "echo hello"),
+    ("application/sql", "query.sql", "SELECT 1;"),
+    ("application/x-sql", "query.sql", "SELECT '中文';"),
+])
+def test_downloaded_text_is_readable_even_with_a_generic_or_script_mime(monkeypatch, media, filename, text):
+    registry = _page_tools(monkeypatch, media, text.encode("utf-8"))
+    result = asyncio.run(registry.execute("fetch_url", {"url": f"https://93.184.216.34/{filename}"}))
+    assert not result["error"] and result["output"].endswith(text)
+
+
+@pytest.mark.parametrize("tool", ["fetch_url", "web_extract", "extract_url"])
+def test_utf8_downloads_also_reach_static_extractors(monkeypatch, tool):
+    text = "Read the project notes before using the tools. 请先看使用说明。" * 12
+    registry = _page_tools(monkeypatch, "Application/Octet-Stream; charset=utf-8", text.encode("utf-8-sig"))
+    url = "https://93.184.216.34/README"
+    args = {"urls": [url], "provider": "http"} if tool == "web_extract" else {"url": url}
+    result = asyncio.run(registry.execute(tool, args))
+    assert not result["error"] and "请先看使用说明" in result["output"]
+    assert "\ufeff" not in result["output"]
+
+
+@pytest.mark.parametrize("tool", ["fetch_url", "web_extract", "extract_url"])
+@pytest.mark.parametrize("media,encoding", [
+    ("application/x-sh", "utf-8"), ("text/x-shellscript", "utf-8"),
+    ("text/x-sh; charset=gb2312", "gb18030"), ("text/x-sql", "utf-8-sig"),
+    ("text/plain", "utf-8"),
+])
+def test_short_source_download_stays_literal_without_browser_fallback(monkeypatch, tool, media, encoding):
+    source = "if true; then\n    echo '<title>  标题</title>'\nfi"
+    registry = _page_tools(monkeypatch, media, source.encode(encoding))
+    url = "https://93.184.216.34/start.sh"
+    args = {"urls": [url], "provider": "http"} if tool == "web_extract" else {"url": url}
+    result = asyncio.run(registry.execute(tool, args))
+    assert not result["error"]
+    content = json.loads(result["output"])["results"][0]["content"] if tool == "web_extract" else result["output"]
+    assert source in content
 
 
 @pytest.mark.parametrize("tool", ["fetch_url", "web_extract", "extract_url"])

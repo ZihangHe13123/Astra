@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -162,6 +164,52 @@ def test_archive_is_removed_from_catalog_but_recoverable(learned):
     assert learned.history(record["id"])[0]["before"]["debug-one"]["SKILL.md"]
     learned.undo(record["id"])
     assert learned.skills.view("debug-one")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX script permissions")
+@pytest.mark.parametrize("operation", ["archive", "merge", "rollback", "legacy"])
+def test_restore_removed_scripts_with_only_their_owner_permissions(learned, operation, monkeypatch):
+    name = "debug-one"
+    save(learned, name)
+    scripts = {}
+    for mode in (0o700, 0o755, 0o500, 0o600, 0o4755):
+        file = f"scripts/helpers/run-{mode}.sh"
+        learned.manage("write_file", name, file_path=file, content="# synthetic\r\n")
+        script = learned._path(name, file)
+        script.chmod(mode)
+        scripts[script] = mode & 0o700
+
+    actions = [action("archive", name)]
+    if operation == "merge":
+        save(learned, "debug-two")
+        actions = [action("merge", "debug-two", name, content=skill("debug-two"))]
+    curator = SkillCurator(Model(actions), learned)
+    if operation == "rollback":
+        write = learned._json
+
+        def fail_index(path, data):
+            if path == learned.home / "index.json" and name not in data["skills"]:
+                assert not any(script.exists() for script in scripts)
+                raise OSError("simulated failure after removing files")
+            write(path, data)
+
+        monkeypatch.setattr(learned, "_json", fail_index)
+        with pytest.raises(OSError, match="simulated failure"):
+            asyncio.run(curator.review())
+    else:
+        record = asyncio.run(curator.review())
+        assert not any(script.exists() for script in scripts)
+        if operation == "legacy":
+            journal = learned.home / "runs" / (record["id"] + ".json")
+            raw = json.loads(journal.read_text(encoding="utf-8"))
+            raw.pop("removed_script_modes", None)
+            learned._json(journal, raw)
+        LearnedSkills(SkillStore(learned.root)).undo(record["id"])
+
+    for script, expected in scripts.items():
+        assert script.read_bytes() == b"# synthetic\r\n"
+        assert stat.S_IMODE(script.stat().st_mode) == (0o600 if operation == "legacy" else expected)
+    assert all(not (p.stat().st_mode & 0o177) for p in learned.home.rglob("*.json"))
 
 
 def test_empty_or_keep_review_still_has_record(learned):

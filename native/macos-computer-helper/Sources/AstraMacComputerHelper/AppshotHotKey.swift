@@ -46,7 +46,17 @@ public typealias AppshotCaptureHandler = (@escaping () -> Void) -> Void
 public protocol AppshotHotKeyRegistering: AnyObject {
   func register(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
     -> AppshotHotKeyToken
+  func registerSavedShortcut(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
+    -> AppshotHotKeyToken
   func unregister(_ token: AppshotHotKeyToken)
+}
+
+public extension AppshotHotKeyRegistering {
+  func registerSavedShortcut(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
+    -> AppshotHotKeyToken
+  {
+    try register(chord, handler: handler)
+  }
 }
 
 public final class AppshotHotKeyTriggerGate {
@@ -169,9 +179,27 @@ public final class CarbonAppshotHotKeyRegistrar: AppshotHotKeyRegistering {
   public func register(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
     -> AppshotHotKeyToken
   {
+    try register(chord, waitForLayout: false, handler: handler)
+  }
+
+  public func registerSavedShortcut(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
+    -> AppshotHotKeyToken
+  {
+    try register(chord, waitForLayout: true, handler: handler)
+  }
+
+  private func register(_ chord: AppshotChord, waitForLayout: Bool, handler: @escaping AppshotCaptureHandler) throws
+    -> AppshotHotKeyToken
+  {
     let binding = AppshotLayoutBinding(chord, router: router, read: keyboardLayout, handler: handler)
-    try binding.refresh()
     let stop = observe { [weak binding] in try? binding?.refresh() }
+    do {
+      try binding.refresh(waitForLayout: waitForLayout)
+    } catch {
+      stop()
+      binding.cancel()
+      throw error
+    }
     return AppshotHotKeyToken(chord: chord, available: { binding.isRegistered }) {
       stop()
       binding.cancel()
@@ -213,11 +241,10 @@ private final class AppshotLayoutBinding {
   }
 
   private func resolve() -> UInt32? {
-    KeyboardLayout.shortcut(String(chord.key), command: chord.modifiers.contains(.command),
-                            shift: chord.modifiers.contains(.shift), read: read).map(UInt32.init)
+    read()?.appshotKeyCode(for: chord).map(UInt32.init)
   }
 
-  func refresh() throws {
+  func refresh(waitForLayout: Bool = false) throws {
     // Reading TIS can run callbacks. Never hold a registration lock across it.
     let mapped = resolve()
     lock.lock()
@@ -226,7 +253,12 @@ private final class AppshotLayoutBinding {
     active?.cancel()
     active = nil
     code = nil
-    guard let mapped else { throw AppshotError.hotKeyRegistrationFailed }
+    guard let mapped else {
+      // A saved shortcut may start dormant. Replacements and explicit
+      // enables still require a working registration before persistence.
+      if waitForLayout { return }
+      throw AppshotError.hotKeyRegistrationFailed
+    }
     active = try router.register(chord, keyCode: mapped) { [weak self] finish in
       guard let self, self.isCurrent(mapped) else { finish(); return }
       self.handler(finish)
@@ -356,7 +388,7 @@ public final class AppshotShortcutController {
     guard token == nil else { return }
     self.handler = handler
     guard settings.enabled else { return }
-    token = try registrar.register(settings.shortcut, handler: handler)
+    token = try registrar.registerSavedShortcut(settings.shortcut, handler: handler)
   }
 
   deinit { stop() }

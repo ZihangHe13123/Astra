@@ -65,6 +65,41 @@ def test_multi_file_drop_preserves_the_original_text_and_requires_real_files(tmp
         assert part.data["text"] == prose
 
 
+def test_relative_image_lists_require_one_interpretation_and_allow_explicit_quotes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("first.png copy.jpg", "first.png", "second.jpg"):
+        (tmp_path / name).write_bytes(b"fixture")
+    raw = " first.png copy.jpg  second.jpg "
+    notices = []
+    unambiguous = build_user_message_content(raw, on_notice=notices.append)
+    assert [part.data["source_path"] for part in unambiguous[1:]] == [
+        str(tmp_path / "first.png copy.jpg"), str(tmp_path / "second.jpg"),
+    ]
+    (tmp_path / "copy.jpg").write_bytes(b"different")
+    [unchanged] = build_user_message_content(raw, on_notice=notices.append)
+    assert unchanged.data["text"] == raw
+    assert len(notices) == 1 and "引号" in notices[0] and "copy.jpg" not in notices[0]
+    quoted = build_user_message_content('"first.png copy.jpg" "second.jpg"')
+    assert [part.data["source_path"] for part in quoted[1:]] == [
+        str(tmp_path / "first.png copy.jpg"), str(tmp_path / "second.jpg"),
+    ]
+
+
+def test_implicit_image_batches_bound_lookups_and_reject_mixed_network_paths(monkeypatch):
+    def reject(_path):
+        raise AssertionError("No file in this drop should be probed")
+
+    monkeypatch.setattr("agent.cli.images._resolve_path", reject)
+    for raw in ("a.png " * 200, '"a.png" ' * 200, "/tmp/a.png " * 200):
+        notices = []
+        [unchanged] = build_user_message_content(raw, on_notice=notices.append)
+        assert unchanged.data["text"] == raw
+        assert len(notices) == 1 and "分批" in notices[0]
+    for raw in ("a.png //server/share/file.jpg", r'"/tmp/a.png" "\\server\share\image.jpg"'):
+        [unchanged] = build_user_message_content(raw)
+        assert unchanged.data["text"] == raw
+
+
 def test_single_pasted_path_with_spaces_and_oversize_fallback(tmp_path):
     image = tmp_path / "测试  file.png"
     image.write_bytes(b"png")

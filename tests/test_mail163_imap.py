@@ -1259,3 +1259,97 @@ def test_unusable_body_charset_still_saves_plain_text_and_header(config, charset
     assert service.sync().status == "ok"
     item = MailService(config).read("INBOX", 41, refresh=False)["item"]
     assert item["body_text"] == "公告" and item["subject"] == "Status ✓" and item["warnings"]
+
+
+def test_explicit_refetch_replaces_only_the_requested_cached_message(config, monkeypatch, capsys):
+    from contextlib import closing
+    import json
+    import sqlite3
+
+    from agent.mail163.service import MailService
+    from agent.mail163.store import MailStore
+    from scripts import check_163
+
+    text = "镕合例"
+    encoded = text.encode("gb18030")
+    header = b"=?gb2312?B?" + base64.b64encode(encoded) + b"?="
+    structure = MIXED_STRUCTURE.replace(b"UTF-8", b"gb2312").replace(b"QUOTED-PRINTABLE", b"8BIT")
+    peer = FakeImap(structure=structure, subject=header, bodies={"1": encoded}, search_data=[b"41"])
+    config = replace(config, default_folders=("INBOX",), sync_limit=1, name="work")
+    service = MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+    assert service.sync().status == "ok"
+    key = config.account, "INBOX", 77, 41
+    downloaded = config.project_root / "downloaded.pdf"
+    downloaded.write_bytes(b"already here")
+    service.store.mark_attachment_downloaded(*key, "2", downloaded)
+    with closing(sqlite3.connect(config.database_path)) as db, db:
+        db.execute("UPDATE messages SET subject='old �', body_text='old �'")
+    peer.commands.clear()
+    assert service.sync().status == "ok"
+    assert not any("BODY.PEEK" in str(command) for command in peer.commands)
+    assert service.read("INBOX", 41, refresh=False)["item"]["subject"] == "old �"
+    before = service.store.folder_state(*key[:2])
+    peer.commands.clear()
+
+    def configured(*, offline, account):
+        assert not offline and account == "work"
+        return service
+
+    monkeypatch.setattr(check_163, "create_service", configured)
+    assert check_163.main(["--account", "work", "read", "41", "--uidvalidity", "77",
+                           "--folder", "inbox", "--refetch", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and not result["cache_used"] and result["data"]["refetched"]
+    assert result["data"]["item"]["subject"] == result["data"]["item"]["body_text"] == text
+    assert [(r[1], r[2]) for r in peer.commands if r[0] == "select"] == [(b"INBOX", True)]
+    requests = [r for r in peer.commands if r[0] == "uid"]
+    assert len(requests) == 2 and all(r[1:3] == ("FETCH", "41") and "BODY.PEEK" in r[3] for r in requests)
+    assert "HEADER.FIELDS" in requests[0][3] and "BODY.PEEK[1]" in requests[1][3]
+    assert not any("BODY.PEEK[2]" in r[3] for r in requests)
+    reopened = MailStore(config.database_path)
+    cached = reopened.read(*key)
+    assert cached["body_text"] == cached["subject"] == text
+    assert cached["attachments"][0]["downloaded_path"] == str(downloaded)
+    assert downloaded.read_bytes() == b"already here" and reopened.folder_state(*key[:2]) == before
+    assert not reopened.fetch_retries(*key[:3])
+    peer.commands.clear()
+    assert service.sync().status == "ok"
+    assert not any("BODY.PEEK" in str(command) for command in peer.commands)
+
+
+@pytest.mark.parametrize("failure", ["generation", "refused", "missing", "undecodable"])
+def test_refetch_does_not_replace_the_cache_on_a_failed_single_fetch(config, failure):
+    from agent.mail163.service import MailError, MailService
+
+    class Mail(FakeImap):
+        bad = False
+
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            if self.bad and command == "FETCH" and "HEADER.FIELDS" in str(args[-1]):
+                if failure == "refused":
+                    return "NO", [b"opaque response"]
+                if failure == "missing":
+                    return "OK", [None]
+            return status, data
+
+    peer = Mail(search_data=[b"41"])
+    config = replace(config, default_folders=("INBOX",))
+    service = MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+    assert service.sync().status == "ok"
+    key = config.account, "INBOX", 77, 41
+    before = service.store.read(*key)
+    state = service.store.folder_state(*key[:2])
+    peer.commands.clear()
+    peer.bad = True
+    if failure == "generation":
+        peer.uidvalidity = 78
+    if failure == "undecodable":
+        peer.bodies["1"] = b"=FF=FF"
+    with pytest.raises(MailError):
+        service.refetch("INBOX", 77, 41)
+    assert service.store.read(*key) == before and not service.store.fetch_retries(*key[:3])
+    assert service.store.folder_state(*key[:2]) == state
+    commands = [row for row in peer.commands if row[0] == "uid"]
+    assert len(commands) == (0 if failure == "generation" else 2 if failure == "undecodable" else 1)
+    assert all(command[1:3] == ("FETCH", "41") for command in commands)

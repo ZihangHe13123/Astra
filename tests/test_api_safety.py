@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from starlette.requests import Request
 
@@ -22,8 +23,10 @@ def isolated_api(monkeypatch):
     return runner
 
 
-def request(body=None, *, authorization=None, server="127.0.0.1", raw=None, origin=None):
-    headers = [] if authorization is None else [(b"authorization", authorization.encode())]
+def request(body=None, *, authorization=None, server="127.0.0.1", raw=None, origin=None, hosts=("127.0.0.1:8900",)):
+    headers = [(b"host", host.encode()) for host in hosts]
+    if authorization is not None:
+        headers.append((b"authorization", authorization.encode()))
     if origin is not None:
         headers += [(b"origin", origin.encode()), (b"content-type", b"text/plain")]
 
@@ -37,6 +40,45 @@ def request(body=None, *, authorization=None, server="127.0.0.1", raw=None, orig
         "type": "http", "method": "POST", "path": "/v1/chat/completions",
         "headers": headers, "server": (server, 8900),
     }, receive)
+
+
+@pytest.mark.parametrize("path", ["/v1/models", "/health"])
+@pytest.mark.parametrize("host,key,expected", [
+    ("attacker.example:8900", "", 421),
+    ("127.0.0.1", "", 200), ("127.0.0.1:8900", "", 200),
+    ("localhost", "", 200), ("LOCALHOST:9000", "", 200),
+    ("[::1]", "", 200), ("[::1]:8900", "", 200),
+    ("api.example:8900", "fixture", 200),
+])
+def test_api_get_host_with_and_without_authentication(monkeypatch, path, host, key, expected):
+    headers = {"Host": host}
+    if key:
+        monkeypatch.setenv("ASTRA_API_KEY", key)
+        headers["Authorization"] = f"Bearer {key}"
+
+    async def get():
+        transport = httpx.ASGITransport(app=api_server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8900") as client:
+            return await client.get(path, headers=headers)
+
+    response = asyncio.run(get())
+    assert response.status_code == expected
+    if expected == 421:
+        assert response.json()["error"]["message"]
+    elif path == "/health":
+        assert response.json()["status"] == "ok"
+    else:
+        assert response.json()["data"][0]["id"] == "test"
+
+
+@pytest.mark.parametrize("hosts", [
+    (), ("attacker.example:8900",), ("localhost", "attacker.example"), ("localhost.example",),
+    ("localhost:bad",), ("[::1]:99999",), ("::1",), ("127.0.0.2",),
+])
+def test_unauthenticated_chat_requires_a_single_local_host_before_reading_json(isolated_api, hosts):
+    response = asyncio.run(api_server.chat_completions(request(hosts=hosts, raw=b"invalid JSON")))
+    assert response.status_code == 421
+    isolated_api.assert_not_called()
 
 
 @pytest.mark.parametrize("handler", [api_server.health, api_server.list_models, api_server.chat_completions])

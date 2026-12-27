@@ -20,6 +20,25 @@ def _record(kind="started", **fields):
             "goal": "Check a regression", "worker_type": "reader", **fields}
 
 
+def test_static_history_uses_the_renamed_session_without_editing_the_original_worker_events(tmp_path, monkeypatch):
+    from agent.cli import sessions
+    from agent.ui import queries
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path)
+    monkeypatch.setenv("ASTRA_GUI_HISTORY_CACHE", str(tmp_path / "cache"))
+    store = SessionStore(tmp_path / "before.json")
+    store.save({"messages": [{"role": "user", "content": "Survey"}]})
+    store.append_subagent_event(_record("delegate_status", status="completed", session_id="before", result="found"))
+    original = store.subagent_path.read_bytes()
+    sessions.rename_session("before", "after")
+    renamed = SessionStore(tmp_path / "after.json")
+    for _ in range(2):
+        [report] = queries.history("after")["delegates"]
+        assert report["session_id"] == "after" and report["result"] == "found"
+    assert renamed.subagent_path.read_bytes() == original
+    assert not store.subagent_path.exists()
+
+
 def test_legacy_history_keeps_final_report_without_transcript_and_never_mutates(tmp_path, monkeypatch):
     store = SessionStore(tmp_path / "session-demo.json")
     _write(store,

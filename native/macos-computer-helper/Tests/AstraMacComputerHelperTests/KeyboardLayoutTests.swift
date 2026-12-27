@@ -25,6 +25,8 @@ import Testing
             #expect(layout.typing("A")?.1 == .maskShift)
             #expect(KeyboardLayout.shortcut("1", command: false, shift: false, read: { layout }) == nil)
             #expect(KeyboardLayout.shortcut("1", command: false, shift: true, read: { layout }) == 18)
+            #expect(menuNameForVirtualKey(18, command: false, shift: true, read: { layout }) == "1")
+            #expect(menuNameForVirtualKey(18, command: true, shift: true, read: { layout }) == "1")
         }
         if id == "DVORAK-QWERTYCMD" {
             #expect(layout.name(for: 6, command: false) == ";")
@@ -71,4 +73,32 @@ import Testing
     #expect(recorder.events.count == 2)
     try press("return")
     #expect(recorder.events.suffix(2) == [.virtualKeyDown(36, .maskCommand), .virtualKeyUp(36, .maskCommand)])
+}
+
+@Test func virtualMenuKeysRespectShiftAndTheCommandLayerForPunctuation() {
+    let item = AXUIElementCreateApplication(1_000_072)
+    func menu(_ code: Int, _ flags: Int, _ layout: KeyboardLayout?, character: String? = nil) -> MenuKeyEquivalent? {
+        MenuKeyEquivalent.observe(item, keyboardLayout: { layout }) { _, name in
+            switch name {
+            case "AXMenuItemCmdVirtualKey": return (.success, NSNumber(value: code))
+            case "AXMenuItemCmdModifiers": return (.success, NSNumber(value: flags))
+            case "AXMenuItemCmdChar": return (.success, character as CFString?)
+            default: return (.noValue, nil)
+            }
+        }
+    }
+    let french = KeyboardLayout(plain: [18: "&", 47: ";"], shifted: [18: "1", 47: "."])
+    #expect(menu(18, 1, french) == MenuKeyEquivalent(key: "1", modifiers: ["command", "shift"]))
+    #expect(menu(18, 9, french) == MenuKeyEquivalent(key: "1", modifiers: ["shift"]))
+    #expect(menu(47, 1, french) == MenuKeyEquivalent(key: ".", modifiers: ["command", "shift"]))
+    #expect(menu(18, 0, french)?.key != "1")
+    // An IME may expose a Latin command layer without an ASCII punctuation key in plain text.
+    let ime = KeyboardLayout(plain: [:], command: [43: ",", 47: "."])
+    #expect(menu(43, 0, ime) == MenuKeyEquivalent(key: ",", modifiers: ["command"]))
+    #expect(menu(47, 0, ime) == MenuKeyEquivalent(key: ".", modifiers: ["command"]))
+    #expect(menu(43, 8, ime) == nil)
+    #expect(menu(43, 0, nil) == nil)
+    #expect(menu(43, 0, ime, character: "，")?.key == "，")
+    #expect(menu(43, 0, KeyboardLayout(plain: [:], command: [43: ",", 44: ","])) == nil)
+    #expect(menu(18, 1, KeyboardLayout(plain: [19: "1"], shifted: [18: "1"])) == nil)
 }

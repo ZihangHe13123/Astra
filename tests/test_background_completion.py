@@ -72,6 +72,23 @@ def test_a_run_whose_end_a_tool_result_showed_is_not_delivered(tmp_path):
     asyncio.run(scenario())
 
 
+def test_starting_new_work_cannot_prune_an_undelivered_result_from_a_parked_session(tmp_path):
+    async def scenario():
+        manager = ProcessManager(artifact_dir=tmp_path / "processes", max_processes=1)
+        completions = BackgroundCompletions(manager)
+        original = await run(manager, "owner-only")
+        completions.watch(original.process_id, "parked")
+        assert completions.holds_session("parked")
+        await run(manager, "next")
+        assert completions.holds_session("parked") and original.output_path.exists()
+        [(notice, _)] = completions.drain("parked")
+        assert "owner-only" in notice and not completions.holds_session("parked")
+        await run(manager, "last")
+        assert not original.output_path.exists()
+
+    asyncio.run(scenario())
+
+
 def test_long_output_keeps_its_end_and_points_to_the_full_log(tmp_path):
     async def scenario():
         manager = ProcessManager(artifact_dir=tmp_path / "processes")

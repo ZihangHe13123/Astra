@@ -10,6 +10,11 @@ struct MenuKeyEquivalent: Equatable {
 
     static func observe(_ item: AXUIElement,
                         read: (AXUIElement, String) -> (AXError, CFTypeRef?) = observationAXAttribute) -> Self? {
+        observe(item, keyboardLayout: KeyboardLayout.current, read: read)
+    }
+
+    static func observe(_ item: AXUIElement, keyboardLayout: KeyboardLayout.Reader,
+                        read: (AXUIElement, String) -> (AXError, CFTypeRef?)) -> Self? {
         func value(_ attribute: String) -> CFTypeRef? {
             let (status, result) = read(item, attribute)
             return status == .success ? result : nil
@@ -26,7 +31,7 @@ struct MenuKeyEquivalent: Equatable {
         guard let raw = (value("AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
               raw >= 0, raw & ~15 == 0 else { return nil }
         if key == nil, let v = value("AXMenuItemCmdVirtualKey") as? NSNumber, v.intValue > 0 {
-            key = menuNameForVirtualKey(v.intValue, command: raw & 8 == 0)
+            key = menuNameForVirtualKey(v.intValue, command: raw & 8 == 0, shift: raw & 1 != 0, read: keyboardLayout)
         }
         guard let key else { return nil }
         var modifiers: [String] = []

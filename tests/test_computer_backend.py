@@ -5758,6 +5758,46 @@ def test_malformed_action_response_preserves_only_independently_validated_succes
     }
 
 
+@pytest.mark.parametrize("dispatched", [0, 1])
+def test_foreground_text_composition_preserves_the_dispatch_boundary(dispatched):
+    from agent.runtime.tools.computer import _action_failure
+
+    code = ComputerErrorCode.UNKNOWN_OUTCOME if dispatched else ComputerErrorCode.TEXT_COMPOSITION_ACTIVE
+    diagnostics = {
+        "stage": "before_key_down", "cause": "text_composition_active",
+        "input_may_have_started": bool(dispatched), "cleanup_failed": False,
+        "dispatched_characters": dispatched, "uncertain_characters": 0,
+    }
+    outcome = {"index": 0, "ok": False, "error_code": code.value, "input_diagnostics": diagnostics}
+    transport = StaticTransport(ComputerResponse("unused", ok=True))
+
+    async def request(frame):
+        transport.requests.append(frame)
+        return ComputerResponse(
+            frame.request_id, ok=False, error=ComputerError(code, "private native detail"),
+            result={"outcomes": [outcome], "last_acknowledged_action": -1},
+        )
+
+    transport.request = request
+    actions = [ComputerAction(type="type", element_ref="field", text="甲乙")]
+    result = run(MacComputerBackend(transport).act(
+        ComputerTarget("app", "win"), "snapshot", actions, plan_ref="plan",
+        interaction_mode=ComputerInteractionMode.FOREGROUND_TAKEOVER, takeover_ref="takeover",
+    ))
+    assert len(transport.requests) == 1
+    assert result.error.code is code
+    failure = _action_failure(result.error, result.result, actions)
+    assert not failure.retryable and failure.code == code.value
+    assert "commit or cancel" in failure.message and "private native detail" not in failure.message
+    assert failure.details["last_acknowledged_action"] == -1
+    [item] = failure.details["outcomes"]
+    assert item["input_diagnostics"] == diagnostics
+    assert item["text_dispatch"]["dispatched_tail"] == "甲乙"[:dispatched]
+    assert item["text_dispatch"]["undispatched_head"] == "甲乙"[dispatched:]
+    if dispatched:
+        assert "Do not repeat" in failure.recovery_hint
+
+
 @pytest.mark.parametrize("diagnostics", [None, {
     "stage": "before_key_up", "cause": "stale_snapshot",
     "input_may_have_started": True, "cleanup_failed": False,

@@ -91,6 +91,18 @@ models:
         [notice] = [e for e in seen if e["type"] == "attachment_notice"]
         assert "1,024" in notice["message"] and str(second) not in notice["message"]
 
+        if surface == "tui":
+            # A space inside an absolute filename must not authorize either
+            # shorter name even when both happen to exist in this workspace.
+            copy = work / "first.png copy.png"
+            Image.new("RGB", (1, 1), "yellow").save(copy)
+            Image.new("RGB", (1, 1), "red").save(work / "first.png")
+            Image.new("RGB", (1, 1), "green").save(work / "copy.png")
+            drop = {"type": "message", "text": f" {copy} {first} "}
+            check(drop, [copy.read_bytes(), first.read_bytes()])
+            copy.unlink()
+            check(drop, [])
+
         # /image uses a separate GUI frame. On either surface an oversized
         # explicit image still carries the command, even with no typed prompt.
         before = len(seen)

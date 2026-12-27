@@ -238,6 +238,36 @@ def test_onebot_server_accepts_a_real_reverse_websocket():
     asyncio.run(scenario())
 
 
+def test_a_cancelled_request_leaves_the_same_qq_inbox_ready_for_the_next_message(tmp_path):
+    class Agent:
+        context = AgentContext()
+        llm = None
+
+        async def reply_stream(self, msg):
+            if msg.get_text() == "first":
+                yield {"type": "chunk", "content": "partial"}
+                yield {"type": "error", "code": "cancelled", "cancelled": True}
+            else:
+                yield {"type": "chunk", "content": "next answer"}
+
+    async def scenario():
+        router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path)
+        adapter = OneBotAdapter(OneBotConfig(host="127.0.0.1", port=0, allow_users=("10001",)), router.handle)
+        await adapter.start()
+        try:
+            async with connect(f"ws://127.0.0.1:{adapter._server.sockets[0].getsockname()[1]}") as bridge:
+                for text in ("first", "second"):
+                    await bridge.send(json.dumps({"post_type": "message", "message_type": "private", "self_id": 42,
+                                                  "user_id": 10001, "message": text}))
+                notice = json.loads(await asyncio.wait_for(bridge.recv(), timeout=3))["params"]["message"]
+                reply = json.loads(await asyncio.wait_for(bridge.recv(), timeout=3))["params"]["message"]
+                assert "还没处理完" in notice and "partial" not in notice and reply == "next answer"
+        finally:
+            await adapter.stop()
+
+    asyncio.run(scenario())
+
+
 def test_onebot_sends_reply_phases_before_handler_finishes():
     async def scenario():
         release_second_phase = asyncio.Event()

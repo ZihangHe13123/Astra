@@ -177,6 +177,8 @@ def test_external_side_effect_targets_are_high_impact(label):
     ("Upload", "上傳"), ("Delete", "刪除"), ("Copy", "複製"), ("Replace", "取代"),
     ("Remove", "移除"), ("Execute", "執行"), ("Submit", "送出"), ("Move", "移動"),
     ("Send", "傳送"), ("Run", "運行"), ("Install", "安裝"), ("Rename", "重新命名"),
+    ("Save", "存檔"), ("Save As", "另存新檔…"), ("Export", "導出 PDF"), ("Upload", "上載"),
+    ("Share", "共用"), ("Move to Trash", "移到廢紙簍"), ("Move", "搬移"),
 ])
 @pytest.mark.parametrize("field", ["title", "label"])
 def test_localized_action_controls_have_identical_one_time_approval(english, chinese, field):
@@ -190,10 +192,11 @@ def test_localized_action_controls_have_identical_one_time_approval(english, chi
         assert build_computer_approval(decision)["choices"] == ["once", "deny"]
 
 
-def test_search_window_title_does_not_make_next_a_replace_action():
+@pytest.mark.parametrize("title", ["查找和替换", "尋找與取代", "另存新檔", "搬移檔案"])
+def test_window_title_does_not_make_next_a_localized_action(title):
     from agent.runtime.computer_policy import classify_computer_batch
 
-    state = context("com.kingsoft.wpsoffice.mac", title="查找和替换",
+    state = context("com.kingsoft.wpsoffice.mac", title=title,
                     elements={"next": {"role": "AXButton", "title": "下一处"}})
     decision = classify_computer_batch(state, [{"type": "click", "element_ref": "next"}])
     assert decision.risk.value == "ordinary"

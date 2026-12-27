@@ -46,6 +46,48 @@ def test_local_execution_receipt_survives_registry(tool, args, code, tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Host Bash and POSIX directory rename")
+@pytest.mark.parametrize("mode", ["direct", "supervised", "background"])
+@pytest.mark.parametrize("code", [0, 7])
+def test_a_missing_process_directory_does_not_rewrite_the_command_result(tmp_path, mode, code):
+    async def run():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(timeout=10, workdir=str(tmp_path))
+        manager = register_code_tools(registry, sandbox)
+        # Move the synthetic logs aside after launch. Neither the command nor
+        # this test runs a destructive cleanup.
+        marker = tmp_path / "executions"
+        task = asyncio.create_task(registry.execute("execute_shell", {
+            "command": f"echo run >> executions && sleep 1 && echo original-result && exit {code}",
+            "foreground_yield_ms": 0 if mode == "direct" else 10000,
+            "background": mode == "background",
+        }))
+        try:
+            async with asyncio.timeout(8):
+                while not marker.exists():
+                    if task.done() and (await task).get("error"):
+                        pytest.fail(str(await task))
+                    await asyncio.sleep(0.01)
+            (tmp_path / ".astra").rename(tmp_path / "saved-logs")
+            result = await asyncio.wait_for(task, timeout=10)
+            if mode == "background":
+                pid = result["execution"]["process_id"]
+                result = await registry.execute("process_poll", {"process_id": pid, "wait_ms": 10000})
+                proc = manager.get(pid)
+                assert manager.status(proc) == ("completed" if code == 0 else "failed")
+                assert "original-result" in proc.result["output"]
+            else:
+                assert "original-result" in result["output"] + result["error"]
+            assert result["execution"]["status"] == "completed"
+            assert result["execution"]["exit_code"] == code
+            assert marker.read_text().splitlines() == ["run"]
+            follow = await registry.execute("execute_shell", {"command": "echo next", "foreground_yield_ms": 0})
+            assert not follow["error"] and "next" in follow["output"]
+        finally:
+            await sandbox.close()
+    asyncio.run(run())
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Host Bash")
 @pytest.mark.parametrize("background", [False, True])
 def test_disabled_pipefail_reports_unverified_producer_without_changing_the_shell(tmp_path, background):

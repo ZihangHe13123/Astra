@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .bounded_artifacts import positive_int_env
+from .path_glob import match_segments
 from .project_trust import ProjectTrust
 
 _EXCLUDED = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
@@ -60,6 +61,17 @@ class PathRule:
     path: Path
     patterns: tuple[str, ...]
     body: str
+
+    def matches(self, path: str) -> bool:
+        for pattern in self.patterns:
+            # Existing project rules (e.g. *.py) match across separators.
+            if fnmatch.fnmatchcase(path, pattern):
+                return True
+            if "**" in pattern:
+                segments = pattern.split("/")
+                if "**" in segments and match_segments(path.split("/"), segments, case_sensitive=True):
+                    return True
+        return False
 
 
 class ProjectInstructions:
@@ -395,7 +407,7 @@ class ProjectInstructions:
         for rule in self.rules:
             if rule.path in seen:
                 continue
-            if any(fnmatch.fnmatchcase(path, pattern) for path in normalized for pattern in rule.patterns):
+            if any(rule.matches(path) for path in normalized):
                 seen.add(rule.path)
                 blocks.append(f"## Path-scoped project rule: {rule.path}\n{rule.body}")
         return "\n\n".join(blocks)

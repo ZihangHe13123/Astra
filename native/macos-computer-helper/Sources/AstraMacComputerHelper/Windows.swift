@@ -2813,8 +2813,9 @@ final class SystemWindowObserver: WindowObserving {
             let title = accessibilityWindowName(element)
             let role = AXNodeReader.stringAttribute(element, kAXRoleAttribute)
             let subrole = AXNodeReader.stringAttribute(element, kAXSubroleAttribute)
+            let nativeID = observedAXWindowID(element)
             let windowID = matchingScreenWindow(pid: target.pid, bounds: bounds, title: title,
-                windowID: observedAXWindowID(element), windows: screenWindows)?.windowID
+                windowID: nativeID, windows: screenWindows)?.windowID
             if windowID == nil {
                 let sameBounds = content.windows.filter {
                     $0.owningApplication?.processID == target.pid &&
@@ -2826,6 +2827,8 @@ final class SystemWindowObserver: WindowObserving {
                 $0.pid == target.pid && $0.windowID == windowID
             }
             let visual = visualMatches.count == 1 ? visualMatches[0] : nil
+            let mayBeMinimized = windowID == nil && nativeID != current.windowID &&
+                !visibleWindows.contains { $0.pid == target.pid && $0.windowID == nativeID }
             return TargetAXWindowRecord(
                 windowID: windowID,
                 bounds: bounds,
@@ -2837,7 +2840,8 @@ final class SystemWindowObserver: WindowObserving {
                 layer: visual?.layer,
                 alpha: visual?.alpha,
                 isModal: AXNodeReader.boolAttribute(element, kAXModalAttribute),
-                isSharingIndicator: windowSharingIndicator(element, bounds: bounds)
+                isSharingIndicator: windowSharingIndicator(element, bounds: bounds),
+                minimized: mayBeMinimized ? observationAXAttribute(element, kAXMinimizedAttribute) : nil
             )
         }
         guard let axWindows = mapped else {
@@ -2851,9 +2855,10 @@ final class SystemWindowObserver: WindowObserving {
             )
         }
         var containedBlocker: ContainedBlockingElement?
+        var incompleteTable = false
         let axOverlay: ContainedAXOverlayScan = selectedAXWindows.count == 1
             ? selectedAXWindows[0].element.map { root in
-                containedAXOverlay(in: root, targetBounds: current.frame) { element, bounds in
+                containedAXOverlay(in: root, targetBounds: current.frame, tableIncomplete: { incompleteTable = true }) { element, bounds in
                     guard observedAXPID(element) == target.pid else { return }
                     let description = BlockingOverlayWindow(windowID: observedAXWindowID(element), bounds: bounds,
                         layer: nil, title: accessibilityWindowName(element).value,
@@ -2919,7 +2924,8 @@ final class SystemWindowObserver: WindowObserving {
                     isModal: matches[0].isModal, source: "accessibility"))
             }
         }
-        let overlayMayBeTransient = overlaysMayBeTransient(visibleOffenders, axOverlay: axOverlay) {
+        // Do not repeat a bounded table scan for the entire transient-popup wait.
+        let overlayMayBeTransient = !incompleteTable && overlaysMayBeTransient(visibleOffenders, axOverlay: axOverlay) {
             self.recentSuggestionPopups.contains($0, at: observedAt)
         }
         if containsAXOverlay || containsVisibleOverlay {
@@ -4472,19 +4478,20 @@ final class SystemWindowObserver: WindowObserving {
         return matches.count == 1 ? matches[0] : nil
     }
 
-    private func containedAXOverlay(in root: AXUIElement, targetBounds: CGRect,
+    private func containedAXOverlay(in root: AXUIElement, targetBounds: CGRect, tableIncomplete: () -> Void,
         found: (AXUIElement, CGRect?) -> Void = { _, _ in }) -> ContainedAXOverlayScan {
         containedAXOverlayScan(
             root: root,
             targetBounds: targetBounds,
             children: completeAXChildren,
             attributes: { candidate in
-                AXOverlayAttributes(
-                    role: AXNodeReader.stringAttribute(candidate, kAXRoleAttribute),
-                    subrole: AXNodeReader.stringAttribute(candidate, kAXSubroleAttribute),
-                    bounds: AXNodeReader.frameAttribute(candidate)
-                )
-            }, found: found
+                let role = AXNodeReader.stringAttribute(candidate, kAXRoleAttribute)
+                let subrole = AXNodeReader.stringAttribute(candidate, kAXSubroleAttribute)
+                // Ordinary rows need no position or size reads.
+                let needsBounds = role.value != kAXRowRole || subrole.value == "AXDialog"
+                return AXOverlayAttributes(role: role, subrole: subrole,
+                    bounds: needsBounds ? AXNodeReader.frameAttribute(candidate) : nil)
+            }, tableIncomplete: tableIncomplete, found: found
         )
     }
 
@@ -4878,6 +4885,11 @@ struct AXOverlayAttributes {
     let role: BoundedAXStringResult
     let subrole: BoundedAXStringResult
     let bounds: CGRect?
+
+    var isOverlay: Bool {
+        role.value == kAXSheetRole || role.value == kAXWindowRole ||
+            (subrole.status == .complete && subrole.value == "AXDialog")
+    }
 }
 
 func completeAXElementCount(
@@ -4998,11 +5010,14 @@ func containedAXOverlayScan(
     targetBounds: CGRect,
     children: (AXUIElement, Int) -> [AXUIElement]?,
     attributes: (AXUIElement) -> AXOverlayAttributes?,
+    tableIncomplete: () -> Void = {},
     found: (AXUIElement, CGRect?) -> Void = { _, _ in }
 ) -> ContainedAXOverlayScan {
     var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
     var visited: [AXUIElement] = []
     var remaining = 128
+    var remainingTableRows = 512
+    var tableBudget: AXObservationBudget?
     let maximumDepth = maximumContainedOverlayDepth
 
     while !queue.isEmpty {
@@ -5033,6 +5048,7 @@ func containedAXOverlayScan(
             remaining -= 1
         }
 
+        var rowContainer = false
         if !isRoot {
             guard let values = attributes(candidate),
                   values.role.status == .complete,
@@ -5047,10 +5063,9 @@ func containedAXOverlayScan(
             // role-level window evidence (AXSheet/AXWindow) is what detects
             // actual overlays, and AXDialog is trusted only when subrole is
             // complete.
-            let isOverlay = values.role.value == "AXSheet" ||
-                values.role.value == kAXWindowRole as String ||
-                (values.subrole.status == .complete && values.subrole.value == "AXDialog")
-            if isOverlay {
+            rowContainer = depth == maximumShallowOverlayDepth && values.subrole.status == .complete &&
+                (values.role.value == kAXTableRole || values.role.value == kAXOutlineRole)
+            if values.isOverlay {
                 guard let bounds = values.bounds else {
                     overlayDiagnostic("overlay role \(values.role.value ?? "?") has unreadable bounds")
                     found(candidate, nil)
@@ -5074,7 +5089,9 @@ func containedAXOverlayScan(
         // window uncertain. This keeps Chromium-sized trees (thousands of
         // nodes) verifiable while the shallow window layer is fully checked.
         guard depth < maximumDepth else { continue }
-        guard let descendants = children(candidate, remaining) else {
+        let limit = rowContainer ? max(remaining, remainingTableRows) : remaining
+        guard let descendants = children(candidate, limit) else {
+            if rowContainer { tableIncomplete() }
             if depth <= maximumShallowOverlayDepth {
                 overlayDiagnostic("shallow children read failed (depth=\(depth)) — window stays uncertain")
                 return .uncertain
@@ -5084,6 +5101,32 @@ func containedAXOverlayScan(
             // (Finder columns, editors) cannot hide one: skipping the branch
             // keeps live windows bindable without weakening shallow checks.
             overlayDiagnostic("deep children read failed (depth=\(depth), remaining=\(remaining)) — branch skipped")
+            continue
+        }
+        if rowContainer, descendants.count > remaining {
+            // Keep the shallow queue intact. Check every direct child of a
+            // large table under a separate bounded allowance before skipping
+            // cell content. Never infer that an incomplete read means rows.
+            guard descendants.count <= remainingTableRows else { tableIncomplete(); return .uncertain }
+            remainingTableRows -= descendants.count
+            let budget = tableBudget ?? AXObservationBudget.current?.contentProjectionBudget(
+                maximumDuration: 0.75, reservingDuration: 0
+            ) ?? AXObservationBudget(duration: 0.75)
+            tableBudget = budget
+            let restore = budget.install()
+            defer { restore() }
+            for row in descendants {
+                guard budget.available, let item = attributes(row), budget.available, item.role.status == .complete
+                else { tableIncomplete(); return .uncertain }
+                if item.isOverlay {
+                    found(row, item.bounds)
+                    return .overlay
+                }
+                guard item.role.value == kAXRowRole, item.subrole.status == .complete else {
+                    tableIncomplete()
+                    return .uncertain
+                }
+            }
             continue
         }
         queue.append(contentsOf: descendants.map { ($0, depth + 1) })

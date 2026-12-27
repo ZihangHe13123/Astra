@@ -98,6 +98,7 @@ from agent.runtime.tracing import configure_tracing
 from agent.runtime.startup_profiler import StartupProfiler
 from agent.runtime.maintenance import RuntimeMaintenance, format_maintenance_report
 from agent.runtime.task_store import (
+    TaskSessionMismatch,
     TaskStore,
 )
 from agent.runtime.approval_inbox import (
@@ -1802,6 +1803,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     agent.background_notices = lambda session: (
         [] if bar_mode.active or minimal_mode.active or local_mode.active else completions.drain(session)
     )
+    process_manager.reporting_session = lambda: (
+        "" if active_channel.get() or bar_mode.active or minimal_mode.active or local_mode.active
+        else agent.context.session_scope
+    )
     agent_holder["agent"] = agent
     agent._computer_runtime = computer_runtime
     agent._sandbox = sandbox
@@ -2232,7 +2237,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         if version and not task_id:
             raise ValueError("Invalid delivery reference.")
         # Some clients fill every optional boolean with false. Only new Codex work can ask for read-only access.
-        if read_only is not None and (not isinstance(read_only, bool) or task_id or (read_only and agent != "codex")):
+        if read_only is not None and (not isinstance(read_only, bool) or (read_only and (task_id or agent != "codex"))):
             raise ValueError("read_only is only for a new Codex task. Follow-ups keep the original access.")
         if agent and (not workspace or to or task_id):
             raise ValueError("agent starts new work in a project: give workspace with it, and neither to nor task_id. To go on "
@@ -3175,11 +3180,14 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             results = [result for result in results if result["name"] not in BAR_SCENE_TOOL_NAMES or result["error"]]
         delegates = {}
         session_id = Path(context.session_path).stem if context.session_path else ""
-        if context.session_path:
+        if context.session_path and history_mode == "work":
             from agent.ui.delegates import delegate_history
-            restored_delegates = await durable_io(delegate_history, SessionStore(context.session_path))
+            store = SessionStore(context.session_path, branch_id=context.branch_id)
+            restored_delegates = await durable_io(delegate_history, store)
             delegates = {item["process_id"]: item for item in restored_delegates}
-            delegates.update({pid: item for pid, item in delegate_statuses.items() if item.get("session_id") == context.session_scope})
+            delegates.update({pid: item for pid, item in delegate_statuses.items()
+                              if item.get("session_id") == context.session_scope
+                              and (pid in delegates or item.get("status") in {"queued", "running", "idle"})})
         result_ids = [row["id"][9:] for row in hist if row["id"].startswith("followup:")]
         if result_ids:
             from agent.runtime.jobs.personal import restored
@@ -3655,9 +3663,14 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 and all(block.type == "text" for block in msg.content)):
             from agent.runtime.task_resume import budget_resume_candidate, resume_prompt
             session_id = _window().context.session_scope
-            candidate = await durable_io(budget_resume_candidate, task_store, session_id, input_text)
+            path = _window().context.session_path
+            candidate = await durable_io(budget_resume_candidate, task_store, session_id, input_text, session_path=path)
             if candidate is not None:
-                resume_task = await durable_io(task_store.prepare_resume, candidate["id"])
+                # The task may have moved between finding it and claiming it.
+                with suppress(TaskSessionMismatch):
+                    resume_task = await durable_io(task_store.prepare_resume, candidate["id"],
+                                                   session_id=session_id, session_path=path)
+            if resume_task is not None:
                 msg = Msg(sender="user", role="user",
                           content=build_user_message_content(resume_prompt(resume_task)),
                           metadata=dict(msg.metadata))
@@ -4091,6 +4104,15 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         if processes or delegates or any(item.get("status") in {"queued", "running", "idle"}
                                         for item in delegate_statuses.values()):
             raise ValueError("Stop active processes and teammates before changing reply versions.")
+        # A finished run may still owe its report to this exact branch. Switching
+        # heads or rewinding the parent must not strand it on an inactive version.
+        if not (bar_mode.active or minimal_mode.active or local_mode.active):
+            context = _window().context
+            mailbox = delegate_mailbox.store
+            if (_has_background_work(context.session_scope)
+                    or (mailbox is not None and await durable_io(
+                        mailbox.has_pending_report, context.session_scope, context.session_path))):
+                raise ValueError("Ask for the pending background results before changing reply versions.")
         if peer_link is not None:
             async with peer_lock:
                 await _peer_sync_locked()
@@ -5081,7 +5103,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             else:
                 try:
                     previous = await durable_io(task_store.last_started_task_id, current_session)
-                    resumed = await durable_io(task_store.prepare_resume, task_id)
+                    resumed = await durable_io(task_store.prepare_resume, task_id, session_id=current_session,
+                                               session_path=_window().context.session_path)
                     # An explicit switch to another stored run must not import
                     # the previous task's checklist. Ordinary user turns may
                     # continue work under new run IDs and do not pass here.
@@ -5319,6 +5342,12 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     or any(item.get("session_id") == scope and item.get("status") in {"queued", "running", "idle"}
                            for item in delegate_statuses.values()))
 
+    def _park_background_work(candidate: AgentContext) -> None:
+        scope = agent.context.session_scope
+        if scope != candidate.session_scope and _has_background_work(scope):
+            original = agent.context.session_path
+            background_sessions[scope] = (original, claim_session(original))
+
     def _require_session_change_safe(path: Path) -> None:
         # claim_session is deliberately reentrant in this process. Check the owner
         # here as well as keeping other backends out with the kernel lease.
@@ -5388,7 +5417,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     _require_session_change_safe(new_path)
                     rename_lease = claim_session(new_path)
                     try:
-                        rename_session(old_name, new_name)
+                        notice = rename_session(old_name, new_name)
+                        delegate_mailbox.rebind_session(old_path.stem, new_path.stem)
                         if rename_current:
                             window_context.follow_session_rename(str(new_path))
                     finally:
@@ -5397,17 +5427,19 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     _send_session_list()
                     _send_working_memory()
                     _send({"type": "tool_result", "name": "session",
-                           "output": f"Renamed session '{old_name}' to '{new_name}'", "error": "", "code": ""})
+                           "output": f"Renamed session '{old_name}' to '{new_name}'\n{notice}".rstrip(), "error": "", "code": ""})
                 elif len(parts) >= 3 and parts[1] == "delete":
                     name = parts[2]
                     if same_saved_session(current, session_path(name)):
                         raise SessionNameError("Switch to another session before deleting the active session.")
-                    _require_session_change_safe(writable_session_path(name))
-                    delete_session(name)
+                    old_path = writable_session_path(name)
+                    _require_session_change_safe(old_path)
+                    notice = delete_session(name)
+                    delegate_mailbox.rebind_session(old_path.stem, "")
                     _send_session_list()
                     _send_working_memory()
                     _send({"type": "tool_result", "name": "session",
-                           "output": f"Deleted session '{name}'", "error": "", "code": ""})
+                           "output": f"Deleted session '{name}'\n{notice}".rstrip(), "error": "", "code": ""})
                 else:
                     name = parts[1]
                     target = writable_session_path(name)
@@ -5437,10 +5469,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         except SessionWriteConflict as exc:
             conflict_notice = str(exc)
         candidate = agent.context.stage_session(str(target))
-        scope = agent.context.session_scope
-        if scope != candidate.session_scope and _has_background_work(scope):
-            original = agent.context.session_path
-            background_sessions[scope] = (original, claim_session(original))
+        _park_background_work(candidate)
+        # Both switches of a round trip may complete between scheduler ticks.
+        if (candidate.session_scope != agent.context.session_scope
+                and wakeups.status()["state"] in {"scheduled", "running"}):
+            _wakeup_event(wakeups.cancel("session_changed"), "Session wakeup stopped: session_changed.")
         agent.end_session("session_switch")
         agent.reset_conversation()
         agent.context.adopt_session(candidate)
@@ -5653,7 +5686,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             _wakeup_event(wakeups.cancel("session_reset"), "Session wakeup stopped because the conversation was reset.")
             await _stop_wakeup_turn()
         latest_user_request = ""
-        completions.forget(agent.context.session_scope)
+        # Reset starts a fresh saved conversation. The old one can still be reopened.
+        _park_background_work(candidate)
         current_memory_session = agent.context.session_scope
         memory_store.clear_working(current_memory_session)
         agent.end_session("reset")

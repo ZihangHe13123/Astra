@@ -3575,3 +3575,63 @@ final class BundleTestArtifactSyscalls: ArtifactSyscalls {
     let restored = try #require(try rows(observer.apps()).first)
     #expect(restored["window_identity_ref"] as? String == initial && restored["bindable"] as? Bool == true)
 }
+
+@Test func largeTableRowsDoNotHideSheetsOrTurnReadFailuresIntoClearWindows() {
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+    let root = AXUIElementCreateApplication(1_100_001)
+    let scroll = AXUIElementCreateApplication(1_100_002)
+    let table = AXUIElementCreateApplication(1_100_003)
+    let sheet = AXUIElementCreateApplication(1_100_004)
+    var visitedRows = 0
+    var incomplete = false
+    var now: TimeInterval = 0
+    let restoreBudget = AXObservationBudget(duration: 5, clock: { now }).install()
+    defer { restoreBudget() }
+    func scan(_ count: Int, tableRole: String = "AXTable", problem: String = "") -> ContainedAXOverlayScan {
+        visitedRows = 0
+        incomplete = false
+        let last = AXUIElementCreateApplication(1_100_010 + pid_t(count - 1))
+        return containedAXOverlayScan(root: root, targetBounds: bounds, children: { node, limit in
+            if CFEqual(node, root) { return problem == "direct" ? [table] : [scroll] }
+            if CFEqual(node, scroll) { return problem == "adjacent" ? [table, sheet] : [table] }
+            guard CFEqual(node, table) else { return [] }
+            let status: AXError = problem == "read" ? .cannotComplete : .success
+            guard completeAXElementCount(error: status, available: count, maximum: limit) != nil else { return nil }
+            return (0..<count).map { AXUIElementCreateApplication(1_100_010 + pid_t($0)) }
+        }, attributes: { node in
+            var role = "AXRow"
+            var subrole: String?
+            if CFEqual(node, scroll) { role = "AXScrollArea" }
+            else if CFEqual(node, table) { role = tableRole }
+            else if CFEqual(node, sheet) { role = "AXSheet" }
+            else {
+                visitedRows += 1
+                if problem == "timeout" { now += 1 }
+                if CFEqual(node, last) {
+                    if problem == "row-read" { return nil }
+                    if problem == "sheet" { role = "AXSheet" }
+                    if problem == "dialog" { subrole = "AXDialog" }
+                    if problem == "unknown-child" { role = "AXGroup" }
+                }
+            }
+            return AXOverlayAttributes(role: .init(value: role, status: .complete),
+                subrole: .init(value: subrole, status: .complete), bounds: bounds.insetBy(dx: 25, dy: 25))
+        }, tableIncomplete: { incomplete = true })
+    }
+    for size in [118, 126, 127, 130, 256] {
+        let result = scan(size)
+        #expect(result == .clear)
+        #expect(!overlaysMayBeTransient([], axOverlay: result, recentlyProvenSuggestionPopup: { _ in false }))
+        #expect(visitedRows == size && !incomplete)
+    }
+    #expect(scan(130, tableRole: "AXOutline") == .clear)
+    #expect(scan(130, tableRole: "AXGroup") == .uncertain)
+    for problem in ["adjacent", "sheet", "dialog"] { #expect(scan(130, problem: problem) == .overlay) }
+    for problem in ["read", "row-read", "unknown-child", "direct"] {
+        #expect(scan(130, problem: problem) == .uncertain)
+    }
+    #expect(scan(20_000) == .uncertain)
+    #expect(visitedRows == 0 && incomplete)
+    #expect(scan(130, problem: "timeout") == .uncertain)
+    #expect(visitedRows == 1 && incomplete)
+}

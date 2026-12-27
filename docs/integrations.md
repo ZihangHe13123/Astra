@@ -529,11 +529,18 @@ address. A failed refresh returns
 clearly labelled cached results when available; offline access to a missing
 cache fails without creating a database.
 
+If a message cached before an upgrade still shows garbled text, use `read --refetch`
+with the mailbox, folder, UID and UIDVALIDITY from the original result. It requests
+only that message, keeps read flags and downloaded attachments intact, and leaves
+the cached copy in place if retrieval fails or the mailbox generation has changed.
+This option requires an online connection.
+
 ```powershell
 .\scripts\checkmail.bat
 .\scripts\checkmail.bat sync --json
 .\scripts\checkmail.bat search "invoice" --from billing@example.com --window 200 --json
 .\scripts\checkmail.bat read 352 --folder INBOX --json
+.\scripts\checkmail.bat --account main read 352 --folder INBOX --uidvalidity 77 --refetch --json
 .\scripts\checkmail.bat recent --offline --recent 10 --json
 ```
 
@@ -549,6 +556,7 @@ mail server for attachment data.
 ./scripts/checkmail.sh sync --json
 ./scripts/checkmail.sh search "invoice" --from billing@example.com --window 200 --json
 ./scripts/checkmail.sh read 352 --folder INBOX --json
+./scripts/checkmail.sh --account main read 352 --folder INBOX --uidvalidity 77 --refetch --json
 ./scripts/checkmail.sh recent --offline --recent 10 --json
 ./scripts/checkmail.sh attachment --folder INBOX --uidvalidity 77 --uid 352 --part 2 --json
 ```

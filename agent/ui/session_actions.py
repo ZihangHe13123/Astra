@@ -96,7 +96,7 @@ def act(request: object) -> dict:
         media = store.appshot_media
         staged_media = AppshotMediaStore(path.with_name(token + ".json"))
         with ExitStack() as restore, ExitStack() as remove_media:
-            with session_records(path, mode=mode, branch_scopes=branch_scopes):
+            with session_records(path, mode=mode, branch_scopes=branch_scopes) as notices:
                 discard_history_index(store, related_paths=related_paths)
                 for related in related_paths:
                     try:
@@ -133,7 +133,7 @@ def act(request: object) -> dict:
             raise OSError(f"会话已删除，文件清理未完成。请核对 {path.parent} 下的 {token}*") from exc
     finally:
         del lease
-    return {**result, "deleted": True}
+    return {**result, "deleted": True, **({"notice": " ".join(notices)} if notices else {})}
 
 
 def main() -> None:

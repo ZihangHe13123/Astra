@@ -407,16 +407,16 @@ def export_session_markdown(name: str) -> Path:
     return store.export_markdown(name, out)
 
 
-def rename_session(old_name: str, new_name: str) -> None:
+def rename_session(old_name: str, new_name: str) -> str:
     from agent.ui.session_ownership import claim_session
     leases = [claim_session(path) for path in sorted((writable_session_path(old_name), writable_session_path(new_name)))]
     try:
-        _rename_session(old_name, new_name)
+        return _rename_session(old_name, new_name)
     finally:
         leases.clear()
 
 
-def _rename_session(old_name: str, new_name: str) -> None:
+def _rename_session(old_name: str, new_name: str) -> str:
     from agent.runtime.conversation_branches import ConversationBranches
 
     old_store = SessionStore(stored_session_path(session_path(old_name)))
@@ -444,7 +444,7 @@ def _rename_session(old_name: str, new_name: str) -> None:
         if destination.exists() or destination.is_symlink():
             raise FileExistsError(f"Session destination already exists: {destination.name}")
     with ExitStack() as undo:
-        with session_records(old_store.logical_path, destination=new_store.logical_path):
+        with session_records(old_store.logical_path, destination=new_store.logical_path) as notices:
             had_media = old_store.appshot_media.path.exists()
             old_store.appshot_media.rename_to(new_store.appshot_media)
             if had_media:
@@ -468,20 +468,21 @@ def _rename_session(old_name: str, new_name: str) -> None:
         discard_history_index(old_store, related_paths=old_paths)
     except Exception:
         logging.getLogger(__name__).warning("Session renamed; old display cache cleanup failed", exc_info=True)
+    return " ".join(notices)
 
 
-def delete_session(name: str) -> None:
+def delete_session(name: str) -> str:
     from agent.ui.session_ownership import claim_session
     lease = claim_session(session_path(name))
     try:
-        _delete_session(name)
+        return _delete_session(name)
     finally:
         del lease
 
 
-def _delete_session(name: str) -> None:
+def _delete_session(name: str) -> str:
     # Reuse the branch inventory, media checks, projection disposal and scoped
     # working-state transaction. The session lease is reentrant in this process.
     from agent.ui.session_actions import act
 
-    act({"action": "delete", "name": name, "mode": "work"})
+    return act({"action": "delete", "name": name, "mode": "work"}).get("notice", "")

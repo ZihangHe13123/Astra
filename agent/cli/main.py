@@ -448,8 +448,10 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                     return
                 if same_saved_session(agent.context.session_path, session_path(target)):
                     raise SessionNameError("Switch to another session before deleting the active session.")
-                delete_session(target)
+                notice = delete_session(target)
                 print(f"  \033[90mSession '{target}' deleted.\033[0m\n")
+                if notice:
+                    print(notice)
 
             elif arg == "rename":
                 old_name = parts[2] if len(parts) > 2 else ""
@@ -461,12 +463,14 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                 new_path = writable_session_path(new_name)
                 rename_lease = claim_session(new_path)
                 try:
-                    rename_session(old_name, new_name)
+                    notice = rename_session(old_name, new_name)
                     if rename_current:
                         agent.context.follow_session_rename(str(new_path))
                 finally:
                     del rename_lease
                 print(f"  \033[90mSession renamed: '{old_name}' -> '{new_name}'.\033[0m\n")
+                if notice:
+                    print(notice)
 
             elif arg == "export":
                 target = parts[2] if len(parts) > 2 else Path(agent.context.session_path).stem
@@ -726,7 +730,9 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                 print(f"  Task belongs to session '{task['session_id']}'. Switch to it before resuming.\n")
             else:
                 try:
-                    resumed = agent.task_store.prepare_resume(arg)
+                    resumed = agent.task_store.prepare_resume(
+                        arg, session_id=current_session, session_path=agent.context.session_path,
+                    )
                 except (KeyError, ValueError) as exc:
                     print(f"  {exc}\n")
                 else:

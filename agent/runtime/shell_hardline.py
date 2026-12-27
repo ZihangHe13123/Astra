@@ -81,6 +81,7 @@ class Findings:
     cell_programs: dict[str, str] = field(default_factory=dict, repr=False)
     bound_paths: set[Path] = field(default_factory=set, repr=False)
     tree_checks: list[str] = field(default_factory=list, repr=False)
+    invokes_git: bool = False
 
     def bind_paths(self, paths: Iterable[Path]) -> None:
         participants = set(paths)
@@ -113,6 +114,7 @@ class Findings:
         self.policy_effects.extend(other.policy_effects)
         self.versions.extend(other.versions)
         self.tree_checks.extend(other.tree_checks)
+        self.invokes_git |= other.invokes_git
         if other.edits:
             raise HardlineIncomplete(
                 "Cannot bind a protected statement inside nested interpreter arguments; use a file tool"
@@ -489,26 +491,117 @@ def _word_literals(command, word: str, dialect: Dialect) -> bool:
     return bool(spellings) and all(_quoted_path(spelling, dialect) for spelling in spellings)
 
 
+def _cleans_ignored_files(params: list[str]) -> bool:
+    if params[:1] != ["clean"]:
+        return False
+    ignored = False
+    args = iter(params[1:])
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-e", "--exclude"}:
+            next(args, None)
+        elif arg == "--dry-run":
+            return False
+        elif arg.startswith("-") and not arg.startswith("--"):
+            flags = arg[1:].partition("e")[0]
+            if "n" in flags:
+                return False
+            ignored |= bool({"x", "X"}.intersection(flags))
+    return ignored
+
+
+def _project_glob(findings, paths, tree, cmd, name, args, cwd, dialect, ns) -> bool:
+    """Bind a simple non-recursive operation on visible project entries."""
+    if (type(paths) is not HostPaths or dialect not in {"bash", "sh"} or cwd != paths.workspace
+            or not ns or not ns.host_home or not any(arg in {"*", "./*"} for arg in args)
+            or len(tree.commands) != 1 or tree.commands[0] is not cmd or cmd.redirections
+            or cmd.words != [name, *args]):
+        return False
+    destination = None
+    match name, args:
+        case "rm", [*options, glob] if ("--" not in options[:-1]
+                                       and all(option in {"--", "-f", "-i", "-v"} for option in options)):
+            operation = "删除"
+        case "chmod", [mode, glob] if re.fullmatch(r"(?:[0-7]{3,4}|[ugoa]*[+\-=][rwxX]+)", mode):
+            operation = "修改权限或属主"
+        case "mv", [glob, folder]:
+            operation = "移动来源"
+            if (folder.startswith(("-", "~")) or re.search(r"[$*?\[\]{}`]", folder)
+                    or ".." in PurePath(folder).parts):
+                return False
+            destination = cwd / folder
+            if (destination == cwd or not destination.is_relative_to(cwd)
+                    or destination.resolve() != destination or is_git_metadata(destination, destination)
+                    or not destination.is_dir() and (destination.exists() or not folder.endswith("/"))):
+                return False
+        case _:
+            return False
+    position = -2 if destination else -1
+    if glob not in {"*", "./*"} or not cmd.raw_words or cmd.raw_words[position] != glob:
+        return False
+
+    # Keep the original path-prefix policy. Resolve each source and the
+    # corresponding move destination, including names about to be overwritten.
+    findings.policy_effects.path(glob, cwd, dialect, ns, paths, tree=destination is not None)
+    if destination is not None:
+        paths.target(findings, str(destination), cwd, dialect, ns, "移动目标目录", literal=True)
+    entries = []
+    with os.scandir(cwd) as scan:
+        for index, item in enumerate(scan):
+            charge()
+            if index >= 2048:
+                raise HardlineIncomplete("Too many directory entries to verify a write glob")
+            if item.name.startswith("."):
+                continue
+            if item.name.startswith("-") or item.is_symlink() or not (item.is_file() or item.is_dir()):
+                raise HardlineIncomplete("Name unusual targets explicitly before modifying them")
+            entries.append(item.name)
+    for entry in sorted(entries):
+        candidate = cwd / entry
+        paths.target(findings, str(candidate), cwd, dialect, ns, operation, tree=destination is not None,
+                     destructive=True, literal=True)
+        if destination is not None:
+            output = destination / entry
+            if output.is_symlink() or is_git_metadata(output, output):
+                raise HardlineIncomplete("Cannot bind a move to this destination")
+            paths.target(findings, str(output), cwd, dialect, ns, "写入目标", literal=True)
+    if findings.targets:
+        raise HardlineIncomplete("Name protected targets explicitly before modifying them")
+    findings.add("host_execution", f"在当前项目对 {len(entries)} 个非隐藏条目执行 {guarded_excerpt(' '.join(cmd.raw_words))}")
+    return True
+
+
 def _artifact_cleanup(findings, paths, tree, cmd, args, cwd, dialect, ns) -> bool:
     """Bind one local, narrowly filtered cleanup for a single human decision."""
     if (type(paths) is not HostPaths or dialect not in {"bash", "sh"} or cwd != paths.workspace
             or len(tree.commands) != 1 or tree.commands[0] is not cmd or cmd.redirections
             or cmd.words != ["find", *args]):
         return False
-    # Accept just one quoted filter and an optional regular-file test.
-    # Additional paths, boolean operators, actions and general globs retain
-    # the ordinary destructive traversal check.
-    match args:
-        case [".", test, pattern, "-delete"]:
-            regular_only = False
-        case [".", "-type", "f", test, pattern, "-delete"] | [".", test, pattern, "-type", "f", "-delete"]:
+    # A single positive artifact filter is mandatory. -type f and one
+    # exclusion may narrow it. No alternative expressions or other actions.
+    if not args or args[0] not in {".", "./"} or args[-1] != "-delete":
+        return False
+    test = pattern = exclusion = ""
+    regular_only = False
+    predicates = iter(args[1:-1])
+    for item in predicates:
+        value = next(predicates, "")
+        if item == "-type" and value == "f" and not regular_only:
             regular_only = True
-        case _:
+        elif item in {"-name", "-path"} and not test:
+            test, pattern = item, value
+        elif item == "-not" and value == "-path" and not exclusion:
+            exclusion = next(predicates, "")
+            if not (_word_literals(cmd, exclusion, dialect) and re.fullmatch(
+                    r"(?:\.|\*)/(?:\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+\*", exclusion)):
+                return False
+        else:
             return False
-    if test not in {"-name", "-path"} or not _word_literals(cmd, pattern, dialect):
+    if pattern != ".DS_Store" and not _word_literals(cmd, pattern, dialect):
         return False
     directory, _, leaf = pattern.rpartition("/")
-    if leaf not in {"*.pyc", "*.pyo", "*.tmp", "*.log"}:
+    if leaf not in {"*.pyc", "*.pyo", "*.tmp", "*.log", "*.bak", ".DS_Store"}:
         return False
     if test == "-name":
         if pattern != leaf:
@@ -527,10 +620,12 @@ def _artifact_cleanup(findings, paths, tree, cmd, args, cwd, dialect, ns) -> boo
         for base, dirs, files in os.walk(paths.workspace, onerror=unreadable, followlinks=False):
             charge(1 + len(dirs) + len(files))
             dirs.sort()
-            for name in sorted(n for n in dirs + files if n.endswith(leaf[1:])):
+            for name in sorted(n for n in dirs + files if fnmatch.fnmatchcase(n, leaf)):
                 candidate = Path(base) / name
                 charge(len(str(candidate)))
-                if test == "-path" and not fnmatch.fnmatchcase("./" + candidate.relative_to(paths.workspace).as_posix(), pattern):
+                relative = "./" + candidate.relative_to(paths.workspace).as_posix()
+                if (test == "-path" and not fnmatch.fnmatchcase(relative, pattern)
+                        or exclusion and fnmatch.fnmatchcase(relative, exclusion)):
                     continue
                 if not stat.S_ISREG(candidate.lstat().st_mode):
                     if regular_only:
@@ -543,7 +638,8 @@ def _artifact_cleanup(findings, paths, tree, cmd, args, cwd, dialect, ns) -> boo
                 count += 1
     except OSError as exc:
         raise HardlineIncomplete("Cannot verify artifact cleanup targets") from exc
-    findings.add("host_execution", f"在当前项目递归删除匹配 {pattern} 的普通文件（{count} 项）")
+    excluded = f"，排除 {exclusion}" if exclusion else ""
+    findings.add("host_execution", f"在当前项目递归删除匹配 {pattern} 的普通文件{excluded}（{count} 项）")
     return True
 
 
@@ -575,6 +671,12 @@ def shell_effects(
             operands = [a for a in args if not a.startswith("-")]
             approval_effects.shell(findings.policy_effects, cmd, inv, cwd, dialect, ns, paths)
             paths.shell_operation(findings, name, args, cwd, inv)
+            if name in {"rm", "chmod", "mv"} and _project_glob(findings, paths, tree, cmd, name, args, cwd, dialect, ns):
+                continue
+            if inv.git is not None:
+                findings.invokes_git = True
+                if _cleans_ignored_files(inv.git.params):
+                    findings.add("host_execution", "git clean 会清理被忽略的文件，可能一并删除 Astra 检查点、撤销记录和执行日志。")
             if process_guard is not None and (
                 name in _POWER
                 or name

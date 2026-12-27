@@ -47,6 +47,34 @@ def blocked_dispatches(monkeypatch):
     return dispatches
 
 
+@pytest.mark.parametrize(("command", "warning"), [
+    ("git clean -fdx", True), ("git -C . clean -f -d -X", True),
+    ("git clean -ndx", False), ("git clean --dry-run -fdx", False),
+    ("git clean -fd -- scratch/", False),
+])
+def test_git_clean_card_warns_about_losing_ignored_undo_records(
+    tmp_path, monkeypatch, blocked_dispatches, command, warning,
+):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    checkpoint = work / ".astra" / "checkpoints" / "saved"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"fixture")
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] == "approval_denied" and result["not_executed"]
+    assert len(cards) == 1 and cards[0]["consequential"] == "delete"
+    assert cards[0]["choices"] == ["once", "deny"]
+    summary = cards[0]["approval_summary"]
+    assert ("检查点" in summary and "撤销" in summary) == warning
+    assert not blocked_dispatches and checkpoint.read_bytes() == b"fixture"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
 @pytest.mark.parametrize("predicate", ["-name '*.pyc'", '-type f -name "*.pyc"', "-name '*.pyc' -type f"])
 @pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
@@ -205,9 +233,202 @@ def test_find_bytecode_cleanup_rejects_nonfiles_and_protected_matches(
     assert not blocked_dispatches and candidate.exists()
 
 
+def _check_manual_once(registry, sandbox, monkeypatch, command, *, delete):
+    cards, calls = [], []
+
+    async def approve(card):
+        cards.append(card)
+        return "once" if len(cards) == 1 else "deny"
+
+    async def record(source, **options):
+        # Consume the host receipt through the same check the Local sandbox
+        # performs just before launching a process, then record only.
+        sandbox._check_dangerous(source, options.get("environment", "auto"))
+        calls.append(source)
+        return {"exit_code": 0, "output": "simulated", "error": ""}
+
+    registry.set_approval_handler(approve)
+    monkeypatch.setattr(sandbox, "execute_shell_stream", record)
+
+    async def run():
+        args = {"command": command, "foreground_yield_ms": 0}
+        first = await registry.execute("execute_shell", args)
+        assert not first["error"], first
+        assert (await registry.execute("execute_shell", args))["code"] == "approval_denied"
+
+    asyncio.run(run())
+    assert calls == [command] and len(cards) == 2
+    assert all(c["human_only"] and c["choices"] == ["once", "deny"] and not c.get("session_scope") for c in cards)
+    if delete:
+        assert all(c["consequential"] == "delete" for c in cards)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX project globs")
+@pytest.mark.parametrize("command", ["chmod +x *", "rm *", "mv * build/", "chmod 755 ./*", "rm -f ./*"])
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_nonrecursive_project_glob_is_always_a_one_time_human_decision(tmp_path, monkeypatch, command, tier):
+    registry, sandbox, work, _ = install(tmp_path, monkeypatch)
+    registry.approval_tier = tier
+    (work / "build").mkdir()
+    (work / ".git").mkdir()
+    (work / "space in name").write_bytes(b"source")
+    (work / "script").write_bytes(b"source")
+    (work / ".hidden").write_bytes(b"excluded")
+    plan = execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard)
+    bound = {Path(row[1]) for row in plan.findings.versions}
+    assert {work / "script", work / "space in name", work / "build"} <= bound
+    assert work / ".hidden" not in bound and work / ".git" not in bound
+    if command.startswith("mv"):
+        assert work / "build" / "script" in bound
+    _check_manual_once(registry, sandbox, monkeypatch, command, delete=command.startswith("rm"))
+    assert (work / "script").read_bytes() == b"source"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX project globs")
+def test_project_move_with_a_literal_new_destination_rechecks_its_existence(tmp_path, monkeypatch):
+    registry, sandbox, work, _ = install(tmp_path, monkeypatch)
+    (work / "source").write_bytes(b"only input")
+    command = "mv * build/"
+    plan = execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard)
+    assert str(work / "build") in {row[1] for row in plan.findings.versions}
+    _check_manual_once(registry, sandbox, monkeypatch, command, delete=False)
+    (work / "build").mkdir()
+    changed = execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard)
+    assert plan.version != changed.version
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX project globs")
+@pytest.mark.parametrize(("command", "change"), [
+    ("chmod +x *", "replace"), ("rm *", "new"), ("rm *", "rename"),
+    ("chmod +x *", "link"), ("mv * build/", "destination"), ("mv * build/", "overwrite"),
+])
+def test_project_glob_rechecks_inputs_before_dispatch(tmp_path, monkeypatch, blocked_dispatches, command, change):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    target = work / "source"
+    target.write_bytes(b"before")
+    dest = work / "build"
+    dest.mkdir()
+    calls = []
+
+    async def change_while_waiting(card):
+        calls.append(card)
+        if change == "replace":
+            target.write_bytes(b"changed")
+        elif change == "new":
+            (work / "another").write_bytes(b"new")
+        elif change == "rename":
+            target.rename(work / "other")
+        elif change == "link":
+            (work / "link").symlink_to(target)
+        elif change == "destination":
+            dest.rename(work / ".old")
+            dest.mkdir()
+        else:
+            (dest / target.name).write_bytes(b"different destination")
+        return "once"
+
+    registry.set_approval_handler(change_while_waiting)
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert len(calls) == 1 and result["error"] and not result.get("execution")
+    assert not blocked_dispatches
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX project globs")
+@pytest.mark.parametrize("command", [
+    "rm -rf *", "rm -R ./*", "rm --recursive *", "rm -rf ./**", "rm -rf [!.]*",
+    "chmod -R +x *", "chmod --recursive +x *", "mv * ../", "mv * .git/", "rm -r .git",
+])
+def test_project_globs_keep_hard_refusals_for_high_impact_targets(
+    tmp_path, monkeypatch, blocked_dispatches, command,
+):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    (work / ".git").mkdir()
+    (work / "retained").write_bytes(b"original")
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] in {HardlineDenied.code, HardlineIncomplete.code} and result["not_executed"]
+    assert not blocked_dispatches and (work / "retained").read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX project globs")
+@pytest.mark.parametrize("command", ["rm *", "mv * build/", "chmod +x *"])
+def test_protected_file_matched_by_project_glob_remains_refused(
+    tmp_path, monkeypatch, blocked_dispatches, command,
+):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    (work / "build").mkdir()
+    (work / "AGENTS.md").write_bytes(b"guidance")
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] in {HardlineDenied.code, HardlineIncomplete.code} and result["not_executed"]
+    assert not blocked_dispatches
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize(("start", "predicate"), [
+    (".", "-name '.DS_Store'"), ("./", "-name .DS_Store -type f"),
+    (".", "-type f -name '*.bak'"), ("./", "-name '*.pyc'"),
+    (".", "-not -path './build/*' -type f -name '*.tmp'"),
+    ("./", "-type f -name '*.bak' -not -path '*/build/*'"),
+    (".", "-name '.DS_Store' -not -path './.git/*'"),
+])
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_narrow_cleanup_matches_read_only_find_and_requires_one_human_decision(
+    tmp_path, monkeypatch, start, predicate, tier,
+):
+    registry, sandbox, work, _ = install(tmp_path, monkeypatch)
+    registry.approval_tier = tier
+    for subdir in ("src", "build", "build/sub", "src/build", "sub dir"):
+        root = work / subdir
+        root.mkdir(parents=True, exist_ok=True)
+        for name in (".DS_Store", "not.DS_Store", "cache.pyc", "copy.bak", ".hidden.bak", "a.tmp", "keep.py"):
+            (root / name).write_bytes(b"sample")
+    if ".git/" in predicate:
+        (work / ".git").mkdir()
+        (work / ".git" / ".DS_Store").write_bytes(b"keep")
+    listed = subprocess.check_output(["find", start, *shlex.split(predicate), "-print0"], cwd=work)
+    expected = {work / os.fsdecode(item) for item in listed.split(b"\0") if item}
+    command = f"find {start} {predicate} -delete"
+    plan = execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard)
+    assert expected and expected == {Path(row[1]) for row in plan.findings.versions if row[0] == "删除"}
+    _check_manual_once(registry, sandbox, monkeypatch, command, delete=True)
+    assert all(path.read_bytes() == b"sample" for path in expected)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("change", ["rename", "additional", "removed", "link", "protected"])
+def test_filtered_cleanup_rechecks_every_candidate_after_approval(tmp_path, monkeypatch, blocked_dispatches, change):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    original = work / "original.bak"
+    original.write_bytes(b"before")
+    calls = []
+
+    async def change_while_waiting(card):
+        calls.append(card)
+        if change == "rename":
+            original.rename(work / "renamed.bak")
+        elif change == "additional":
+            (work / "more.bak").write_bytes(b"new")
+        elif change == "removed":
+            original.rename(work / "different.txt")
+        elif change == "link":
+            (work / "new.bak").symlink_to(original)
+        else:
+            (work / ".git").mkdir()
+            (work / ".git" / "reserved.bak").write_bytes(b"keep")
+        return "once"
+
+    registry.set_approval_handler(change_while_waiting)
+    command = "find ./ -name '*.bak' -not -path './build/*' -delete"
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert len(calls) == 1 and result["error"] and not result.get("execution")
+    assert not blocked_dispatches
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
 @pytest.mark.parametrize("predicate", [
     "", "-type f", "-name '*'", "-name *.pyc", "! -name '*.pyc'",
+    "-not -path './build/*'", "-not -path './build/*' -name '*'",
+    "-name '*.bak' -not -path ./build/*", "-name '*.bak' -not -path './other/../*'",
+    "-name '*.bak' -not -path './build/*' -o -type f", "-type d -name '.DS_Store'",
     "-name '*.pyc' -o -type f", "-delete -name '*.pyc'", "-name '*.pyc' -delete",
     "-name '*.pyc' -type d", "-name '*.pyc' -print",
     "./other -name '*.pyc'", "-path './*'", "-path './build/*'", "-name '*.*'", "-name '*.py'",
@@ -240,6 +461,8 @@ def test_find_broad_or_ambiguous_cleanup_keeps_hard_refusal(tmp_path, monkeypatc
     ("docker --context fixture push example", "publish"),
     ("docker --context=fixture image push example", "publish"),
     ("gh -R org/repo release create v1", "publish"),
+    ("gh release -R org/repo create v1", "publish"),
+    ("gh repo delete org/repo", "delete"),
     ("gh --repo=org/repo pr merge 1", "publish"),
     ("gh pr -R org/repo merge 1", "publish"),
 ])
@@ -273,6 +496,8 @@ def test_wrapped_consequences_are_one_call_only(tmp_path, monkeypatch, blocked_d
 @pytest.mark.skipif(os.name != "posix", reason="POSIX command syntax")
 @pytest.mark.parametrize("command", [
     "npm run publish", "pnpm --filter publish test", "docker --context push ps", "gh --repo org/repo pr view 1",
+    "gh -R org/repo release view create", "gh release -R org/repo view create", "gh repo view delete",
+    "gh -R org/repo release list --jq create",
 ])
 def test_publish_words_in_an_argument_are_not_the_operation(command):
     from agent.runtime.tools.consequence import command_category

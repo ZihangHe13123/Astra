@@ -40,6 +40,32 @@ test("Chinese punctuation can meet emphasis delimiters in running text", () => {
   assert.match(render("[**注意：**这一步](周报.md)"), /<strong>注意：<\/strong>这一步<\/a>/);
 });
 
+test("inline code, percent signs and ASCII punctuation can end bold before a Chinese word", () => {
+  for (const phrase of ["注意:", "折扣 5%", "完成!", "完成?", "见下文.", "原因;", "选项(一)", "C++", "路径/"]) {
+    const source = "**" + phrase + "**这一步";
+    assert.equal(render(source), "<p><strong>" + phrase + "</strong>这一步</p>");
+    assert.equal(render("`" + source + "`"), "<p><code>" + source + "</code></p>");
+  }
+  assert.equal(render("请把**`start_here.py`**改名。"), "<p>请把<strong><code>start_here.py</code></strong>改名。</p>");
+  assert.equal(render("使用**运行 `npm test`**验证"), "<p>使用<strong>运行 <code>npm test</code></strong>验证</p>");
+  assert.equal(render('**"important"**接下来'), '<p><strong>&quot;important&quot;</strong>接下来</p>');
+  assert.match(render("请**[链接](https://example.test)**继续"), /<strong><a [^>]+>链接<\/a><\/strong>继续/);
+  assert.equal(render("\\*\\*完成!\\*\\*这一步"), "<p>**完成!**这一步</p>");
+});
+
+test("filename underscores and globs remain literal beside intentional bold", () => {
+  for (const path of ["agent/__init__.py", "__main__.py", "src/__tests__/a.ts", "*.py 和 *.ts",
+    String.raw`C:\repo\__init__.py`, String.raw`C:\repo\__tests__\a.ts`, String.raw`C:\__init__.py`]) {
+    assert.equal(render(path + " 和 __重点__"), "<p>" + path + " 和 <strong>重点</strong></p>");
+  }
+  assert.equal(render("**版本**.md"), "<p><strong>版本</strong>.md</p>");
+  assert.equal(render("**note:**here"), "<p>**note:**here</p>");
+  assert.equal(render("text*:*foo"), "<p>text*:*foo</p>");
+  assert.equal(render("**注意:**这一步\n\ntext*:*foo\n\n**note:**here"),
+    "<p><strong>注意:</strong>这一步</p>\n<p>text*:*foo</p>\n<p>**note:**here</p>");
+  assert.equal(render("`agent/__init__.py`"), "<p><code>agent/__init__.py</code></p>");
+});
+
 test("chat links resolve the actual encoded destinations emitted by Markdown", () => {
   const encoded = render("[编号](周报%231%26附件.md)").match(/<a href="([^"]+)"/)?.[1];
   assert.equal(resolveAgainst(undefined, encoded ?? ""), "周报#1&附件.md");

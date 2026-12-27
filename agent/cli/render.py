@@ -66,10 +66,17 @@ def _isolate_code(
     return "".join(pieces), protected, marker
 
 
-def _styled(text: str, protected: list[str]) -> str:
+# A delimiter in a name, URL, or path component is literal. Require an
+# actual prose boundary, including when the preceding chunk ended mid-word.
+_UNDERSCORE_EMPHASIS = re.compile(
+    r"""(?<=[\s(\[{"'“‘（【，、；：])_(?!\s)([^_\n]+)(?<!\s)_(?![\w/\\]|\.\w)"""
+)
+
+
+def _styled(text: str, protected: list[str], prefix: str = "") -> str:
     text = re.sub(r'\*\*([^*]+)\*\*', r'\033[1m\1\033[0m', text)
-    text = re.sub(r'(?<!\*)\*([^*\n]+)\*(?!\*)', r'\033[3m\1\033[0m', text)
-    text = re.sub(r'(?<!_)_([^_\n]+)_(?!_)', r'\033[3m\1\033[0m', text)
+    text = re.sub(r'(?<!\*)\*(?!\s)([^*\n]+)(?<!\s)\*(?!\*)', r'\033[3m\1\033[0m', text)
+    text = _UNDERSCORE_EMPHASIS.sub(r'\033[3m\1\033[0m', (prefix[-1:] or " ") + text)[1:]
     literals = iter(protected)
     return re.sub("\0", lambda _: next(literals), text)
 
@@ -179,6 +186,12 @@ class StreamRenderer:
         end = ready.rstrip(" \t\r")
         if end.endswith(("`", "~")):
             ready = end.rstrip(end[-1])
+        elif ready.endswith("_"):
+            # Wait for the character that distinguishes "_word_" from
+            # "_word_name". Stream overlong ambiguous runs literally.
+            start = ready.rfind("_", 0, len(ready) - 1)
+            if start >= 0:
+                ready = ready[:start] if len(ready) - start <= self._max_buffer else ready[:-1]
         if not ready:
             return ""
         prose, code, marker = _isolate_code(ready, self._marker, self._prefix, final=False)
@@ -195,15 +208,17 @@ class StreamRenderer:
                 ready = ready[:-len(tail)]
                 prose, code, marker = _isolate_code(ready, self._marker, self._prefix, final=False)
         self._buffer = self._buffer[len(ready):]
+        rendered = _styled(prose, code, self._prefix)
         self._prefix = (self._prefix + ready)[-4:]
         self._marker = marker
-        return _styled(prose, code)
+        return rendered
 
     def flush(self) -> str:
         prose, code, _ = _isolate_code(self._buffer, self._marker, self._prefix)
+        rendered = _styled(prose, code, self._prefix)
         self._buffer = self._prefix = ""
         self._marker = None
-        return _styled(prose, code)
+        return rendered
 
 
 # ── Status Bar ────────────────────────────────────────────────────

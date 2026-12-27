@@ -874,8 +874,11 @@ class ClaudeCodeProvider:
                 final = self._final(result, content, calls, reasoning, marked)
                 # error_max_turns is the expected end of one CLI turn with
                 # tools. An explicit model output limit still invalidates the batch.
-                if calls and (truncated or result.get("stop_reason") == "max_tokens"):
-                    final.update(finish_reason="length", tool_call_state="incomplete")
+                if truncated or result.get("stop_reason") == "max_tokens":
+                    # Summary requests also need to distinguish partial prose from a complete answer.
+                    final["finish_reason"] = "length"
+                    if calls:
+                        final["tool_call_state"] = "incomplete"
                 # Astra shows prose only from chunks: send whatever the stream did not.
                 if final["content"].startswith(streamed) and final["content"][len(streamed):]:
                     yield {"type": "chunk", "content": final["content"][len(streamed):]}

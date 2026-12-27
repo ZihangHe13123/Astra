@@ -21,6 +21,10 @@ for (const report of reports) writeFileSync(report, 'LOCAL_REPORT');
 const source = [
   'RICH_MARKDOWN_COMPLETE',
   '**注意：**这一步。**“高优先级”**的事项。**说明……**接着写。',
+  '请把**`start_here.py`**改名。**减少 10%**的时间。**注意:**这一步。',
+  '输入 $0.27/M tokens，输出 $1.10/M tokens',
+  '$HOME/bin 和 $PATH，agent/__init__.py 和 C:\\repo\\__init__.py',
+  '环境 $HOME/bin 和 $PATH，公式 $2+3$。',
   '[编号](周报%231%26附件.md) [周报](周报.md) [备份](周报%20备份.md) [归档](' + encodeURI(reports[2].replaceAll('\\', '/')) + ')',
   '行内美元：$E=mc^2$；括号：\\(a^2+b^2=c^2\\)。',
   '$$\n\\frac{a+b}{c}=\\sum_{i=1}^{n} i\n$$',
@@ -257,9 +261,16 @@ try {
   releaseStream();
   await streaming.getByText('RICH_MARKDOWN_COMPLETE', { exact: true }).waitFor();
   await waitIdle();
-  await expect(streaming.locator('.katex')).toHaveCount(4);
+  await expect(streaming.locator('.katex')).toHaveCount(5);
   await expect(streaming.locator('.katex-display')).toHaveCount(2);
   await expect(streaming.locator('strong').filter({ hasText: /^(?:注意：|“高优先级”|说明……)$/ })).toHaveText(['注意：', '“高优先级”', '说明……']);
+  await expect(streaming.locator('strong code')).toHaveText('start_here.py');
+  await expect(streaming.locator('strong').filter({ hasText: /^(?:减少 10%|注意:)$/ })).toHaveText(['减少 10%', '注意:']);
+  await expect(streaming).toContainText('输入 $0.27/M tokens，输出 $1.10/M tokens');
+  await expect(streaming).toContainText('$HOME/bin 和 $PATH，agent/__init__.py 和 C:\\repo\\__init__.py');
+  await expect(streaming).toContainText('环境 $HOME/bin 和 $PATH，公式');
+  await expect(streaming.locator('.katex annotation').filter({hasText:'2+3'})).toHaveCount(1);
+  passed('inline code, prices, variables and file names survive Chinese Markdown rendering');
   await expect(streaming.locator('code.hljs span').first()).toBeVisible();
   await expect(streaming.locator('.mermaid-block img[alt="Mermaid 图表"]')).toHaveCount(2);
   await expect(streaming.getByRole('img', { name: /Mermaid/ }).first()).toBeVisible();
@@ -437,7 +448,7 @@ try {
   await page.getByRole('tab', { name: '文件', exact: true }).click();
   await page.getByRole('button', { name: '选择文件预览', exact: true }).click();
   const preview = page.getByRole('region', { name: '文件预览', exact: true });
-  await expect(preview.locator('.katex')).toHaveCount(4);
+  await expect(preview.locator('.katex')).toHaveCount(5);
   await expect(preview.locator('code.hljs span').first()).toBeVisible();
   await waitForImage(preview);
   await expect.poll(() => preview.getByRole('img', { name: '本地图片', exact: true }).evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true);
@@ -455,7 +466,7 @@ try {
   await page.locator('.session-row').filter({ hasText: oldSession }).locator('button').first().click();
   await page.getByText('只读浏览历史，不会启动模型。').waitFor();
   const historical = page.locator('.message.assistant').filter({ hasText: 'HISTORICAL_RICH_MARKDOWN' });
-  await expect(historical.locator('.katex')).toHaveCount(4);
+  await expect(historical.locator('.katex')).toHaveCount(5);
   await expect(historical.locator('.mermaid-block img[alt="Mermaid 图表"]')).toHaveCount(1);
   await waitForImage(historical);
   const historyDiagram = historical.locator('.mermaid-block');

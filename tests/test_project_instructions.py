@@ -1,6 +1,8 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from agent.runtime.context_compressor import (
     COMPRESSION_RECAP_PREFIX,
     ContextCompressor,
@@ -49,6 +51,35 @@ def test_path_rule_keeps_leading_dot_directory_name(tmp_path):
     assert "Validate workflows" in instructions.rules_for({str(tmp_path / ".github/workflows/ci.yml")})
     assert not instructions.rules_for({str(tmp_path.parent / ".github/workflows/ci.yml")})
     assert not instructions.rules_for({"github/workflows/ci.yml"})
+
+
+@pytest.mark.parametrize(("pattern", "target"), [
+    ("**/*.py", "main.py"),
+    ("src/**/*.py", "src/app.py"),
+    ("src/**/test/**/*.py", "src/test/check.py"),
+    ("src/**/test/**/*.py", "src/one/two/test/check.py"),
+    ("src/**/test/**/*.py", "src/test/sub/check.py"),
+    (".github/**/*.yml", ".github/ci.yml"),
+])
+def test_path_rules_allow_zero_directory_segments_and_announce_once(tmp_path, pattern, target):
+    rules = tmp_path / ".astra" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "check.md").write_text(f"---\npaths: [{pattern}]\n---\nCheck this file.", encoding="utf-8")
+    guidance = ProjectInstructions(tmp_path, trusted=True)
+    assert not guidance.rules_for({"../" + target, target.upper()})
+    assert not ProjectInstructions(tmp_path, trusted=False).rules_for({target})
+    assert "Check this file." in guidance.discover_tool_call({"path": target}, tool_name="read_file")
+    assert not guidance.discover_tool_call({"path": target}, tool_name="read_file")
+
+
+def test_path_rules_keep_existing_simple_wildcards_and_literal_double_stars(tmp_path):
+    rules = tmp_path / ".astra" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "plain.md").write_text("---\npaths: [*.py]\n---\nPlain rule.", encoding="utf-8")
+    (rules / "prefix.md").write_text("---\npaths: [src**/run.py]\n---\nPrefix rule.", encoding="utf-8")
+    guidance = ProjectInstructions(tmp_path, trusted=True)
+    assert "Plain rule." in guidance.rules_for({"nested/run.py"})
+    assert "Prefix rule." not in guidance.rules_for({"run.py"})
 
 
 def test_discovery_deduplicates_rule_inputs_inside_the_project(tmp_path):

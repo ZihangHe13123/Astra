@@ -170,6 +170,30 @@ def recall_db(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("query", ["orchidtrace", "面试"])
+@pytest.mark.parametrize("planned", [False, True])
+def test_retained_history_cannot_crowd_out_active_search_or_recency(tmp_path, query, planned):
+    from agent.runtime.session_identity import RETAINED_PREFIX
+
+    path = tmp_path / "sessions.db"
+    now = time.time()
+    with closing(_create_recall_database(path)) as db, db:
+        _add_session(db, "live", "live", WORKSPACE.key, [("user", f"{query} active history", now - 201)])
+        _add_session(db, "old", "old", WORKSPACE.key,
+                     [("user", f"{query} prior {i}", now - 200 + i) for i in range(100)])
+        db.execute("UPDATE sessions SET source_session_key=? WHERE id='old'", (RETAINED_PREFIX + "a" * 32,))
+    source = SessionRecommendationSource(path, deadline_ms=2000)
+    plan = plan_query(query, datetime.fromtimestamp(now, UTC)) if planned else None
+    result = source.recommend(query, WORKSPACE, "", frozenset(), now, plan)
+    assert result.availability == "available" and not result.diagnostics
+    assert [row.private_text for row in result.relevance] == [f"{query} active history"]
+    if not plan or plan.include_recent:
+        assert [row.private_text for row in result.recency] == [f"{query} active history"]
+    if plan:
+        manual = source.search(plan, WORKSPACE, "astra", frozenset(), deadline=time.perf_counter() + 2, limit=4)
+        assert any(f"{query} prior" in row.private_text for row in manual.relevance)
+
+
 def test_missing_database_is_not_created(tmp_path):
     path = tmp_path / "missing" / "sessions.db"
 

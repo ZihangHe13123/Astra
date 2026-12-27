@@ -112,7 +112,37 @@ def test_rename_keeps_one_archive_with_the_same_messages_goal_and_task(stores, t
     assert not stores.tasks.get_task(record.task) and not stores.recall.search("archivewordoriginal")
 
 
-def test_delete_removes_version_goals_and_runs_but_no_other_session(stores):
+def test_desktop_preview_and_delete_leave_a_pending_branch_report_with_its_owner(stores):
+    from test_gui_session_actions import _cli
+    from agent.runtime.tools.delegate import DelegateMailboxStore
+
+    record = seed(stores)
+    versions = ConversationBranches(record.path)
+    ticket = versions.prepare_retry(message_source_ref(record.messages[-1], 1), branch_id="main", expected_revision=0)
+    branch = ticket["candidate_branch_id"]
+    alt = ticket["seed"]
+    alt["messages"].append({"role": "assistant", "content": "alternate"})
+    SessionStore(record.path, branch_id=branch).save(alt)
+    versions.finish_candidate(branch)
+    scope = branch_scope(record.path, branch)
+    owner = stores.tasks.start_run("branch-job", "survey", session_id=scope, session_path=record.path)
+    stores.tasks.finish_run(owner["id"], "completed")
+    box = DelegateMailboxStore(stores.tasks.path)
+    box.upsert(owner["id"], {"process_id": "unread", "session_id": scope, "status": "completed",
+                             "payload": {"result": "for the alternate branch"}})
+    before = box.rows()
+    assert _cli({"action": "export", "name": "original"})["ok"]
+    denied = _cli({"action": "delete", "name": "original"})
+    assert not denied["ok"] and "background" in denied["error"].lower()
+    assert box.rows() == before and SessionStore(record.path, branch_id=branch).exists
+    assert stores.tasks.get_goal(record.goal) and stores.recall.search("archivewordoriginal")
+    box.mark_delivered(owner["id"], "unread")
+    assert _cli({"action": "delete", "name": "original"})["ok"]
+    assert not box.rows() and not SessionStore(record.path).exists
+
+
+@pytest.mark.parametrize("other_directory", [False, True])
+def test_delete_removes_version_goals_and_runs_but_no_other_session(stores, other_directory):
     record = seed(stores)
     versions = ConversationBranches(record.path)
     ticket = versions.prepare_retry(message_source_ref(record.messages[-1], 1), branch_id="main", expected_revision=0)
@@ -125,9 +155,19 @@ def test_delete_removes_version_goals_and_runs_but_no_other_session(stores):
     goal = stores.tasks.set_goal(version, "version only")
     task = stores.tasks.start_run("in-version", "private work", session_id=version)
     stores.tasks.finish_run(task["id"], "completed")
+    with closing(sqlite3.connect(stores.memory)) as db, db:
+        db.execute("INSERT INTO working_memories VALUES (?, '{}', 'now')", (version,))
+    if other_directory:
+        remote = stores.folder.parent / "elsewhere" / record.path.name
+        SessionStore(remote).save({"messages": record.messages})
+        other = stores.tasks.start_run("other", "elsewhere", session_id=record.path.stem, session_path=remote)
+        stores.tasks.finish_run(other["id"], "completed")
     unrelated = stores.tasks.set_goal(version + "_extra", "unrelated")
     act({"action": "delete", "name": "original"})
     assert not stores.tasks.get_goal(goal["id"]) and not stores.tasks.get_task(task["id"])
+    assert version not in work_sessions(stores)
+    if other_directory:
+        assert stores.tasks.get_task(other["id"]) and SessionStore(remote).exists
     assert stores.tasks.get_goal(unrelated["id"])
 
 
@@ -164,11 +204,15 @@ def test_unrelated_destination_or_cleanup_refusal_rolls_back_all_session_state(s
     assert "original" in work_sessions(stores)
 
 
-def test_running_backend_renames_active_goal_and_deletes_inactive_work(stores, tmp_path):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_running_backend_renames_active_goal_and_deletes_inactive_work(stores, tmp_path, reuse):
     from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
     from test_session_lifecycle_protocol import send
 
     record = seed(stores)
+    if reuse:
+        previous = stores.recall.get_or_create_session("revised")
+        stores.recall.log_message(previous, "user", "retired-only")
     stores.tasks.pause_goal("original")
     proc, _, _, wait = _start_question_protocol_backend(
         tmp_path, 9, "original", workdir=stores.folder,
@@ -184,11 +228,13 @@ def test_running_backend_renames_active_goal_and_deletes_inactive_work(stores, t
 
     try:
         wait(lambda e: e["type"] == "startup_banner")
-        command("/session rename original revised")
+        output = command("/session rename original revised")
+        assert ("全局搜索" in output) == reuse
         assert "create original" in command("/goal")
         assert stores.recall.get_or_create_session("revised") == record.sid
         command("/session separate")
         command("/session delete revised")
+        assert bool(stores.recall.search("retired-only")) == reuse
         assert not stores.tasks.get_goal(record.goal) and not stores.tasks.get_task(record.task)
         assert not stores.recall.search("archivewordoriginal")
         command("/session revised")
@@ -778,3 +824,220 @@ def test_session_delete_only_tolerates_ordinary_owned_finder_metadata(stores, mo
         assert store.exists and metadata.exists() and image.read_bytes() == PNG
         assert stores.recall.search("archivewordoriginal")
     assert outside.read_bytes() == b"unchanged"
+
+
+@pytest.mark.parametrize("history", ["archive", "task", "both"])
+def test_reusing_a_retired_name_isolates_its_original_history(stores, history):
+    import time
+
+    from agent.runtime.context_index.query import plan_query
+    from agent.runtime.context_index.semantic_index import canonical_items
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.context_index.workspace import WorkspaceIdentity
+    from datetime import datetime, timezone
+
+    current = seed(stores)
+    foreign = seed(stores, "sibling")
+    recall, tasks = stores.recall, stores.tasks
+    replaced = sessions.session_path("reused")
+    if history != "task":
+        archived = recall.get_or_create_session("reused", title="reused")
+        mid = recall.log_message(archived, "user", "orphanorchid preserved content")
+    if history != "archive":
+        legacy = tasks.start_run("pre-upgrade", "prior task", session_id="reused")["id"]
+        tasks.checkpoint(legacy, {"saved_prefix": {"session": session_key(replaced)}})
+        tasks.finish_run(legacy, "completed")
+        with closing(sqlite3.connect(tasks.path)) as db, db:
+            db.execute("UPDATE task_runs SET owner_process='' WHERE id=?", (legacy,))
+    if history == "both":
+        previous = tasks.set_goal("reused", "old goal")
+        tasks.clear_goal("reused")
+        with closing(sqlite3.connect(stores.memory)) as db, db:
+            db.execute("INSERT INTO working_memories VALUES ('reused', '{\"old\":true}', 'earlier')")
+
+    notice = sessions.rename_session("original", "reused")
+    assert notice
+    assert not SessionStore(current.path).exists
+    assert SessionStore(replaced).load(readonly=True)["messages"] == current.messages
+    assert recall.get_or_create_session("reused") == current.sid
+    assert tasks.get_task(current.task)["session_id"] == "reused"
+    assert tasks.active_goal_for_session("reused")["id"] == current.goal
+    if history != "task":
+        assert recall.search("orphanorchid", sessions=[archived]) and not recall.search("orphanorchid", sessions=[current.sid])
+        assert {r["session_id"] for r in recall.browse()} >= {archived, current.sid}
+        reader = SessionRecommendationSource(recall.db_path, deadline_ms=2000)
+        plan = plan_query("orphanorchid", datetime.now(timezone.utc))
+        result = reader.recommend(plan.query, WorkspaceIdentity("local", "", "fixture"), "reused", frozenset(),
+                                  time.time(), plan)
+        assert result.availability == "available"
+        assert not any("orphanorchid" in r.description for r in (*result.relevance, *result.recency))
+        indexed = {row.item_id for row in canonical_items(recall.db_path, "session")}
+        assert str(mid) not in indexed and str(current.mid) in indexed
+    if history != "archive":
+        retained = tasks.get_task(legacy)
+        assert retained["session_id"] != "reused" and retained["input_text"] == "prior task"
+        assert retained["checkpoint"]["saved_prefix"]["session"] == session_key(replaced)
+    if history == "both":
+        assert tasks.get_goal(previous["id"])["session_id"] == retained["session_id"]
+        with closing(sqlite3.connect(stores.memory)) as db:
+            assert json.loads(db.execute("SELECT data_json FROM working_memories WHERE session_id=?",
+                                         (retained["session_id"],)).fetchone()[0]) == {"old": True}
+    sessions.delete_session("reused")
+    assert not recall.search("archivewordoriginal") and not tasks.get_task(current.task)
+    assert tasks.get_task(foreign.task) and recall.search("archivewordsibling")
+    if history != "task":
+        assert recall.get_or_create_session("reused") != archived and recall.search("orphanorchid")
+    if history != "archive":
+        assert tasks.get_task(legacy) == retained
+
+
+def test_retained_archive_is_searchable_but_cannot_trigger_or_feed_idle_consolidation(stores, tmp_path):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from agent.runtime.memory import MemoryStore
+    from agent.runtime.memory_proposals import MIN_USER_MESSAGES, consolidate
+
+    recall = stores.recall
+    archived = recall.get_or_create_session("reused")
+    for _ in range(MIN_USER_MESSAGES):
+        recall.log_message(archived, "user", "legacyorchid retired request")
+    recall.log_message(archived, "assistant", "legacyorchid retired answer")
+    current = seed(stores)
+    sessions.rename_session("original", "reused")
+    assert recall.search("legacyorchid")
+    memory = MemoryStore(tmp_path / "review.db", core_dir=tmp_path / "review-core")
+    model = SimpleNamespace(chat_limited=AsyncMock(return_value={"content": '{"proposals": []}'}))
+
+    def review():
+        return asyncio.run(consolidate(memory, recall.db_path, lambda: (model, "fixture")))
+
+    assert review().skipped
+    model.chat_limited.assert_not_awaited()
+    for i in range(MIN_USER_MESSAGES - 1):
+        recall.log_message(current.sid, "user", f"currentviolet follow-up {i}")
+    assert not review().skipped
+    model.chat_limited.assert_awaited_once()
+    prompt = model.chat_limited.await_args.args[0][-1]["content"]
+    assert "currentviolet" in prompt and "archivewordoriginal" in prompt
+    assert "legacyorchid" not in prompt
+    assert review().skipped
+    model.chat_limited.assert_awaited_once()
+
+
+@pytest.mark.parametrize("first", ["minimal", "work"])
+def test_unknown_completed_task_survives_both_namesakes_and_recreation(stores, first):
+    paths = {"work": sessions.session_path("shared"), "minimal": sessions.minimal_session_path("shared")}
+    for mode, path in paths.items():
+        SessionStore(path).save({"messages": [{"role": "user", "content": mode}]})
+    old = stores.tasks.start_run("historical", "unattributed", session_id="shared")["id"]
+    stores.tasks.finish_run(old, "completed")
+    other = "work" if first == "minimal" else "minimal"
+    result = act({"action": "delete", "name": "shared", "mode": first})
+    assert result["deleted"] and result["notice"]
+    retained = TaskStore().get_task(old)
+    assert retained["session_id"] != "shared" and retained["input_text"] == "unattributed"
+    assert SessionStore(paths[other]).exists and not SessionStore(paths[first]).exists
+    act({"action": "delete", "name": "shared", "mode": other})
+    for mode, path in paths.items():
+        SessionStore(path).save({"messages": [{"role": "user", "content": "fresh"}]})
+        assert not TaskStore().latest_task_for_session("shared", statuses=("completed",), session_path=path)
+        act({"action": "delete", "name": "shared", "mode": mode})
+    assert TaskStore().get_task(old) == retained
+
+
+def test_unrelated_minimal_history_does_not_claim_the_work_rename_target(stores):
+    current = seed(stores)
+    path = sessions.minimal_session_path("reused")
+    SessionStore(path).save({"messages": [{"role": "user", "content": "other"}]})
+    other = stores.tasks.start_run("other", "separate", session_id="reused", session_path=path)["id"]
+    stores.tasks.finish_run(other, "completed")
+    before = stores.tasks.get_task(other)
+    sessions.rename_session("original", "reused")
+    assert stores.tasks.get_task(other) == before and stores.tasks.get_task(current.task)["session_id"] == "reused"
+    sessions.delete_session("reused")
+    assert stores.tasks.get_task(other) == before and SessionStore(path).exists
+
+
+def test_a_different_directory_cannot_take_the_archive_or_goal_from_a_known_owner(stores):
+    current = seed(stores)
+    uncertain = stores.tasks.start_run("unknown", "legacy", session_id="remote")["id"]
+    stores.tasks.finish_run(uncertain, "completed")
+    owner = seed(stores, "remote")
+    remote = stores.folder.parent / "another" / owner.path.name
+    SessionStore(remote).save({"messages": owner.messages})
+    with closing(sqlite3.connect(stores.tasks.path)) as db, db:
+        db.execute("UPDATE task_runs SET session_path_key=? WHERE id=?", (session_key(remote), owner.task))
+    # The local file has been reused. The only recorded task belongs to the other directory.
+    sessions.delete_session("remote")
+    assert stores.recall.search("archivewordremote") and stores.tasks.get_goal(owner.goal)
+    assert stores.tasks.get_task(uncertain)["session_id"] != "remote"
+    assert stores.tasks.get_task(owner.task)["session_id"] == "remote"
+    with pytest.raises(FileExistsError):
+        sessions.rename_session("original", "remote")
+    assert SessionStore(current.path).exists and SessionStore(remote).exists
+    assert stores.recall.get_or_create_session("remote") == owner.sid
+
+
+@pytest.mark.parametrize("blocker", ["pending", "active", "write_failure"])
+def test_reused_name_checks_live_work_and_rolls_back_before_adopting_any_records(stores, blocker):
+    from agent.runtime.tools.delegate import DelegateMailboxStore
+
+    current = seed(stores)
+    target = sessions.session_path("reused")
+    archived = stores.recall.get_or_create_session("reused")
+    stores.recall.log_message(archived, "user", "independent record")
+    run = stores.tasks.start_run("pending", "review", session_id="reused", session_path=target)["id"]
+    if blocker != "active":
+        stores.tasks.finish_run(run, "completed")
+    store = DelegateMailboxStore(stores.tasks.path)
+    if blocker == "pending":
+        store.upsert(run, {"session_id": "reused", "process_id": "item", "status": "completed"})
+    if blocker == "write_failure":
+        with closing(sqlite3.connect(stores.tasks.path)) as db, db:
+            db.execute("CREATE TRIGGER stop_move BEFORE UPDATE ON task_runs WHEN OLD.session_id='original' "
+                       "BEGIN SELECT raise(ABORT,'refused'); END")
+    before = stores.tasks.get_task(run), store.rows()
+    with pytest.raises(OSError):
+        sessions.rename_session("original", "reused")
+    assert SessionStore(current.path).exists and not SessionStore(target).exists
+    assert stores.recall.get_or_create_session("original") == current.sid
+    assert stores.recall.get_or_create_session("reused") == archived
+    assert before == (stores.tasks.get_task(run), store.rows())
+
+
+def test_an_api_archive_does_not_become_searchable_as_a_local_conversation(stores):
+    current = seed(stores)
+    remote = stores.recall.get_or_create_session("session_api_remote")
+    stores.recall.log_message(remote, "user", "otherendpoint")
+    with pytest.raises(FileExistsError):
+        sessions.rename_session("original", "session_api_remote")
+    assert SessionStore(current.path).exists and stores.recall.get_or_create_session("session_api_remote") == remote
+    assert stores.recall.search("otherendpoint", source_type="api")
+    assert not stores.recall.search("otherendpoint", source_type="astra")
+
+
+@pytest.mark.parametrize("team", [False, True])
+@pytest.mark.parametrize("live", [False, True])
+def test_pre_path_journal_stamps_protect_live_owners_and_release_exited_ones(stores, monkeypatch, team, live):
+    from agent.runtime import process_identity
+    from agent.runtime.agent_team import AgentTeamStore
+
+    record = seed(stores)
+    monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "previous")
+    run = stores.tasks.start_run("older", "historical", session_id="retired")["id"]
+    if team:
+        crew = AgentTeamStore(stores.tasks.path)
+        lead = crew.create_team(run, session_id="retired", name="helpers", goal="", kind="crew")
+    stores.tasks.finish_run(run, "completed")
+    if live:
+        with pytest.raises(FileExistsError):
+            sessions.rename_session("original", "retired")
+        assert stores.tasks.get_task(run)["session_id"] == "retired" and SessionStore(record.path).exists
+        return
+    monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "next")
+    assert sessions.rename_session("original", "retired")
+    retained = stores.tasks.get_task(run)["session_id"]
+    assert retained != "retired" and stores.tasks.get_task(record.task)["session_id"] == "retired"
+    if team:
+        assert crew.get_team(lead["id"])["session_id"] == retained

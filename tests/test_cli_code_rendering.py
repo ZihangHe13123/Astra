@@ -41,6 +41,30 @@ def test_prose_still_formats_around_code_and_literal_control_characters():
     assert "\x1b[1m" in result and "\x1b[3m" in result and "\x1b[36m" in result
 
 
+@pytest.mark.parametrize("text", [
+    "MY_API_KEY", "_foo_bar", "请使用 MY_API_KEY 和 ASTRA_HOME。", "app.user_name_count",
+    "Check this identifier first: _some_longer_identifier", "_reallylongidentifier_name",
+    "agent/__init__.py", "src/_name_/a.py", "2 * 3 * 4",
+    "https://example.test/a_b_c?p=st_x_y", "https://example.test/_path_?id=_value_",
+    "https://example.test/a-b_c_d/foo_bar_baz?tag=__keep__",
+])
+def test_literal_identifiers_and_urls_survive_every_stream_boundary(text):
+    assert strip_ansi(render_text(text)) == text
+    for pos in range(1, len(text)):
+        stream = StreamRenderer(max_buffer=12)
+        actual = stream.feed(text[:pos]) + stream.feed(text[pos:]) + stream.flush()
+        assert strip_ansi(actual) == text, (pos, actual)
+
+
+def test_inline_emphasis_still_works_beside_a_literal_name():
+    text = "MY_API_KEY 旁的 _italic_，以及 *强调*。"
+    assert strip_ansi(render_text(text)) == "MY_API_KEY 旁的 italic，以及 强调。"
+    stream = StreamRenderer()
+    actual = stream.feed("MY") + stream.feed("_API_KEY 旁的 _italic_") + stream.feed("。") + stream.flush()
+    assert strip_ansi(actual) == "MY_API_KEY 旁的 italic。"
+    assert "\x1b[3m" in actual
+
+
 def test_long_code_streams_promptly_and_closing_resets_style():
     stream = StreamRenderer(max_buffer=16)
     chunk = "foo_bar_baz = a**2\n"

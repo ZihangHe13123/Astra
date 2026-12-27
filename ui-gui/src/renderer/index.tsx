@@ -814,7 +814,8 @@ function App() {
       const titles = { ...prefs.titles, [sessionKey]: title };
       await window.astra.preferences({ titles }); savePrefs({ titles });
     } else {
-      await window.astra.sessionAction("delete", entry);
+      const result = await window.astra.sessionAction("delete", entry);
+      if (result?.notice) setToast(result.notice);
       const removed = Object.values(states).filter(s => s.session === entry.name && s.mode === entry.mode).map(s => s.id);
       setStates(old => Object.fromEntries(Object.entries(old).filter(([id]) => !removed.includes(id))));
       if (removed.includes(active) || preview?.session_id === entry.name && preview?.mode === entry.mode) {

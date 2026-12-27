@@ -1,4 +1,4 @@
-import { looksLikeAmount } from "@astra/ui-core/markdown-amount";
+import { isLiteralDollar } from "@astra/ui-core/markdown-amount";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
@@ -122,7 +122,7 @@ function normalizeText(text: string, onFormula?: (start: number, end: number) =>
       const delimiter = "$".repeat(count), end = closeDelimiter(text, delimiter, i + count);
       const body = end < 0 ? "" : text.slice(i + count, end);
       const complete = end >= 0 && (count === 2 || !/\n[\t ]*\n/.test(body));
-      if (complete && (count === 2 || !looksLikeAmount(body, text[end + 1] || ""))) {
+      if (complete && (count === 2 || !isLiteralDollar(body, text[end + 1] || ""))) {
         onFormula?.(i, end + count);
         result += delimiter + literalTeXDollars(body) + delimiter; i = end + count; continue;
       }

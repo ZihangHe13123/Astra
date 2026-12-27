@@ -75,7 +75,21 @@ try {
   }
   assert.deepEqual(pastedImages("real.png", workspace), ["real.png"]);
   assert.deepEqual(pastedImages('"real.png" "missing.jpg"', workspace), []);
+  assert.deepEqual(pastedImages('real.png "missing.jpg"', workspace), []);
   assert.deepEqual(pastedImages(String.raw`\\server\share\a.png`, workspace), []);
+  for (const name of ["first.png copy.jpg", "first.png"]) writeFileSync(join(workspace, name), "fixture");
+  const batch = " first.png copy.jpg  real.png ";
+  const notices: string[] = [];
+  assert.deepEqual(pastedImages(batch, workspace, message => notices.push(message)), ["first.png copy.jpg", "real.png"]);
+  writeFileSync(join(workspace, "copy.jpg"), "different");
+  assert.deepEqual(pastedImages(batch, workspace, message => notices.push(message)), []);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /引号/);
+  assert.deepEqual(pastedImages('"first.png copy.jpg" "real.png"', workspace), ["first.png copy.jpg", "real.png"]);
+  for (const text of ["real.png ".repeat(200), '"real.png" '.repeat(200)]) {
+    assert.deepEqual(pastedImages(text, workspace, message => notices.push(message)), []);
+    assert.match(notices.at(-1)!, /分批/);
+  }
   const literal = insertImageInputValue("literal [Image #1]", "real.png", 0, [], workspace);
   assert.equal(resolveImageInputSubmitText(literal.value, literal.attachments), "real.png literal [Image #1]");
   assert.equal(resolveImageInputSubmitText("  one\n    second   line\n", []), "  one\n    second   line\n");

@@ -197,6 +197,21 @@ def test_only_a_question_without_a_topic_is_bounded_by_its_window():
     assert not plan.allows(FRIDAY.timestamp() + 1)
 
 
+@pytest.mark.parametrize("phrase,inside", [
+    ("今年10月14日", {2}),
+    ("26年10月13日到14日", {2, 3}),
+    ("两三天前", {2, 3}),
+    ("上周一到周三", {9, 10, 11}),
+    ("10月14日到现在", {0, 1, 2}),
+])
+def test_full_date_phrases_filter_the_real_archive(world, phrase, inside):
+    notes = [(0, "早饭煎了鸡蛋"), (1, "看完那部纪录片"), (2, "把自行车送去修了"), (3, "讨论了装修的预算"),
+             (4, "签收了快递"), (8, "搬了书架"), (9, "拿到了体检报告"), (10, "仓库搬迁推迟了"),
+             (11, "采购清单上还缺茶叶"), (12, "整理了相册")]
+    world.say(*notes)
+    assert set(world.ask(phrase + "我们聊了什么")) == {text for d, text in notes if d in inside}
+
+
 @pytest.mark.parametrize("query", [
     "2024年12月25日我们聊了什么", "2024-12-25我们聊了什么", "2024年12月25日到12月26日我们聊了什么",
     "2024年12月25日到2024-12-26我们聊了什么", "2024-12-25到26号我们聊了什么",

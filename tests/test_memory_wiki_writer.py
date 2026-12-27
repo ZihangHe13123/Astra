@@ -391,3 +391,184 @@ def test_whole_pending_digests_daily_or_five_rule(wiki_home):
     assert len(h.notices) == 3
     rows = [{"id": i, "claims": json.dumps([{"kind": "state"}] * n)} for i, n in enumerate((31, 40, 13, 40, 40))]
     assert [[d["id"] for d in block] for block in digest_blocks(rows)] == [[0, 1], [2, 3], [4]]
+
+
+def test_rename_moves_wiki_progress_and_only_new_turns_are_summarized(wiki_home, monkeypatch):
+    from contextlib import closing
+    import sqlite3
+
+    from agent.cli import sessions
+    from agent.runtime.session_recall import turn_receipts
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    h.session()
+    h.on()
+    h.run()
+    [digest] = h.rows("SELECT * FROM wiki_digests")
+    [state] = h.rows("SELECT * FROM wiki_session_work")
+    [citation] = h.rows("SELECT * FROM wiki_citations")
+    assert digest["status"] == "merged" and state["complete"]
+    history = h.command("history")
+    h.sent.clear()
+    sessions.rename_session("desktop", "second")
+    sessions.rename_session("second", "final")
+    [moved] = h.rows("SELECT * FROM wiki_digests")
+    assert moved == {**digest, "session_key": "final", "claims": moved["claims"], "checkpoint": moved["checkpoint"]}
+    assert json.loads(moved["claims"]) == [{**c, "session": "final"} for c in json.loads(digest["claims"])]
+    assert h.rows("SELECT * FROM wiki_session_work") == [{**state, "session_key": "final"}]
+    h.writer = h.new_writer()
+    h.run(manual=True)
+    assert not h.sent and history == h.command("history")
+    # A changed ctime can produce a local empty checkpoint after revalidating the files.
+    assert h.rows("SELECT * FROM wiki_digests WHERE status!='empty'") == [moved]
+    snapshot = h.writer.storage.snapshot([])
+    assert "p1" in snapshot.wiki.pages and snapshot.wiki.claims
+    [current] = h.rows("SELECT * FROM wiki_session_work")
+    assert current["session_key"] == "final" and current["complete"]
+    mid = citation["archive_message_id"]
+    assert f"archive:{mid}" in h.command("show", "p1")
+    with closing(sqlite3.connect(h.archive)) as db:
+        proof = turn_receipts(db, [mid], scope="final")[mid]
+        assert json.loads(moved["checkpoint"]) == {
+            **json.loads(digest["checkpoint"]), "owner_receipt": proof, "owner_moved": 1,
+        }
+        assert db.execute("SELECT source_key, receipt FROM wiki_input_proofs WHERE message_id=?", (mid,)).fetchone() == (
+            "final", proof,
+        )
+    assert h.rows("SELECT receipt FROM wiki_input_receipts") == [{"receipt": proof}]
+
+    h.session("final", [msg("user", "added after rename", h.now - 100),
+                        msg("assistant", "new reply", h.now - 99)], append=True)
+    h.handler = lambda *_: {"claims": []}
+    h.run(manual=True)
+    assert len(h.sent) == 1 and "added after rename" in h.sent[0][1] and "desktop owner" not in h.sent[0][1]
+    assert h.rows("SELECT start_offset FROM wiki_digests ORDER BY id")[-1]["start_offset"] == digest["end_offset"]
+    h.command("undo", "1")
+    assert not h.rows("SELECT * FROM wiki_citations")
+    h.session("desktop", [msg("user", "independent old name", h.now - 95), msg("assistant", "answer", h.now - 94)])
+    h.run(manual=True)
+    assert len(h.sent) == 2 and "independent old name" in h.sent[1][1]
+
+
+@pytest.mark.parametrize("conflict", ["wiki_digests", "wiki_session_work", "abort"])
+def test_wiki_rename_rolls_back_on_a_conflict_or_partial_failure(wiki_home, monkeypatch, conflict):
+    from contextlib import closing
+    import sqlite3
+
+    from agent.cli import sessions
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    original = h.session()
+    h.on()
+    h.run()
+    with h.memory.record_store.core_transaction() as db:
+        if conflict == "abort":
+            db.execute("CREATE TRIGGER refuse_progress BEFORE UPDATE OF session_key ON wiki_session_work "
+                       "BEGIN SELECT raise(ABORT, 'refused'); END")
+        else:
+            db.execute(f"UPDATE {conflict} SET session_key='independent'")
+    if conflict != "abort":
+        # A separate reserved archive is live even before its first turn.
+        h.archive_messages("independent", [])
+
+    def state():
+        with closing(sqlite3.connect(h.archive)) as db:
+            archive = db.execute("SELECT id, source_session_key FROM sessions").fetchall()
+            proofs = db.execute("SELECT * FROM wiki_input_proofs").fetchall()
+        return (archive, proofs, h.rows("SELECT * FROM wiki_digests"), h.rows("SELECT * FROM wiki_session_work"),
+                h.rows("SELECT * FROM wiki_input_receipts"), original.jsonl_path.read_bytes())
+
+    before = state()
+    with pytest.raises(OSError):
+        sessions.rename_session("desktop", "independent")
+    assert state() == before and not sessions.session_exists("independent")
+
+
+def test_wiki_observation_follows_rename_even_without_a_user_receipt(wiki_home, monkeypatch):
+    from agent.cli import sessions
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    h.session(messages=[msg("assistant", "unanswered", h.now - 2000)])
+    h.writer.storage.observe("desktop", "main", "observed")
+    sessions.rename_session("desktop", "renamed")
+    assert h.rows("SELECT session_key,stamp FROM wiki_session_work") == [{"session_key": "renamed", "stamp": "observed"}]
+
+
+@pytest.mark.parametrize("action", ["rename", "retire"])
+def test_pending_wiki_claims_follow_only_an_explicit_rename(wiki_home, monkeypatch, action):
+    from agent.cli import sessions
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    h.session()
+    h.on()
+
+    def postpone(req, packet):
+        h.writer.tick(busy=True)
+        return h.answer(req, packet)
+
+    h.handler = postpone
+    h.run()
+    [pending] = h.writer.storage.pending()
+    if action == "rename":
+        sessions.rename_session("desktop", "moved")
+    else:
+        sessions.delete_session("desktop")
+    h.writer = h.new_writer()
+    h.handler = h.answer
+    h.sent.clear()
+    h.run(manual=True)
+    if action == "rename":
+        assert len(h.sent) == 1 and not h.sent[0][1].startswith("Session:")
+        assert "p1" in h.writer.storage.snapshot([]).wiki.pages
+        assert len(h.writer.storage.history()) == 1
+    else:
+        assert not h.sent and not h.writer.storage.pending() and not h.writer.storage.snapshot([]).wiki.pages
+        assert h.rows("SELECT claims FROM wiki_digests WHERE id=?", (pending["id"],))[0]["claims"] == pending["claims"]
+
+
+@pytest.mark.parametrize("retirement", ["cli", "desktop", "legacy", "observation_only", "digest_only"])
+def test_reusing_a_deleted_wiki_name_does_not_adopt_or_erase_previous_digests(wiki_home, monkeypatch, retirement):
+    from contextlib import closing
+    import sqlite3
+
+    from agent.cli import sessions
+    from agent.ui.session_actions import act
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    original = h.session("retired")
+    h.on()
+    h.run()
+    [previous] = h.rows("SELECT id,claims FROM wiki_digests")
+    if retirement == "cli":
+        sessions.delete_session("retired")
+    elif retirement == "desktop":
+        assert act({"action": "delete", "name": "retired"})["deleted"]
+    else:
+        # Older installs could leave either cursor after the file and its archive disappeared.
+        for file in original.related_paths():
+            file.unlink(missing_ok=True)
+        with closing(sqlite3.connect(h.archive)) as db, db:
+            db.execute("DELETE FROM messages")
+            db.execute("DELETE FROM sessions")
+        with h.memory.record_store.core_transaction() as db:
+            if retirement == "observation_only":
+                db.execute("DELETE FROM wiki_digests")
+            if retirement == "digest_only":
+                db.execute("DELETE FROM wiki_session_work")
+    h.session("fresh")
+    sessions.rename_session("fresh", "retired")
+    assert not h.rows("SELECT id FROM wiki_digests WHERE session_key='retired'")
+    assert not h.rows("SELECT session_key FROM wiki_session_work WHERE session_key='retired'")
+    if retirement != "observation_only":
+        assert h.rows("SELECT id,claims FROM wiki_digests") == [previous]
+    assert not h.writer.storage.snapshot([]).wiki.claims
+    h.sent.clear()
+    h.writer = h.new_writer()
+    h.run(manual=True)
+    prompts = [text for _, text, _ in h.sent if text.startswith("Session:")]
+    assert len(prompts) == 1 and "fresh owner" in prompts[0] and "retired owner" not in prompts[0]

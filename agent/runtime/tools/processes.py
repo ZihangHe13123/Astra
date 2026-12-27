@@ -7,18 +7,20 @@ import json
 import os
 import signal
 import socket
-from contextlib import ExitStack
 import subprocess
+import tempfile
 import time
 import uuid
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Coroutine
+from typing import IO, Any, Callable, Coroutine
 
 from ..supervisor_launch import launch_input
 from ..metrics import runtime_metrics
 from ..workspace_artifacts import ignore_runtime_files
 from ..process_env import direct_python_executable, hidden_process_creationflags, inherited_environment, pid_alive
+from ..process_identity import journal_owner, journal_owner_exited
 
 
 OutputCallback = Callable[[str, str], None]
@@ -62,16 +64,21 @@ class ManagedProcess:
     terminal_emitted: bool = False
     # Whether a tool result has shown the caller this run's end (see mark_reported).
     terminal_reported: bool = False
+    notice_session: str = ""
     remember_private_output: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     external: bool = False
     supervisor_pid: int | None = None
     # Set by the backend that started the supervisor; a recovered one has none.
     supervisor_handle: subprocess.Popen | None = None
+    # Private fallback for a terminal result when the command removed its own
+    # log directory. Never infer a command result from the supervisor exit code.
+    supervisor_receipt: IO[bytes] | None = field(default=None, repr=False, compare=False)
     spec_path: Path | None = None
     cancel_path: Path | None = None
     # Small, JSON-serializable runtime metadata. Callers must not place
     # commands, prompts, credentials, or other sensitive payloads here.
     metadata: dict[str, Any] = field(default_factory=dict)
+    backend_owner: str = ""
 
 
 class ProcessManager:
@@ -92,6 +99,7 @@ class ProcessManager:
         # Set by a host that tells its agent when a run it started ends: the sentence
         # a background result carries instead of the advice to poll, or "".
         self.background_note: Callable[[ManagedProcess], str] | None = None
+        self.reporting_session: Callable[[], str] | None = None
         self._processes: dict[str, ManagedProcess] = {}
         self._loaded_directories: set[Path] = set()
         if recover:
@@ -149,9 +157,9 @@ class ProcessManager:
         )
 
     def load_directory(self, directory: Path) -> None:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if directory in self._loaded_directories:
             return
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._loaded_directories.add(directory)
         for manifest_path in sorted(directory.glob("*.json")):
             try:
@@ -172,6 +180,12 @@ class ProcessManager:
                     recoverable_path.unlink(missing_ok=True)
                 status = str(payload.get("status") or "interrupted")
                 supervisor_pid = int(payload.get("supervisor_pid") or 0) or None
+                backend_owner = str(payload.get("backend_owner") or "")
+                if (not external and status in {"starting", "running"}
+                        and backend_owner and not journal_owner_exited(backend_owner)):
+                    # The project directory is shared. A different backend may
+                    # still be publishing this worker's progress and final receipt.
+                    continue
                 if status in {"starting", "running"} and not (
                     external and self._pid_alive(supervisor_pid)
                 ):
@@ -266,15 +280,25 @@ class ProcessManager:
             "stderr_chars": process.stderr_chars,
             "result": process.result,
             "execution_owner": "supervisor" if process.external else "backend",
+            **({"backend_owner": process.backend_owner} if process.backend_owner else {}),
             "supervisor_pid": process.supervisor_pid,
             "cancel_path": str(process.cancel_path) if process.cancel_path else "",
             "metadata": process.metadata,
         }
 
-    def _persist(self, process: ManagedProcess) -> None:
-        self._atomic_json_write(process.manifest_path, self._manifest_payload(process))
+    def _persist(self, process: ManagedProcess, *, initial: bool = False) -> None:
+        try:
+            self._atomic_json_write(process.manifest_path, self._manifest_payload(process))
+        except FileNotFoundError:
+            # A missing launch record must prevent dispatch. After dispatch,
+            # cleanup of the logs cannot change the outcome of a real command.
+            if initial:
+                raise
 
     def _delete_transient_files(self, process: ManagedProcess) -> None:
+        if process.supervisor_receipt is not None:
+            process.supervisor_receipt.close()
+            process.supervisor_receipt = None
         recoverable_path, visible_path = self._marker_paths(process.process_id, process.manifest_path.parent)
         for path in (
             process.manifest_path,
@@ -301,7 +325,7 @@ class ProcessManager:
             (
                 process
                 for process in self._processes.values()
-                if self.status(process) != "running"
+                if self.status(process) != "running" and (not process.notice_session or process.terminal_reported)
             ),
             key=lambda process: process.completed_at or process.started_at,
         )
@@ -359,11 +383,14 @@ class ProcessManager:
         if not text:
             return
         target = process.stderr_path if stream == "stderr" else process.stdout_path
-        self._append_text(target, text)
-        self._append_text(
-            process.output_path,
-            (f"[{stream}]\n" if stream == "stderr" else "") + text,
-        )
+        try:
+            self._append_text(target, text)
+            self._append_text(
+                process.output_path,
+                (f"[{stream}]\n" if stream == "stderr" else "") + text,
+            )
+        except FileNotFoundError:
+            return  # The sandbox still collects output and the real exit status.
         chars = len(text)
         process.output_chars += chars + (9 if stream == "stderr" else 0)
         if stream == "stderr":
@@ -421,9 +448,10 @@ class ProcessManager:
             stderr_path=stderr_path,
             task_id=task_id,
             metadata=metadata_payload,
+            backend_owner=journal_owner(),
         )
         self._processes[process_id] = process
-        self._persist(process)
+        self._persist(process, initial=True)
         process.task = asyncio.create_task(
             factory(lambda stream, text: self._on_output(process, stream, text)),
             name=f"agent-process-{process_id}",
@@ -492,11 +520,12 @@ class ProcessManager:
         self._processes[process_id] = process
         recoverable_path, _ = self._marker_paths(process_id, directory)
         recoverable_path.touch()
-        self._persist(process)
+        self._persist(process, initial=True)
 
         runner_spec = {
             **spec,
             "parent_pid": os.getpid(),
+            "private_terminal_receipt": True,
             "kind": kind,
             "manifest_path": str(manifest_path),
             "output_path": str(output_path),
@@ -552,7 +581,9 @@ class ProcessManager:
                         kwargs["pass_fds"] = (peer.fileno(),)
                 private_input, sign = stack.enter_context(launch_input(runner_spec))
                 supervisor_log = stack.enter_context(supervisor_log_path.open("ab"))
-                child = subprocess.Popen(command, stdin=private_input, stdout=supervisor_log, stderr=supervisor_log, **kwargs)
+                process.supervisor_receipt = tempfile.TemporaryFile(mode="w+b")
+                child = subprocess.Popen(command, stdin=private_input, stdout=process.supervisor_receipt,
+                                         stderr=supervisor_log, **kwargs)
                 channel = b""
                 if peer is not None:
                     if os.name == "nt":
@@ -647,7 +678,8 @@ class ProcessManager:
         process.visible = True
         if process.external:
             recoverable_path, visible_path = self._marker_paths(process.process_id, process.manifest_path.parent)
-            visible_path.touch()
+            with suppress(FileNotFoundError):
+                visible_path.touch()
             recoverable_path.unlink(missing_ok=True)
         runtime_metrics.increment("background_started_count")
         if process.task is not None and process.task.done():
@@ -716,9 +748,11 @@ class ProcessManager:
         self._emit_terminal(process)
 
     def mark_reported(self, description: dict) -> dict:
-        """Record that a tool result showing ``description`` told its caller the run ended."""
+        """Only the conversation awaiting this result can acknowledge it."""
         process = self._processes.get(str(description.get("process_id") or ""))
-        if process is not None and description.get("status") not in {None, "running"}:
+        if (process is not None and description.get("status") not in {None, "running"}
+                and (not process.notice_session or self.reporting_session is None
+                     or self.reporting_session() == process.notice_session)):
             process.terminal_reported = True
         return description
 
@@ -791,6 +825,28 @@ class ProcessManager:
                 "exit_code": -1,
             }
 
+    @staticmethod
+    def _terminal_receipt(process: ManagedProcess, *, owner_gone: bool) -> dict:
+        """Only a complete reply from the supervisor we started can replace missing logs."""
+        receipt = process.supervisor_receipt
+        if receipt is None:
+            return {}
+        process.supervisor_receipt = None
+        with receipt:
+            if not owner_gone:
+                return {}
+            try:
+                receipt.seek(0)
+                final = json.loads(receipt.read(64 * 1024 * 1024))
+            except (OSError, ValueError, RecursionError):
+                return {}
+            if (isinstance(final, dict) and final.get("process_id") == process.process_id
+                    and final.get("supervisor_pid") == process.supervisor_pid
+                    and final.get("status") in ("completed", "failed", "cancelled")
+                    and isinstance(final.get("result"), dict) and type(final["result"].get("exit_code")) is int):
+                return final
+        return {}
+
     def _refresh_external(self, process: ManagedProcess) -> None:
         def manifest() -> dict:
             try:
@@ -812,6 +868,11 @@ class ProcessManager:
             payload = manifest() or payload
             status = str(payload.get("status") or status)
             owner_gone = status in {"starting", "running"}
+        if owner_gone or status not in {"starting", "running"}:
+            if final := self._terminal_receipt(process, owner_gone=owner_gone):
+                payload = final
+                status = final["status"]
+                owner_gone = False
         # The detached supervisor publishes these counters while appending.
         # Trust them instead of re-reading every artifact on every status poll.
         process.output_chars = int(payload.get("output_chars") or process.output_chars)

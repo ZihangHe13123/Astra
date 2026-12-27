@@ -90,7 +90,12 @@ _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六":
 _COUNT = r"(\d{1,2}|[一二两三四五六七八九十]{1,3})"
 # 晚上周末 and 早上月初 are not 上周 / 上月.
 _LAST = r"(?<![早晚马路身线网楼桌手上])上上?(?:个)?"
+# Keep the end of 基本、版本、日本 attached to the word before 周 or 月.
+_THIS = r"(?:这|(?<![基版日])本)(?:个)?"
 _WEEK = r"(?:周|星期|礼拜)"
+# In 本周日程 or 这周天气 the week is the window, and 日程 or 天气 is the topic.
+_WEEKDAY = r"(?:一(?!共|起|直|条|次|笔|份)|二(?!手)|[三四五六]|日(?!程|报|志|历|常|期|均)|天(?!气|数))"
+_WEEK_END = re.compile(rf"({_LAST}|{_THIS})?{_WEEK}({_WEEKDAY})")
 # ASCII identifiers and longer numbers are not dates. Chinese prose can
 # immediately precede or follow a date without a word boundary.
 _ISO_DATE = re.compile(r"(?<![A-Za-z0-9_])\d{4}-\d{2}-\d{2}(?![A-Za-z0-9_])")
@@ -98,9 +103,11 @@ _DAY = re.compile(r"(\d{1,2})\s*[日号]")
 # A range may mix notation (2024-12-25到26号). A bare day is valid
 # only after the range separator, where its month has already been named.
 _CALENDAR_DATE = re.compile(
-    rf"(?P<iso>{_ISO_DATE.pattern})|(?<![\d年])(?:({_LAST})|(?:(\d{{4}})\s*年\s*)?(\d{{1,2}}))\s*月\s*{_DAY.pattern}"
+    rf"(?P<iso>{_ISO_DATE.pattern})|(?<![\d年])(?:({_LAST})|"
+    rf"(?:((?<![A-Za-z_])(?:\d{{4}}|\d{{2}})|[今去前])\s*年\s*)?(\d{{1,2}}))\s*月\s*{_DAY.pattern}"
 )
 _RANGE_SEPARATOR = re.compile(r"\s*[-到至–—~～]\s*")
+_THROUGH_NOW = re.compile(r"\s*(?:到|至)\s*(?:现在|目前|今天|今(?!年))")
 # Capitalized only: "may 5 people" is not a date.
 _EN_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _EN_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -126,13 +133,26 @@ def _calendar_day(match: re.Match[str], today: datetime, first: datetime | None 
         return datetime.fromisoformat(iso).replace(tzinfo=today.tzinfo)
     if prior:
         return _months_back(today, 2 if prior.startswith("上上") else 1).replace(day=int(d))
-    if year:
-        y = int(year)
+    if year in ("今", "去", "前"):
+        y = today.year - "今去前".index(year)
+    elif year:
+        # Use the standard %y interpretation (1969–2068), including ranges crossing 2000.
+        y = datetime.strptime(year, "%y").year if len(year) == 2 else int(year)
     elif first:
         y = first.year + int(int(m) < first.month)
     else:
         y = today.year - int((int(m), int(d)) > (today.month, today.day))
     return today.replace(year=y, month=int(m), day=int(d))
+
+
+def _apply_window(text: str, first: datetime, end: datetime | None,
+                  span: tuple[int, int], between: str = "") -> tuple[float, float, str]:
+    left, right = span
+    if through := _THROUGH_NOW.match(text, right):
+        end, right = None, through.end()
+    if text[:left].strip() in {"从", "自"}:
+        left = 0
+    return first.timestamp(), end.timestamp() if end else 0.0, " ".join((text[:left], between, text[right:]))
 
 
 def _relative_window(text: str, now: datetime) -> tuple[datetime, datetime | None, tuple[int, int]] | None:
@@ -158,13 +178,31 @@ def _relative_window(text: str, now: datetime) -> tuple[datetime, datetime | Non
     if match := re.search(r"大前天", text):
         return on(day - timedelta(days=3), match)
     if match := re.search(_COUNT + r"\s*天(?:之)?前", text) or re.search(r"\b(\d{1,2}) days? ago\b", text, re.I):
-        return on(day - timedelta(days=_count(match.group(1))), match)
-    if match := re.search(_LAST + _WEEK + "([一二三四五六日天])?", text):
-        start = week - timedelta(weeks=2 if match[0].startswith("上上") else 1)
-        if not match.group(1):
-            return start, start + timedelta(weeks=1), match.span()
-        offset = "一二三四五六".find(match.group(1))
-        return on(start + timedelta(days=offset if offset >= 0 else 6), match)
+        count = match[1]
+        if len(count) == 2 and all(c in _CN_DIGITS for c in count):
+            near, far = (_CN_DIGITS[c] for c in count)
+            if far == near + 1:
+                return day - timedelta(days=far), day - timedelta(days=near - 1), match.span()
+            return None
+        return on(day - timedelta(days=_count(count)), match)
+    if match := re.search(rf"({_LAST}|{_THIS}){_WEEK}({_WEEKDAY})?", text):
+        def week_start(prefix: str) -> datetime:
+            return week - timedelta(weeks=prefix.count("上"))
+
+        def weekday(name: str) -> timedelta:
+            return timedelta(days="一二三四五六日".index(name.replace("天", "日")))
+
+        start = week_start(match[1])
+        if not match[2]:
+            return start, None if start == week else start + timedelta(weeks=1), match.span()
+        first = start + weekday(match[2])
+        if separator := _RANGE_SEPARATOR.match(text, match.end()):
+            if other := _WEEK_END.match(text, separator.end()):
+                last = (week_start(other[1]) if other[1] else start) + weekday(other[2])
+                if last < first:
+                    return None
+                return first, last + timedelta(days=1), (match.start(), other.end())
+        return on(first, match)
     if match := re.search(r"\blast (" + "|".join(_EN_DAYS) + r")\b", text, re.I):
         return on(week - timedelta(days=7) + timedelta(days=_EN_DAYS.index(match.group(1).lower())), match)
     if match := re.search(_COUNT + r"\s*(?:个)?" + _WEEK + r"(?:之)?前", text) or re.search(
@@ -173,7 +211,7 @@ def _relative_window(text: str, now: datetime) -> tuple[datetime, datetime | Non
         return start, start + timedelta(days=7), match.span()
     if match := re.search(r"\blast week\b", text, re.I):
         return week - timedelta(days=7), week, match.span()
-    if match := re.search(r"(?:这|本)(?:个)?" + _WEEK + r"|\bthis week\b", text, re.I):
+    if match := re.search(r"\bthis week\b", text, re.I):
         return week, None, match.span()
     if match := re.search(_COUNT + r"\s*个月(?:之)?前", text) or re.search(r"\b(\d{1,2}) months? ago\b", text, re.I):
         count = _count(match.group(1))
@@ -183,7 +221,7 @@ def _relative_window(text: str, now: datetime) -> tuple[datetime, datetime | Non
         return _months_back(month, count), _months_back(month, count - 1), match.span()
     if match := re.search(r"\blast month\b", text, re.I):
         return _months_back(month, 1), month, match.span()
-    if match := re.search(r"(?:这|本)(?:个)?月|\bthis month\b", text, re.I):
+    if match := re.search(_THIS + r"月|\bthis month\b", text, re.I):
         return month, None, match.span()
     if match := re.search(r"前几天|几天(?:之)?前|\b(?:a )?few days ago\b", text, re.I):
         return day - timedelta(days=7), day, match.span()
@@ -319,13 +357,13 @@ def plan_query(
                 between = original[until:second.start()].strip()
                 until = second.end()
             if first <= last:
-                start, end = first.timestamp(), (last + timedelta(days=1)).timestamp()
-                searchable = " ".join((original[:date.start()], between, original[until:]))
+                start, end, searchable = _apply_window(
+                    original, first, last + timedelta(days=1), (date.start(), until), between,
+                )
         except (ValueError, OverflowError, OSError):
             pass
     elif window := _relative_window(original, now):
-        start, end = window[0].timestamp(), window[1].timestamp() if window[1] else 0.0
-        searchable = original[:window[2][0]] + " " + original[window[2][1]:]
+        start, end, searchable = _apply_window(original, *window)
     elif re.search(r"前天|\bday before yesterday\b", original, re.I):
         start, end = (day - timedelta(days=2)).timestamp(), (day - timedelta(days=1)).timestamp()
     elif re.search(r"昨天|\byesterday\b", original, re.I):

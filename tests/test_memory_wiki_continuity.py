@@ -419,3 +419,38 @@ def test_retry_and_snapshot_keep_each_source_guard(wiki_home, kind, change):
     assert ("EARLY" in result) == (change == "unchanged")
     assert not h.rows("SELECT id FROM wiki_digests WHERE status='digest_retry'")
     assert not take(h, manual=True)
+
+
+@pytest.mark.parametrize("kind", ["completion", "pending", "late"])
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_rename_rebinds_only_an_unchanged_owners_late_evidence(wiki_home, monkeypatch, kind, withdrawn):
+    import sqlite3
+
+    from agent.cli import sessions
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    t = start(h)
+    opening = user(t, "ORIGINAL_OPENING")
+    if kind == "late":
+        opening[1] = msg("assistant", "", t + 1, tool_calls=[call("execute_shell", {"command": "true"}, "c1")])
+    h.session(messages=opening)
+    assert "ORIGINAL_OPENING" in take(h)
+    if kind == "pending":
+        h.session(messages=completion(t + 4), append=True)
+        assert not take(h)
+    if withdrawn:
+        with closing(sqlite3.connect(h.archive)) as db, db:
+            db.execute("UPDATE messages SET content='withdrawn' WHERE id=1")
+    sessions.rename_session("desktop", "renamed")
+    h.writer = h.new_writer()
+    if kind == "late":
+        h.session("renamed", [msg("tool", "REPORT_ONLY", t + 6, tool_call_id="c1"),
+                              msg("assistant", "CONFIRM_ONLY", t + 7)], append=True)
+    elif kind == "completion":
+        h.session("renamed", completion(t + 6), append=True)
+    h.session("renamed", user(t + 20, "CURRENT_OWNER"), append=True)
+    sent = take(h, manual=True)
+    assert "CURRENT_OWNER" in sent and "ORIGINAL_OPENING" not in sent
+    assert sent.count("REPORT_ONLY") == sent.count("CONFIRM_ONLY") == int(not withdrawn)
+    assert not take(h, manual=True)

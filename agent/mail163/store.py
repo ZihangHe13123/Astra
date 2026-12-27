@@ -5,7 +5,7 @@ import os
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -343,27 +343,51 @@ class MailStore:
 
     def read(self, account: str, folder: str, uidvalidity: int, uid: int) -> dict[str, object] | None:
         with self._session() as db:
-            row = db.execute(
-                f"""
-                SELECT {_MESSAGE_COLUMNS} FROM messages
-                WHERE account = ? AND folder = ? AND uidvalidity = ? AND uid = ?
-                """,
-                (account, folder, uidvalidity, uid),
-            ).fetchone()
-            if row is None:
-                return None
-            attachments = db.execute(
-                """
-                SELECT part_id, filename, content_type, size, downloaded_path
-                FROM attachments
-                WHERE account = ? AND folder = ? AND uidvalidity = ? AND uid = ?
-                ORDER BY part_id
-                """,
-                (account, folder, uidvalidity, uid),
-            ).fetchall()
+            return self._read_message(db, (account, folder, uidvalidity, uid))
+
+    def _read_message(self, db: sqlite3.Connection, key: tuple[str, str, int, int]) -> dict[str, object] | None:
+        row = db.execute(
+            f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE account=? AND folder=? AND uidvalidity=? AND uid=?", key,
+        ).fetchone()
+        if row is None:
+            return None
+        attachments = db.execute(
+            "SELECT part_id, filename, content_type, size, downloaded_path FROM attachments "
+            "WHERE account=? AND folder=? AND uidvalidity=? AND uid=? ORDER BY part_id", key,
+        ).fetchall()
         result = self._message_dict(row)
         result["attachments"] = [self._attachment_dict(attachment_row) for attachment_row in attachments]
         return result
+
+    def replace_cached_text(
+        self, account: str, original: dict[str, object], message: RemoteMessage,
+    ) -> dict[str, object] | None:
+        """Commit a complete repair only if the cached UID survived the network round trip unchanged."""
+        self._require_writable()
+        key = account, message.folder, message.uidvalidity, message.uid
+        with self._session() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (message.fetch_error or original["remote_removed"]
+                    or not db.execute("SELECT 1 FROM folders WHERE account=? AND folder=? AND uidvalidity=?",
+                                      key[:3]).fetchone()
+                    or self._read_message(db, key) != original):
+                return None
+            # A single-message repair must not change read flags, advance the
+            # folder's watermark, or mark other messages remotely removed.
+            flags = original["flags"]
+            if not isinstance(flags, tuple):
+                return None
+            # A successful text fetch can still omit INTERNALDATE or Date.
+            # Keep known dates and the cached ordering of the original UID.
+            received = original["received_at"]
+            repaired = replace(
+                message, flags=flags, sent_at=str(original["sent_at"] or message.sent_at),
+                received_at=received if isinstance(received, (int, float)) and received else message.received_at,
+            )
+            self._upsert_message(db, account, repaired)
+            self._replace_attachments(db, *key, message.attachments)
+            db.execute("DELETE FROM fetch_retries WHERE account=? AND folder=? AND uidvalidity=? AND uid=?", key)
+            return self._read_message(db, key)
 
     def legacy_ref_owner(self, folder: str, uidvalidity: int, uid: int) -> str | None:
         with self._session() as db:

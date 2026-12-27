@@ -4722,7 +4722,8 @@ class ReActAgent(AgentBase):
             stream_phase = uuid.uuid4().hex
             prune_sources()
             background_delegates_running = False
-            if self.delegate_mailbox is not None and task_id:
+            # Minimal and Work can have the same saved name. Only Work has subagents.
+            if self.delegate_mailbox is not None and task_id and not self.minimal_mode:
                 drain_for = getattr(self.delegate_mailbox, "drain_for", None)
                 envelopes = (
                     self.delegate_mailbox.drain_for(str(task_id), self.context.session_scope)
@@ -5628,7 +5629,7 @@ class ReActAgent(AgentBase):
                     })
                     break
                 continue
-            if self.delegate_mailbox is not None and task_id:
+            if self.delegate_mailbox is not None and task_id and not self.minimal_mode:
                 drain_for = getattr(self.delegate_mailbox, "drain_for", None)
                 envelopes = (
                     self.delegate_mailbox.drain_for(str(task_id), self.context.session_scope)

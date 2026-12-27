@@ -1078,3 +1078,78 @@ def test_a_large_mailbox_caches_its_newest_messages_first_and_only_newer_ones_la
     # Two new messages arrived; the 95 older ones are not backfilled.
     assert client.fetch_calls[-1] == ("INBOX", {101, 102, 103})
     assert [item["uid"] for item in service.recent(refresh=False, limit=50)["items"]][:3] == [103, 102, 101]
+
+
+@pytest.mark.parametrize("case", ["account", "folder", "generation", "uid", "removed", "offline"])
+def test_refetch_requires_an_existing_live_message_of_that_account_without_a_server_scan(config, seeded_store, case):
+    if case == "removed":
+        seeded_store.apply_folder_sync(ACCOUNT, "INBOX", 10, {2}, [], {}, 120.0)
+    if case in ("account", "offline"):
+        config = replace(config, account="other@example.invalid" if case == "account" else "")
+    factory = ClientFactory(default_client())
+    service = MailService(config, store=seeded_store, client_factory=factory)
+    before = seeded_store.read(ACCOUNT, "INBOX", 10, 1)
+    with pytest.raises(MailError):
+        service.refetch("sent" if case == "folder" else "INBOX", 11 if case == "generation" else 10,
+                        9 if case == "uid" else 1)
+    assert not factory.calls and seeded_store.read(ACCOUNT, "INBOX", 10, 1) == before
+
+
+@pytest.mark.parametrize("case", ["success", "missing_dates", "folder", "uid", "generation", "message_id", "missing_part",
+                                  "lost_body", "concurrent_update", "concurrent_reset", "storage_error"])
+def test_single_refetch_is_account_bound_and_rechecks_the_cache_before_commit(config, seeded_store, case):
+    import sqlite3
+    from contextlib import closing
+
+    key = ACCOUNT, "INBOX", 10, 2
+    seeded_store.mark_attachment_downloaded(*key, "2", config.project_root / "download.pdf")
+    before = seeded_store.read(*key)
+    other = "other@example.invalid"
+    seeded_store.apply_folder_sync(other, "INBOX", 10, {2}, [message("INBOX", 10, 2, subject="private")], {}, 120.)
+    untouched = [(k, seeded_store.read(*k)) for k in (
+        (ACCOUNT, "INBOX", 10, 1), (ACCOUNT, "已发送", 20, 8), (other, "INBOX", 10, 2),
+    )]
+    valid = replace(message("INBOX", 10, 2, subject="corrected", received_at=102.,
+                            attachments=(AttachmentMeta("2", "report.pdf", "application/pdf", 9),)), flags=(r"\Seen",))
+    if case == "storage_error":
+        with closing(sqlite3.connect(config.database_path)) as db, db:
+            db.execute("CREATE TRIGGER refuse BEFORE UPDATE ON attachments BEGIN SELECT raise(ABORT,'private'); END")
+    requests = []
+
+    class Client(ScriptedClient):
+        def refetch_message(self, folder, uidvalidity, uid):
+            requests.append((folder, uidvalidity, uid))
+            if case == "concurrent_update":
+                seeded_store.apply_folder_sync(ACCOUNT, "INBOX", 10, {1, 2}, [replace(valid, subject="winner")], {}, 150.)
+            if case == "concurrent_reset":
+                seeded_store.apply_folder_sync(ACCOUNT, "INBOX", 11, {2}, [replace(valid, uidvalidity=11)], {}, 160.)
+            changes = {
+                "folder": {"folder": "已发送"}, "uid": {"uid": 1}, "generation": {"uidvalidity": 11},
+                "message_id": {"message_id": "<another>"}, "missing_part": {"attachments": ()},
+                "missing_dates": {"received_at": 0., "sent_at": ""},
+                "lost_body": {"body_text": "", "fetch_error": "body"},
+            }
+            return replace(valid, **changes.get(case, {}))
+
+    client = Client(snapshots={})
+    service = MailService(config, store=seeded_store, client_factory=ClientFactory(client))
+    if case in {"success", "missing_dates"}:
+        result = service.refetch("inbox", 10, 2)
+        assert result["item"]["subject"] == "corrected"
+        assert result["item"]["unread"] == before["unread"] and result["item"]["flags"] == before["flags"]
+        assert result["item"]["received_at"] == before["received_at"] and result["item"]["sent_at"] == before["sent_at"]
+        assert result["item"]["attachments"][0]["downloaded_path"] == str(config.project_root / "download.pdf")
+    else:
+        with pytest.raises(MailError) as exc:
+            service.refetch("inbox", 10, 2)
+        assert "private" not in str(exc.value)
+        reopened = MailStore(config.database_path)
+        if case == "concurrent_update":
+            assert reopened.read(*key)["subject"] == "winner"
+        elif case == "concurrent_reset":
+            assert reopened.read(*key)["remote_removed"] and reopened.read(ACCOUNT, "INBOX", 11, 2)
+        else:
+            assert reopened.read(*key) == before
+    assert requests == [("INBOX", 10, 2)] and not client.fetch_calls and not client.attachment_calls
+    if case != "concurrent_reset":
+        assert all(seeded_store.read(*k) == item for k, item in untouched)

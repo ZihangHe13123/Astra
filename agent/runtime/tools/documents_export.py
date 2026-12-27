@@ -121,19 +121,30 @@ def _clean_src(raw: str) -> str:
 
 def _markdown_parser(*, html: bool = False):
     from markdown_it import MarkdownIt
-    from markdown_it.rules_block import reference
+    from markdown_it.rules_block import paragraph, reference
 
     parser = MarkdownIt("commonmark", {"html": html, "store_labels": True}).enable(["table", "strikethrough"])
 
-    def ordinary_reference(state, start, end, silent):
+    def reference_or_footnote(state, start, end, silent):
         # GFM treats [^id]: as a footnote. Do not let CommonMark hide its
         # contents (including images) in the table of link definitions.
         pos = state.bMarks[start] + state.tShift[start]
-        if state.src.startswith("[^", pos):
+        if not state.src.startswith("[^", pos):
+            return reference(state, start, end, silent)
+        if state.blkIndent or not re.match(r"\[\^[^\]\s]+\]:", state.src[pos:state.eMarks[start]]):
             return False
-        return reference(state, start, end, silent)
+        if not silent:
+            paragraph(state, start, end, False)
+            # After a blank line the next four spaces belong to the note.
+            # Let the block parser distinguish its paragraphs from code.
+            state.blkIndent = 4
+            try:
+                state.md.block.tokenize(state, state.line, end)
+            finally:
+                state.blkIndent = 0
+        return True
 
-    parser.block.ruler.at("reference", ordinary_reference)
+    parser.block.ruler.at("reference", reference_or_footnote)
     return parser
 
 
@@ -295,6 +306,8 @@ def _checked_pandoc_tree(pandoc: str, source: Path, images: dict[str, Path], *, 
                   timeout=60, cwd=source.parent)
     if parsed.returncode or not tree.is_file():
         raise ExportError("invalid_image_reference", "Pandoc could not safely inspect the document images.")
+    normalize = _markdown_parser().normalizeLink if markdown_it_available() else str
+    staged: dict[Path, str] = {}
     try:
         document = json.loads(tree.read_text(encoding="utf-8"))
         pending = [document]
@@ -307,11 +320,18 @@ def _checked_pandoc_tree(pandoc: str, source: Path, images: dict[str, Path], *, 
                 if node.get("t") != "Image":
                     continue
                 target = node["c"][2]
-                approved = _lookup(images, target[0])
+                # Pandoc keeps Unicode and spaces that markdown-it encodes.
+                approved = images.get(normalize(target[0])) if isinstance(target[0], str) else None
                 if approved is None:
                     raise ExportError("invalid_image_reference", "Pandoc found an unchecked image destination.")
                 if not html:
-                    target[0] = approved.absolute().as_uri()
+                    # A file: URI can make Pandoc open a different, literally
+                    # percent-encoded filename. Supply only the approved bytes.
+                    if approved not in staged:
+                        name = f"image-{len(staged)}{approved.suffix.lower()}"
+                        shutil.copyfile(approved, source.parent / name)
+                        staged[approved] = name
+                    target[0] = staged[approved]
         # Render this exact tree. Never resolve a Markdown reference a second time.
         tree.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
     except (OSError, ValueError, IndexError, KeyError, TypeError, RecursionError) as exc:
@@ -335,13 +355,16 @@ def export_with_pandoc(
     with tempfile.TemporaryDirectory(prefix="astra-export-") as work:
         source = Path(work) / "input.md"
         source.write_text(markdown, encoding="utf-8")
+        resources = base_dir
         if "![" in markdown:
             source = _checked_pandoc_tree(pandoc, source, images, html=fmt == "html")
+            if fmt != "html":
+                resources = source.parent
         target = Path(work) / f"output{SUFFIXES['html' if fmt == 'html' else 'docx']}"
         args = [
             pandoc, str(source), "--from", "json" if source.suffix == ".json" else "gfm",
             "--to", "html5" if fmt == "html" else "docx",
-            "--output", str(target), f"--resource-path={base_dir}",
+            "--output", str(target), f"--resource-path={resources}",
         ]
         if fmt == "html":
             args += ["--standalone", "--metadata", f"title={title or output.stem}"]

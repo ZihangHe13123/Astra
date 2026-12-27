@@ -40,6 +40,8 @@ from .process_env import browser_child_environment, hidden_process_creationflags
 from .browser_session import BackendCapabilities, BrowserNavigationError
 
 logger = logging.getLogger(__name__)
+_MANUAL_DIALOG_MESSAGE = "A browser dialog is waiting for your response."
+_DIALOG_ACK_SECONDS = 0.25
 
 # Chrome/Edge candidate paths (Windows/WSL paths, macOS bundles, then Linux)
 _CHROME_CANDIDATES = [
@@ -461,6 +463,8 @@ class CdpConnection:
         self._event_waiters: dict[str, list[asyncio.Future]] = {}
         self._action_lock = asyncio.Lock()
         self._dialogs: list[dict] | None = None
+        self._prior_dialogs: list[dict] | None = None
+        self._manual_dialog = False
         self._dialog_tasks: set[asyncio.Task] = set()
         self._page_ws_url = page_ws_url
         self._browser_ws_url = browser_ws_url
@@ -586,6 +590,7 @@ class CdpConnection:
             reader.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await reader
+        await self._reset_dialogs()
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -908,8 +913,15 @@ class CdpConnection:
                         else:
                             future.set_result(msg.get("result", {}))
                 method = msg.get("method")
-                if method == "Page.javascriptDialogOpening" and self._dialogs is not None:
+                if method == "Page.javascriptDialogOpening":
                     self._opened_dialog(msg.get("params") or {})
+                elif method == "Page.javascriptDialogClosed":
+                    self._manual_dialog = False
+                elif method == "Page.frameNavigated":
+                    frame = (msg.get("params") or {}).get("frame") or {}
+                    if not frame.get("parentId"):
+                        self._prior_dialogs = None
+                        self._manual_dialog = False
                 if method and method in self._event_waiters:
                     waiters = self._event_waiters.pop(method)
                     for waiter in waiters:
@@ -926,21 +938,33 @@ class CdpConnection:
 
     def _opened_dialog(self, params: dict) -> None:
         """Resolve a script dialog without blocking the reader that receives its acknowledgement."""
-        assert self._dialogs is not None
+        delayed = self._dialogs is None
+        dialogs = self._prior_dialogs if delayed else self._dialogs
+        if dialogs is None:
+            if not self._headless:
+                # An idle visible tab may be in human hands. Do not answer its
+                # prompt or leave an outstanding renderer read waiting on it.
+                self._manual_dialog = True
+                for future in self._pending.values():
+                    if not future.done():
+                        future.set_exception(RuntimeError(_MANUAL_DIALOG_MESSAGE))
+            return
         kind = str(params.get("type") or "unknown")
         message = str(params.get("message") or "")
         receipt: dict[str, Any] = {"type": kind, "message": message[:2048], "action": "unconfirmed"}
         if len(message) > 2048:
             receipt["truncated"] = True
-        if len(self._dialogs) < 8:
-            self._dialogs.append(receipt)
+        if len(dialogs) < 8:
+            dialogs.append(receipt)
 
         async def respond():
             # A click is not consent to a follow-up confirmation, text prompt
             # or departure with unsaved changes. Only alert has no choice.
             accept = kind == "alert"
             try:
-                await self.send("Page.handleJavaScriptDialog", {"accept": accept})
+                # A delayed reply has no active action to bound its lifetime.
+                async with asyncio.timeout(_DIALOG_ACK_SECONDS if delayed else None):
+                    await self.send("Page.handleJavaScriptDialog", {"accept": accept})
             except Exception:
                 return  # Never repeat an uncertain dialog response.
             receipt["action"] = "accepted" if accept else "dismissed"
@@ -948,6 +972,22 @@ class CdpConnection:
         task = asyncio.create_task(respond())
         self._dialog_tasks.add(task)
         task.add_done_callback(self._dialog_tasks.discard)
+
+    async def _cancel_dialog_tasks(self) -> None:
+        pending = tuple(self._dialog_tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _reset_dialogs(self) -> None:
+        self._manual_dialog = False
+        self._dialogs = self._prior_dialogs = None
+        await self._cancel_dialog_tasks()
+
+    def _include_prior_dialogs(self, result: dict[str, Any]) -> None:
+        if self._prior_dialogs:
+            result["prior_dialogs"], self._prior_dialogs = self._prior_dialogs, []
 
     def _event_future(self, method: str) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
@@ -958,6 +998,8 @@ class CdpConnection:
         """Send a CDP command and wait for its response."""
         if not self.is_connected:
             raise RuntimeError("CDP not connected. Call start() first.")
+        if self._manual_dialog and method != "Page.handleJavaScriptDialog":
+            raise RuntimeError(_MANUAL_DIALOG_MESSAGE)
 
         self._msg_id += 1
         msg_id = self._msg_id
@@ -1023,29 +1065,36 @@ class CdpConnection:
         params = dict(args)  # Capture request-local approval before the first await.
         writing = operation in {"click", "type", "fill", "check", "select"}
         if not writing:
-            return await self._run_page_operation(operation, params, writing=False)
-        # A dialog carries no command ID. Keep one write per page in flight,
-        # and never answer dialogs from an idle or handed-off browser.
+            result = await self._run_page_operation(operation, params)
+            if operation != "probe" and self._prior_dialogs:
+                if self._dialog_tasks:
+                    await asyncio.wait(tuple(self._dialog_tasks), timeout=_DIALOG_ACK_SECONDS)
+                self._include_prior_dialogs(result)
+            return result
+        # A dialog carries no command ID. Keep one write per page in flight.
         async with self._action_lock:
             dialogs: list[dict] = []
-            self._dialogs = dialogs
             try:
-                result = await self._run_page_operation(operation, params, writing=True)
-                self._dialogs = None
+                result = await self._run_page_operation(operation, params, dialogs=dialogs)
                 if self._dialog_tasks:
-                    await asyncio.wait(self._dialog_tasks, timeout=0.25)
+                    await asyncio.wait(tuple(self._dialog_tasks), timeout=_DIALOG_ACK_SECONDS)
                 if dialogs:
                     result["dialogs"] = dialogs
+                self._include_prior_dialogs(result)
+                # Timers may open a modal long after a click returned. Only a
+                # headless tab has no person who can dismiss that modal.
+                if (self._headless and result.get("dispatch_state") != "not_dispatched"
+                        and result.get("status") not in {"error", "navigated"}):
+                    self._prior_dialogs = []
                 return result
             finally:
                 self._dialogs = None
-                pending = tuple(self._dialog_tasks)
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                await self._cancel_dialog_tasks()
 
-    async def _run_page_operation(self, operation: str, params: dict[str, Any], *, writing: bool) -> dict[str, Any]:
+    async def _run_page_operation(
+        self, operation: str, params: dict[str, Any], *, dialogs: list[dict] | None = None,
+    ) -> dict[str, Any]:
+        writing = dialogs is not None
         before_url = ""
         dispatched = False
         try:
@@ -1065,6 +1114,10 @@ class CdpConnection:
             if injected.get("exceptionDetails"):
                 raise RuntimeError("Page helper injection failed")
             expression = f"globalThis.__astraBrowserPage({json.dumps(operation)}, {json.dumps(params)})"
+            # A queued dialog can surface while preparing the isolated world.
+            # It cannot have been triggered by an input we haven't sent yet.
+            if writing:
+                self._dialogs = dialogs
             dispatched = writing
             result = await self.send("Runtime.evaluate", {
                 "expression": expression, "contextId": context_id,
@@ -1185,6 +1238,7 @@ class CdpConnection:
                 await self._reader_task
             except (asyncio.CancelledError, Exception):
                 pass
+        await self._reset_dialogs()
         if self._ws:
             try:
                 await self._ws.close()

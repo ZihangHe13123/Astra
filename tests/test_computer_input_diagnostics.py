@@ -3,7 +3,7 @@
 import pytest
 
 from agent.runtime.computer_protocol import (
-    ComputerAction, ComputerActionOutcome, KeyboardFailureDiagnostics,
+    ComputerAction, ComputerActionOutcome, ComputerErrorCode, KeyboardFailureDiagnostics,
 )
 from agent.runtime.tools.computer import _model_action_metadata
 
@@ -103,6 +103,12 @@ def test_text_dispatch_inconsistent_counts_omit_text_and_warn(action, d, u, capl
     assert "private text" not in warning.getMessage()
 
 
+@pytest.mark.parametrize("code", list(ComputerErrorCode))
+def test_keyboard_diagnostic_causes_use_the_protocol_error_vocabulary(code):
+    raw = {**DIAGNOSTICS, "cause": code.value}
+    assert KeyboardFailureDiagnostics.from_mapping(raw).to_mapping() == raw
+
+
 def test_keyboard_failure_diagnostics_round_trip_without_claiming_effect():
     raw = {"index": 0, "ok": False, "error_code": "unknown_outcome", "input_diagnostics": DIAGNOSTICS}
     parsed = ComputerActionOutcome.from_mapping(raw, expected_index=0)
@@ -130,6 +136,9 @@ def test_keyboard_failure_diagnostics_reject_and_do_not_expose_malformed_data(pa
         {"index": 0, "ok": False, "error_code": "unknown_outcome", "input_diagnostics": payload},
     ]})
     assert "input_diagnostics" not in public["outcomes"][0]
+    failure = {"index": 0, "ok": False, "error_code": "text_composition_active"}
+    parsed = ComputerActionOutcome.from_mapping({**failure, "input_diagnostics": payload}, expected_index=0)
+    assert parsed.to_mapping() == failure
 
 
 def test_keyboard_failure_diagnostics_are_not_allowed_on_success():
