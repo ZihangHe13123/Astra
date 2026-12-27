@@ -108,13 +108,16 @@ def test_timed_out_goal_only_retries_after_explicit_check_even_after_restart(tmp
         "from pathlib import Path\nimport time\n"
         "p = Path('checks.txt')\nfirst = not p.exists()\n"
         "with p.open('a') as f: f.write('run\\n')\n"
-        "if first: time.sleep(5)\n",
+        "if first: time.sleep(15)\n",
         encoding="utf-8",
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), GoalEndpoint)
     server.judges = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    command = "python verify.py"
+    # The first check must record a real side effect before timing out. On Windows the
+    # interpreter alone can take more than a second to start on a cold runner.
+    command = "python -I -S verify.py"
+    check_timeout = "5" if sys.platform == "win32" else "1"
 
     def launch(name):
         profile = tmp_path / name
@@ -123,7 +126,7 @@ def test_timed_out_goal_only_retries_after_explicit_check_even_after_restart(tmp
             profile, server.server_port, "gated-goal", workdir=workspace, env_overrides={
                 "GOAL_MODE_ENABLED": "true", "ASTRA_CHANNEL_CONFIG": str(tmp_path / "unused.json"),
                 "ASTRA_HOME": str(tmp_path / "state"), "AGENT_TASK_DB": str(tmp_path / "tasks.db"),
-                "AGENT_SESSION_DIR": str(tmp_path / "sessions"), "ASTRA_GOAL_CHECK_TIMEOUT": "1",
+                "AGENT_SESSION_DIR": str(tmp_path / "sessions"), "ASTRA_GOAL_CHECK_TIMEOUT": check_timeout,
             },
         )
 

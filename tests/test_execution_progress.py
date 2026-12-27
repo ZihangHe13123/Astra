@@ -91,7 +91,8 @@ def test_last_twenty_are_scoped_to_the_selected_delivery_and_counts_include_olde
 
 
 @pytest.mark.parametrize("bad", [
-    b'{"type":"step","call":', b'x' * 200_000 + b'\n', step(1, 2, file="/private/x/SECRET.md"),
+    b'{"type":"step","call":', pytest.param(b'x' * 200_000 + b'\n', id="oversized-record"),
+    step(1, 2, file="/private/x/SECRET.md"),
     step(1, 2, category="SECRET"), step(1, float("nan")), step(None, 12), step(2, 12, file=".env"),
     step(1, 2, status="SECRET"), step(1, 1, file="x\\u202epdf.txt"), step(1, 2, file="secret_key.txt"),
 ])

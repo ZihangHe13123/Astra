@@ -1045,7 +1045,8 @@ def test_external_memory_database_keeps_committed_wal_even_with_a_custom_name(tm
     home = tmp_path / "state"
     home.mkdir()
     target = tmp_path / filename
-    (home / ".env").write_text(f'AGENT_MEMORY_PATH="{target}"\n')
+    # A double-quoted dotenv value treats Windows separators such as \t and \f as escapes.
+    (home / ".env").write_text(f'AGENT_MEMORY_PATH="{target.as_posix()}"\n', encoding="utf-8")
     out = tmp_path / "all.zip"
     with closing(sqlite3.connect(target)) as db:
         db.execute("CREATE TABLE notes(value)")
