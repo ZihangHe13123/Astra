@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PhoneClient } from "../src/phone/client.js";
-import type { PhoneStreamPosition } from "../src/phone-protocol.js";
+import { parseEventStream, type PhoneStreamPosition } from "../src/phone-protocol.js";
 import { uploadName } from "../src/main/phone-gateway.js";
 import { memory, pairedClient, setup, until } from "./phone-fixture.js";
 
@@ -92,6 +92,43 @@ test("the stream says when it is ready, resumes where it stopped, and asks for a
     await late.done;
     assert.deepEqual(late.seen.map(item => item.data), [{ reload: true }]);
   } finally { await gateway.dispose(); }
+});
+
+test("a phone buffering the last write sees the end of a review without waiting for another event", async () => {
+  const { devices, gateway, base } = await setup();
+  const controller = new AbortController();
+  try {
+    const { token } = await pairedClient(devices, base);
+    const response = await fetch(base + "/api/events", {
+      headers: { Authorization: "Bearer " + token }, signal: controller.signal,
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    const seen: { id?: number; data: string }[] = [];
+    // WebKit can hold back the most recent chunk until the next one is written.
+    async function receive() {
+      let pending = "", buffer = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        const parsed = parseEventStream(buffer + pending);
+        buffer = parsed.rest;
+        pending = value;
+        seen.push(...parsed.events);
+      }
+    }
+    const reading = receive().catch(error => { if (!controller.signal.aborted) throw error; });
+    try {
+      await until(() => seen.length > 0, "initial snapshot can start");
+      assert.equal(JSON.parse(seen[0].data).ready, true);
+      gateway.publish({ refresh: true });
+      const final = { runtime: "personal", revision: 2, event: { type: "task_status", task: { status: "completed" } } };
+      gateway.publish(final);
+      await until(() => seen.length >= 3, "the final task status arrives while the desktop is idle");
+      assert.deepEqual(seen.slice(1).map(row => row.id), [1, 2]);
+      assert.deepEqual(JSON.parse(seen[2].data), final);
+    } finally { controller.abort(); await reading; }
+  } finally { controller.abort(); await gateway.dispose(); }
 });
 
 test("after the desktop restarts, a phone resuming from before reloads instead of missing what changed", async () => {
