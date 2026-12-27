@@ -389,7 +389,8 @@ public enum AppshotTransactionOutcome: Equatable, Sendable {
           .init(
             type: "status", version: 1, requestId: command.requestId, brokerId: registry.instanceID,
             sessionId: command.sessionId, enabled: controller.settings.enabled,
-            chord: controller.settings.shortcut.description, registration: registration,
+            chord: controller.settings.shortcut.description,
+            registration: registration == "registered" && !controller.isRegistered ? "unavailable" : registration,
             connectedTuis: registry.connectedCount,
             permission: permission() == "ready" ? "ready" : "unavailable",
             appshotCount: min(4, state.count), canAccept: state.canAccept && state.count < 4)),

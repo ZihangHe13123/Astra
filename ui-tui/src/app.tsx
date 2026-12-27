@@ -23,7 +23,7 @@ import { maskSecrets } from "@astra/ui-core/secret-mask";
 import { processRowCells, toolRowCells } from "./tool-row.js";
 import { gapLine, noticeItem, TranscriptFlow, type FlowGap, type FlowItem } from "./transcript-flow.js";
 import {
-  createBackendEventReceiver, earlierTaskEvent, EventDeliveryState, taskStartOf, terminalTaskStatus,
+  createBackendEventReceiver, earlierTaskEvent, EventDeliveryState, sessionStorageScope, taskStartOf, terminalTaskStatus, withApprovalOwner,
   unscopedDoneDuringTask, writeProtocolDiagnostic, type TaskStart,
 } from "./backend-protocol.js";
 import { RuntimeTiming } from "./runtime-timing.js";
@@ -47,6 +47,7 @@ import { Text, plainTerminalText } from "./terminal-label.js";
 import stringWidth from "string-width";
 import { spawn } from "child_process";
 import { createInterface } from "readline";
+import { readBackendLines } from "@astra/ui-core/node/backend-lines";
 import { InputBar, type AppshotInputHandle } from "./components/input-bar.js";
 import { RewindPicker } from "./components/rewind-picker.js";
 import type { RewindAction, RewindScope, RewindResult } from "./types.js";
@@ -239,6 +240,7 @@ const MAX_RESTORED_RENDER_LINES = Math.max(
   200,
   Number(process.env.TUI_MAX_RESTORED_LINES ?? process.env.TUI_MAX_RENDER_LINES ?? "2500") || 2500,
 );
+const MISSING_TOOL_RECEIPT = "任务已结束，部分工具回执缺失，结果待核实。";
 const MAX_TOOL_RESULTS = Math.max(10, Number(process.env.TUI_MAX_TOOL_RESULTS ?? "100") || 100);
 const ENTER_ALTERNATE_SCREEN = "\x1b[?1049h\x1b[2J\x1b[H";
 const LEAVE_ALTERNATE_SCREEN = "\x1b[?1049l";
@@ -415,7 +417,7 @@ export function submitStreamLifecyclePolicy(
   text: string,
   timelineCommand: ReturnType<typeof resolveTimelineCommand> = resolveTimelineCommand(text, false),
 ): SubmitStreamLifecycle {
-  if (networkControl(text) || timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
+  if (networkControl(text) || timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|approval|voice|help|memory\s+(?:consolidation|recent))(?:\s|$)/i.test(text.trim())) {
     return "preserve";
   }
   return "clear";
@@ -687,6 +689,17 @@ export function formatVisionPreprocessMessage(event: VisionPreprocessEvent): str
   return event.message ? `[vision] ${event.message}` : null;
 }
 
+function matchesTurn(event: Extract<PyEvent, { type: "done" | "error" }>, task: TaskInfo): boolean {
+  // A resume can keep the task ID while changing its request. Legacy done frames
+  // have only a request, and older untracked tasks use that request as their ID.
+  if (event.owner_task !== undefined) return event.owner_task === task.id;
+  if (event.request_id && task.request_id) return event.request_id === task.request_id;
+  if (event.type === "done") return !unscopedDoneDuringTask(event, task);
+  // A command can fail while the reply waits for approval. For legacy unscoped
+  // errors, leave the task open for its terminal status, allowing stream retries.
+  return event.request_id ? event.request_id === task.id : !!event.recoverable;
+}
+
 export default function App({ appshotClientFactory, appshotManifestReader, lifecycle, clearLiveOutput }: {
   appshotClientFactory?: (consumer:AppshotConsumer) => AppshotClient;
   appshotManifestReader?:AppshotManifestReader;
@@ -788,6 +801,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   const generationModelKeyRef = useRef<string>();
   const generationSessionIdRef = useRef<string>();
   const sessionNameRef = useRef("");
+  const storageScopeRef = useRef<string | undefined>("");
   const pendingFolderNoticeRef = useRef("");
   const turnChangesGateRef = useRef<TurnChangesRenderGate | null>(null);
   if (!turnChangesGateRef.current) turnChangesGateRef.current = new TurnChangesRenderGate();
@@ -891,7 +905,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   const flowRef = useRef(new TranscriptFlow());
   const streamLeadRef = useRef<Partial<Record<StreamingRole, RenderLine[]>>>({});
   // What each running call was asked to do, kept until its result names it in the transcript.
-  const toolCallsRef = useRef(new Map<string, { name: string; arguments?: string }>());
+  const toolCallsRef = useRef(new Map<string, {
+    name: string; arguments?: string; opening?: string; owner?: string; cursor?: number;
+  }>());
   const endedProcessesRef = useRef(new Set<string>());
 
   const railLayout = useCallback((role: Role): TimeRailLayout => ({
@@ -1061,10 +1077,22 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     }
   }, [flushStreamRole]);
 
-  const finishTurn = useCallback(() => {
+  const finishTurn = useCallback((terminal?: { cursor?: number }, taskId?: string) => {
+    const before = terminal?.cursor;
+    const owner = taskId ?? activeTaskRef.current?.id;
+    const pending = [...toolCallsRef.current.values()];
+    // A newer task may already have ended when recovery reaches its missed start.
+    const earlierCall = pending.some(call => (call.owner === owner || call.owner === undefined)
+      && before !== undefined && call.cursor !== undefined && call.cursor < before);
+    if (taskId && taskId !== activeTaskRef.current?.id && !earlierCall) return;
+    // The newer live call may belong to another task whose start was missed.
+    if (before !== undefined && pending.some(call => call.owner !== "" && (call.cursor ?? 0) > before)) return;
     try {
       completeTurn();
       toolCallsRef.current.clear();
+      if (terminal && owner && (earlierCall || pending.some(call => call.owner === owner))) {
+        addMessage("system", MISSING_TOOL_RECEIPT, { tone: "warning" });
+      }
     } finally {
       // Text rendering cannot own task liveness. Always unlock the composer.
       busyRef.current = false;
@@ -1074,12 +1102,12 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       setCompacting(false);
       setActiveTools([]);
       setActiveProcesses([]);
-      setApprovalRequests(approvalQueue.clear());
+      setApprovalRequests(approvalQueue.endTask(owner, before));
       setQuestionProtocol(current => current.request?.state === "pending" ? current : { request: null, rejection: null });
       updateActiveTask(null);
       cancelRequestedRef.current = false;
     }
-  }, [approvalQueue, completeTurn, updateActiveTask]);
+  }, [addMessage, approvalQueue, completeTurn, updateActiveTask]);
 
   const clearStreamingDisplay = useCallback(() => {
     discardPendingTextRef.current();
@@ -1113,6 +1141,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   const handleEvent = useCallback((event: PyEvent) => {
     const envelope = event as PyEvent & {
       cursor?: number;
+      event_id?: string;
       replayed?: boolean;
     };
     switch (event.type) {
@@ -1236,6 +1265,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         generationSessionIdRef.current = event.name;
         setSessionName(event.name);
         sessionNameRef.current = event.name;
+        storageScopeRef.current = sessionStorageScope(event.name, event.branch_id, event.storage_scope);
         if (typeof event.folder_notice === "string" && event.folder_notice) {
           pendingFolderNoticeRef.current = event.folder_notice;
         }
@@ -1294,6 +1324,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
             memoryFrame.current = event;
           }
           rewindCurrent.current = {session_id: event.session_id, branch_id: event.branch_id ?? "main", mode: event.mode ?? runtimeMode};
+          storageScopeRef.current = sessionStorageScope(event.session_id, event.branch_id, event.storage_scope);
           setRewindScope(rewindCurrent.current);
         }
         setPreparation(undefined);
@@ -1521,7 +1552,22 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         setPreparation(undefined);
         updateActiveTask(event.task);
         setGenerationStats(null);
-        if (!envelope.replayed) {
+        // The foreground is single-writer. Its next start retires older batches even if their end was missed.
+        if (envelope.cursor !== undefined) {
+          const retired = new Set<string>();
+          for (const [id, call] of toolCallsRef.current) {
+            if (call.owner !== "" && call.cursor !== undefined && call.cursor < envelope.cursor) {
+              retired.add(id);
+              toolCallsRef.current.delete(id);
+            }
+          }
+          if (retired.size) {
+            setActiveTools(current => current.filter(tool => !retired.has(tool.id)));
+            addMessage("system", "上一批工具回执缺失，结果待核实。", { tone: "warning" });
+          }
+        }
+        // Historical replay alone cannot lock an idle composer. A gap on this live backend can recover a turn.
+        if (!envelope.replayed || eventDeliveryRef.current.recoversLiveStart(envelope.cursor)) {
           // Retries and goal continuations can start in the backend without
           // going through the normal composer message submission path.
           busyRef.current = true;
@@ -1530,11 +1576,15 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         }
         break;
       case "task_status":
+        if (event.task && terminalTaskStatus(event.task.status)) {
+          // A replay may end an older turn after another has already started.
+          setApprovalRequests(approvalQueue.endTask(event.task.id, envelope.cursor));
+        }
         if (earlierTaskEvent(taskStartRef.current, envelope)) break;
         if (event.task && !terminalTaskStatus(event.task.status)) {
           if (!activeTaskRef.current || activeTaskRef.current.id === event.task.id) updateActiveTask(event.task);
-        } else if (event.task && activeTaskRef.current?.id === event.task.id) {
-          finishTurn();
+        } else if (event.task) {
+          finishTurn(envelope, event.task.id);
         }
         break;
       case "chunk":
@@ -1549,19 +1599,33 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         appendStreamChunk("reasoning", event.content);
         break;
       case "tool_calls":
+        if (event.unconfirmed) {
+          addMessage("system", MISSING_TOOL_RECEIPT, { tone: "warning" });
+          break;
+        }
         setPreparation(undefined);
         flushStreamRole("reasoning");
         flushStreamRole("assistant");
         assistantStartedRef.current = false;
         if (event.calls?.length) {
           const startedAt = Date.now();
+          const replaced = new Set<string>();
           for (const call of event.calls) {
-            if (call.id) toolCallsRef.current.set(call.id, { name: call.name, arguments: call.arguments });
+            if (!call.id) continue;
+            const old = toolCallsRef.current.get(call.id);
+            // A gap may hide both the old receipt and the next opening under the same id.
+            const newer = old?.cursor !== undefined && envelope.cursor !== undefined && old.cursor < envelope.cursor;
+            if (old?.opening && old.owner !== "" && envelope.event_id && old.opening !== envelope.event_id
+              && (newer || !envelope.replayed && old.owner)) replaced.add(call.id);
+            toolCallsRef.current.set(call.id, { name: call.name, arguments: call.arguments,
+              opening: envelope.event_id, owner: event.owner_task, cursor: envelope.cursor });
           }
+          if (replaced.size) addMessage("system", "上一批工具回执缺失，结果待核实。", { tone: "warning" });
           setActiveTools((current) => {
-            const known = new Set(current.map((tool) => tool.id));
+            const kept = replaced.size ? current.filter(tool => !replaced.has(tool.id)) : current;
+            const known = new Set(kept.map((tool) => tool.id));
             return [
-              ...current,
+              ...kept,
               ...event.calls!
                 .map((tool, index) => ({
                   ...tool,
@@ -1664,14 +1728,18 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           setActiveProcesses((current) => current.filter((item) => item.id !== `process:${event.process_id}`));
         }
         break;
-      case "tool_approval_request":
+      case "tool_approval_request": {
         closeToolDetails();
         // Single state update on purpose: the waiting summary is derived
         // from `pendingApproval` during render. A second activeTools update
         // here would be a second unbatched Ink repaint of the full-width
         // dock borders for the same approval event.
-        setApprovalRequests(approvalQueue.enqueue(event));
+        const call = event.call_id ? toolCallsRef.current.get(event.call_id) : undefined;
+        const current = !!call && (call.owner === undefined || call.owner === activeTaskRef.current?.id);
+        setApprovalRequests(approvalQueue.enqueue(withApprovalOwner(event, activeTaskRef.current, current)));
         break;
+      }
+      case "attachment_notice":
       case "approval_storage_unavailable":
         addMessage("system", event.message, { tone: "warning" });
         break;
@@ -1724,19 +1792,22 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         break;
       case "tool_result":
         const completedAt = Date.now();
-        flushStreamRole("assistant");
-        assistantStartedRef.current = false;
-        setActiveTools((current) => {
-          if (event.call_id) return current.filter((tool) => tool.id !== event.call_id);
-          const index = current.findIndex((tool) => tool.name === event.name);
-          return index < 0 ? current : current.filter((_, itemIndex) => itemIndex !== index);
-        });
         const call = event.call_id ? toolCallsRef.current.get(event.call_id) : undefined;
-        if (event.call_id) toolCallsRef.current.delete(event.call_id);
+        const separate = event.unbound || !!(call && event.opening_event_id && event.opening_event_id !== call.opening);
+        if (!separate) {
+          flushStreamRole("assistant");
+          assistantStartedRef.current = false;
+          setActiveTools((current) => {
+            if (event.call_id) return current.filter((tool) => tool.id !== event.call_id);
+            const index = current.findIndex((tool) => tool.name === event.name);
+            return index < 0 ? current : current.filter((_, itemIndex) => itemIndex !== index);
+          });
+          if (event.call_id) toolCallsRef.current.delete(event.call_id);
+        }
         const result: ToolResultRecord = {
           id: ++toolResultIdRef.current,
           name: event.name,
-          arguments: call?.arguments,
+          arguments: separate ? undefined : call?.arguments,
           output: event.output,
           error: event.error,
           durationMs: event.duration_ms,
@@ -1772,7 +1843,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           runtimeMode,
           timelineVisibleRef.current ? railLayout("assistant") : undefined,
         );
-        if (lines.length && turnChangesGateRef.current?.shouldRender(event, sessionNameRef.current)) {
+        if (lines.length && storageScopeRef.current !== undefined && turnChangesGateRef.current?.shouldRender(event, storageScopeRef.current)) {
           appendFlow("changes", lines, `changes-${event.request_id}-${event.turn_seq}`);
         }
         break;
@@ -1780,10 +1851,14 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       case "done":
         // An earlier turn's done replayed after this task began cannot end it.
         if (earlierTaskEvent(taskStartRef.current, envelope)) break;
-        if (busyRef.current && unscopedDoneDuringTask(envelope, activeTaskRef.current)) break;
-        finishTurn();
+        if (busyRef.current && activeTaskRef.current && !matchesTurn(event, activeTaskRef.current)) break;
+        finishTurn(envelope);
         break;
       case "error":
+        if (busyRef.current && activeTaskRef.current && !matchesTurn(event, activeTaskRef.current)) {
+          addMessage("error", event.message);
+          break;
+        }
         if (event.call_id) {
           setActiveTools((current) => current.filter((tool) => tool.id !== event.call_id));
         }
@@ -1837,8 +1912,6 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           ASTRA_TUI_PID: String(process.pid), ASTRA_TUI_RESTART: "1",
           ...(restartSession ? { AGENT_SESSION: restartSession } : {}) },
       });
-      // increase pipe buffer on Windows (default 64KB on Linux, ~4KB on Windows)
-      proc.stdout?.setEncoding("utf-8");
       proc.stderr?.setEncoding("utf-8");
       procRef.current = proc;
       lifecycle?.attachBackend(proc);
@@ -1861,7 +1934,6 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       const pendingAppshot=appshotInputRef.current?.snapshot().pending;
       if(pendingAppshot)proc.stdin?.write(JSON.stringify({type:'submission_status',submission_id:pendingAppshot.submissionId})+'\n');
 
-      const rl = createInterface({ input: proc.stdout! });
       let protocolNoticeShown = false;
       const handshake = createBackendHandshake(
         () => {
@@ -1942,7 +2014,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           },
         },
       );
-      rl.on("line", line => { if (!disposed && procRef.current === proc) receiveEvent(line); });
+      const lines = readBackendLines(proc.stdout!, line => {
+        if (!disposed && procRef.current === proc) receiveEvent(line);
+      });
 
       const errRl = createInterface({ input: proc.stderr! });
       errRl.on("line", (line: string) => {
@@ -1957,7 +2031,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if (terminated) return;
         terminated = true;
         handshake();
-        rl.close();
+        lines.close();
         errRl.close();
         if (disposed) textBatcher.discard();
         if (procRef.current !== proc) return;
@@ -2184,6 +2258,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
 
   const submit = useCallback((submission: InputSubmission) => {
     const text = submission.text;
+    const images = submission.imagePaths?.length ? { image_paths: submission.imagePaths } : {};
     if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|approval(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
       if (submission.submissionId) appshotInputRef.current?.rejectSubmission(submission.submissionId);
       addMessage("system", "Restart is pending. Use /restart cancel before starting more work.");
@@ -2201,6 +2276,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       const ok = send({
         type: "message",
         text,
+        ...images,
         appshots: submission.appshots,
         submission_id: id,
         appshot_session_id: submission.appshotSessionId!,
@@ -2293,20 +2369,22 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       return;
     }
     const timelineCommand = resolveTimelineCommand(text, timelineVisibleRef.current);
-    const controlWhileBusy = networkControl(trimmedText) || /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
+    const controlWhileBusy = networkControl(trimmedText) || /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|approval|voice|help|memory\s+(?:consolidation|recent))(?:\s|$)/i.test(trimmedText);
     const streamLifecycle = submitStreamLifecyclePolicy(text, timelineCommand);
-    if (busyRef.current && !controlWhileBusy) {
+    const recoveringTool = eventDeliveryRef.current.hasPendingDelivery
+      && [...toolCallsRef.current.values()].some(call => call.owner !== "" && call.cursor !== undefined);
+    if ((busyRef.current || recoveringTool) && !controlWhileBusy) {
       // Auto-steering: send as a normal message; the backend routes it
       // into the running agent's steering queue instead of rejecting.
       if (!trimmedText.startsWith("/")) {
-        addMessage("user", `⟡ ${trimmedText}`);
-        send({ type: "message", text: trimmedText });
+        addMessage("user", `⟡ ${text}`);
+        send({ type: "message", text, ...images });
       } else {
         addMessage("system", `Finish or cancel the current reply before using ${trimmedText.split(/\s+/)[0]}. /yolo and Ctrl+Y are available while it runs.`);
       }
       return;
     }
-    const imageDisplay = formatImageInputDisplay(text);
+    const imageDisplay = formatImageInputDisplay(text, submission.imagePaths);
     const quietBarAction = isQuietBarAction(trimmedText, runtimeMode);
     if (!quietBarAction) addMessage("user", imageDisplay ?? text);
     if (streamLifecycle === "clear") clearStreamingDisplay();
@@ -2314,8 +2392,8 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
 
     // POSIX image paths also start with "/"; send attachments before slash
     // command dispatch so a valid image is not treated as an unknown command.
-    if (image) {
-      if (send({ type: "message", text })) {
+    if (image || submission.imagePaths?.length) {
+      if (send({ type: "message", text, ...images })) {
         busyRef.current = true;
         setBusy(true);
       }

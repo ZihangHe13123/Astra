@@ -27,6 +27,7 @@ from agent.launcher.common import _descendants
 from agent.runtime.external_agents import (AGENTS, ExternalAgentError, Outcome, allowed_environment, process_mark,
                                            refuse_second_run, stop_group, stop_marked)
 from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+from agent.runtime.peer_deliveries import Attempt
 from agent.runtime.peer_link import HEARTBEAT_SECONDS, MAX_TEXT, PeerError, PeerLink
 
 IDLE_SECONDS = 30.0  # without a task, before it leaves
@@ -80,8 +81,9 @@ def footer(runs: list[Outcome], *, priced: bool) -> str:
     seconds = round(sum(run.seconds for run in runs))
     denials = [" ".join(denial.split())[:120] for run in runs for denial in run.denials]
     shown = "; ".join(denials[:10]) + (f"; and {len(denials) - 10} more" if len(denials) > 10 else "")
-    cost = f" · ${sum(run.cost for run in runs):.2f}" if priced else ""
-    return f"[{seconds // 60}m {seconds % 60}s{cost} · denied operations: {shown or 'none'}]"
+    cost = f" · ${sum(run.cost for run in runs):.2f}" if priced and all(run.cost_known for run in runs) else ""
+    elapsed = f"{seconds // 60}m {seconds % 60}s" if all(run.seconds_known for run in runs) else "duration unknown"
+    return f"[{elapsed}{cost} · denied operations: {shown or 'none'}]"
 
 
 class Worker:
@@ -94,8 +96,10 @@ class Worker:
         site, _, self.session = options.peer_id.partition(":")
         self.link = PeerLink(options.mailbox, site=site)
         self.link.model, self.link.agent = options.model, options.agent
+        self.link.agent_read_only = options.read_only
         self._beaten = 0.0
         self._last_output = Path()
+        self._attempt_id = ""
 
     def stop(self, *_: object) -> None:
         self.stopping = True
@@ -164,10 +168,10 @@ class Worker:
         task_id = rows[0]["task_id"]
         runs: list[Outcome] = []
 
-        def give_back(reason: str) -> None:
+        def give_back(reason: str, attempt: Attempt | None = None) -> None:
             log(f"{task_id} not finished: {reason}")
             answer = runs[-1].reply if runs else ""
-            patient(lambda: self.link.stop_unfinished([task_id], reason, answer))
+            patient(lambda: self.link.stop_unfinished([task_id], reason, answer, attempt=attempt))
 
         while rows[0]["assignee"] == self.link.peer_id and not any(row["state"] == "canceled" for row in rows):
             if self.stopping:
@@ -182,11 +186,13 @@ class Worker:
             if outcome is None:
                 log(f"{task_id} was withdrawn")
                 return
+            attempt = (Attempt(self._attempt_id, outcome.seconds if outcome.seconds_known else None,
+                               outcome.cost if outcome.cost_known else None, outcome.denials) if self._attempt_id else None)
             if not outcome.ok:
-                return give_back(f"{outcome.reason}\nRecords: {self.records}")
+                return give_back(f"{outcome.reason}\nRecords: {self.records}", attempt)
             runs.append(outcome)
             try:
-                patient(lambda: self.link.update(task_id, "completed", self.report(runs)))
+                patient(lambda attempt=attempt: self.link.update(task_id, "completed", self.report(runs), attempt=attempt))
                 log(f"{task_id} completed")
                 return
             except PeerError as exc:
@@ -267,10 +273,10 @@ class Worker:
         """One run with these messages, in the earlier conversation if there is one. None when the task was withdrawn."""
         refuse_second_run(self.link, self.options.peer_id, self.options.workspace)
         messages = [row["body"] for row in rows]
-        session = next(p["agent_session"] for p in patient(self.link.agents) if p["peer_id"] == self.link.peer_id)
-        if not session and self.agent.names_sessions:
-            session = self.named()
+        saved = next(p["agent_session"] for p in patient(self.link.agents) if p["peer_id"] == self.link.peer_id)
+        session = saved or (self.named() if self.agent.names_sessions else "")
         if session and self.resumable(session):
+            recovery = "resumed"
             arguments = self.agent.resume(self.options.command, self.options.model, session, self.options.workspace)
             parts = [MORE if more else TOLD, *self.missed(session, task_id), *messages]
             if self.agent.heard is None and not self.finished(session):
@@ -279,13 +285,26 @@ class Worker:
             session = "" if self.agent.names_sessions else str(uuid.uuid4())
             arguments = self.agent.first(self.options.command, self.options.model, session, self.options.workspace)
             earlier = patient(lambda: self.link.instructions(task_id))
+            recovery = "recovered" if earlier else "new"
             parts = [AGAIN if earlier else TOLD, *earlier, *messages, RULES]
             patient(lambda: self.link.save_agent(session=session))
+            saved = session
+        if self.link.agent_read_only:
+            arguments.append("--read-only")
+            parts.append("[Read-only review. Do not change files. Report your findings and what you checked.]")
         try:
-            earlier_runs = self.outcomes()
+            earlier_runs = self.outcomes() if self.agent.own_cost is not None else []
             task = self.new_run("\n\n".join(parts) + "\n")
             self._last_output = task.with_suffix(".stdout")
             log(f"{task_id} run {task.stem}, session {session}")
+            operation = uuid.uuid4().hex
+            try:
+                self._attempt_id = patient(lambda: self.link.begin_attempt(task_id, operation, recovery))
+            except PeerError:
+                # A withdrawal can commit after the claim but before this run is registered.
+                if not patient(lambda: self.link.can_report(task_id)):
+                    return None
+                raise
             code = self.execute(task_id, task, arguments, lambda: patient(lambda: self.link.mark_read(rows)))
         except OSError as exc:
             raise ExternalAgentError(f"the agent could not be started: {exc}") from exc
@@ -299,7 +318,9 @@ class Worker:
             outcome = replace(outcome, cost=self.agent.own_cost(outcome, earlier_runs))
         if outcome.session_lost:
             patient(lambda: self.link.save_agent(session=""))
-        elif outcome.ok and outcome.session and outcome.session != session:
+        elif outcome.session and outcome.session != saved and (outcome.ok or not saved):
+            # The agent can confirm its new thread before the first model call fails. Keep that ID
+            # even if the run log goes away. A failed resume must never replace an existing ID.
             patient(lambda: self.link.save_agent(session=outcome.session))
         return outcome
 
@@ -309,6 +330,10 @@ class Worker:
         # Files, not pipes: an agent that outlives this process can still write its result.
         with (os.fdopen(private_file(task.with_suffix(".stdout")), "wb") as stdout,
               os.fdopen(private_file(task.with_suffix(".stderr")), "wb") as stderr):
+            if self._attempt_id:
+                # Never infer a file's task or delivery from its number or mtime. This precedes even a very fast child.
+                stdout.write((json.dumps({"type": "attempt", "id": self._attempt_id}) + "\n").encode())
+                stdout.flush()
             process = subprocess.Popen(
                 [sys.executable, "-I", "-S", "-c", _GATE, str(task), *arguments], cwd=self.options.workspace,
                 env=self.environment, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, start_new_session=True)
@@ -364,6 +389,7 @@ class Worker:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="external_agent_worker")
+    parser.add_argument("--read-only", action="store_true")
     for option in ("mailbox", "peer-id", "name", "agent", "model", "workspace", "records", "command"):
         parser.add_argument(f"--{option}", required=True)
     options = parser.parse_args()

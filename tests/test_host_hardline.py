@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +45,254 @@ def blocked_dispatches(monkeypatch):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
     monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
     return dispatches
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("predicate", ["-name '*.pyc'", '-type f -name "*.pyc"', "-name '*.pyc' -type f"])
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_find_bytecode_cleanup_asks_for_specific_deletion(tmp_path, monkeypatch, blocked_dispatches, predicate, tier):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    registry.approval_tier = tier
+    (work / "AGENTS.md").write_text("unrelated instructions")
+    cache = work / "__pycache__"
+    cache.mkdir()
+    sample = cache / "example.pyc"
+    sample.write_bytes(b"fixture")
+    cards = []
+
+    async def deny(request):
+        cards.append(request)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    command = f"find . {predicate} -delete"
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] == "approval_denied" and result["not_executed"]
+    assert len(cards) == 1 and cards[0]["consequential"] == "delete"
+    assert "*.pyc" in str(cards[0]) and not cards[0].get("session_scope")
+    assert cards[0]["human_only"] and cards[0]["choices"] == ["once", "deny"]
+    assert not blocked_dispatches and sample.read_bytes() == b"fixture"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("predicate", [
+    "-type f -path './build/*.tmp'", "-path '*/build/*.tmp' -type f", "-name '*.tmp'",
+])
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_scoped_cleanup_checks_only_the_named_artifacts_then_asks_once(
+    tmp_path, monkeypatch, blocked_dispatches, predicate, tier,
+):
+    registry, sandbox, work, _ = install(tmp_path, monkeypatch)
+    registry.approval_tier = tier
+    target = work / "build" / "data.tmp"
+    target.parent.mkdir()
+    target.write_text("cache")
+    other = work / "other.tmp"
+    other.write_text("different")
+    (work / "AGENTS.md").write_text("Unrelated rules")
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    command = f"find . {predicate} -delete"
+
+    def version():
+        return execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard).version
+
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] == "approval_denied" and result["not_executed"]
+    assert len(cards) == 1 and cards[0]["consequential"] == "delete" and cards[0]["human_only"]
+    assert cards[0]["choices"] == ["once", "deny"] and not cards[0].get("session_scope")
+    assert not blocked_dispatches and target.read_text() == "cache" and other.read_text() == "different"
+    old = version()
+    other.write_text("separate edit")
+    after_other = version()
+    assert (old == after_other) == ("-path" in predicate)
+    target.write_text("updated fixture")
+    assert version() != after_other
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("test,pattern", [
+    ("-name", "*.pyc"), ("-name", "*.pyo"), ("-path", "./build/*.log"), ("-path", "*/build/*.tmp"),
+])
+def test_cleanup_approval_covers_the_same_files_as_read_only_find(tmp_path, monkeypatch, test, pattern):
+    _, sandbox, work, _ = install(tmp_path, monkeypatch)
+    suffix = pattern.rsplit(".", 1)[1]
+    for parent in ("build", "build/nested", "src/build", "src", "src/build/子目录", "build copy"):
+        directory = work / parent
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"test file.{suffix}").write_bytes(b"content")
+        (directory / f".hidden.{suffix}").write_bytes(b"content")
+        (directory / f"keep.{suffix}.old").write_bytes(b"content")
+    (work / "build" / f"link.{suffix}").symlink_to(work / "src")
+    listed = subprocess.check_output(["find", ".", "-type", "f", test, pattern, "-print0"], cwd=work)
+    expected = {work / os.fsdecode(item) for item in listed.split(b"\0") if item}
+    command = f"find . -type f {test} '{pattern}' -delete"
+    check = execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard)
+    bound = {Path(v[1]) for v in check.findings.versions if v[0] == "删除"}
+    assert bound and bound == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("change", ["replacement", "new", "protected", "link"])
+def test_scoped_cleanup_cannot_run_against_a_different_set_of_files(
+    tmp_path, monkeypatch, blocked_dispatches, change,
+):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    candidate = work / "build" / "cache.pyc"
+    candidate.parent.mkdir()
+    candidate.write_text("initial")
+    calls = []
+
+    async def update(card):
+        calls.append(card)
+        if change == "replacement":
+            candidate.write_text("new cache")
+        elif change == "new":
+            candidate.with_name("new.pyc").write_text("new file")
+        elif change == "protected":
+            extra = candidate.parent / ".git" / "data.pyc"
+            extra.parent.mkdir()
+            extra.write_text("reserved")
+        else:
+            candidate.with_name("other.pyc").symlink_to(candidate)
+        return "once"
+
+    registry.set_approval_handler(update)
+    result = asyncio.run(registry.execute("execute_shell", {"command": "find . -path './build/*.pyc' -delete"}))
+    # This check runs inside the handler, before the process boundary.
+    assert len(calls) == 1 and "Hardline" in result["error"] and not result.get("execution"), result
+    assert not blocked_dispatches and candidate.read_text() == ("new cache" if change == "replacement" else "initial")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+def test_find_bytecode_cleanup_binds_the_matched_files(tmp_path, monkeypatch, blocked_dispatches):
+    _, sandbox, work, _ = install(tmp_path, monkeypatch)
+    cache = work / "cache"
+    cache.mkdir()
+    command = "find . -name '*.pyc' -delete"
+
+    def version():
+        return execution.inspect_host("shell", command, execution.context_for(sandbox), sandbox.process_guard).version
+
+    before = version()
+    (cache / "one.pyc").write_bytes(b"fixture")
+    after = version()
+    assert before != after
+    (cache / "one.pyc").write_bytes(b"updated fixture")
+    assert after != version()
+    assert not blocked_dispatches
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("target", ["cache.pyc", ".git/cache.pyc", ".cursor/rules/cache.pyc"])
+def test_find_bytecode_cleanup_rejects_nonfiles_and_protected_matches(
+    tmp_path, monkeypatch, blocked_dispatches, target,
+):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    candidate = work / target
+    if candidate.parent == work:
+        candidate.mkdir()
+    else:
+        candidate.parent.mkdir(parents=True)
+        candidate.write_bytes(b"fixture")
+    result = asyncio.run(registry.execute("execute_shell", {"command": "find . -name '*.pyc' -delete"}))
+    assert result["code"] in {HardlineDenied.code, HardlineIncomplete.code} and result["not_executed"]
+    assert not blocked_dispatches and candidate.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX find syntax")
+@pytest.mark.parametrize("predicate", [
+    "", "-type f", "-name '*'", "-name *.pyc", "! -name '*.pyc'",
+    "-name '*.pyc' -o -type f", "-delete -name '*.pyc'", "-name '*.pyc' -delete",
+    "-name '*.pyc' -type d", "-name '*.pyc' -print",
+    "./other -name '*.pyc'", "-path './*'", "-path './build/*'", "-name '*.*'", "-name '*.py'",
+    "-path './build/*.tmp' -o -type f", "-path './build/*.pyc' -type d", "-path './*/../*.tmp'",
+    "-path ./build/*.tmp", "-path '*/build/*.tmp' -print", "-name '*.tmp' -name '*.pyc'",
+])
+def test_find_broad_or_ambiguous_cleanup_keeps_hard_refusal(tmp_path, monkeypatch, blocked_dispatches, predicate):
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    (work / "cache.pyc").write_bytes(b"fixture")
+    result = asyncio.run(registry.execute("execute_shell", {"command": f"find . {predicate} -delete"}))
+    assert result["code"] in {HardlineDenied.code, HardlineIncomplete.code} and result["not_executed"]
+    assert not blocked_dispatches and (work / "cache.pyc").read_bytes() == b"fixture"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX command wrappers")
+@pytest.mark.parametrize("command,category", [
+    ("git -C repo push", "publish"),
+    ("bash -c 'rm sample.txt'", "delete"),
+    ("sudo -n rm sample.txt", "delete"),
+    ("timeout 5 rm sample.txt", "delete"),
+    ("(rm sample.txt)", "delete"),
+    ("pnpm -r publish", "publish"),
+])
+def test_wrapped_consequences_are_one_call_only(tmp_path, monkeypatch, blocked_dispatches, command, category):
+    from agent.runtime.tools.consequence import command_category
+
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    (work / "repo").mkdir()
+    (work / "sample.txt").write_text("fixture")
+    registry.approval_tier = "manual"
+    cards = []
+
+    async def deny(request):
+        cards.append(request)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}, task_id="fixture"))
+    assert result["code"] == "approval_denied" and result["not_executed"]
+    assert len(cards) == 1 and cards[0]["choices"] == ["once", "deny"]
+    assert cards[0]["consequential"] == category and not cards[0].get("session_scope")
+    assert command_category([command]) == category
+    # Stale grants recorded by an earlier version cannot suppress the next card.
+    check = registry.get("execute_shell").permission_check
+    request = check({"command": command})
+    registry.approved_permission_scopes.add(request["scope"])
+    assert check({"command": command})["consequential"] == category
+    assert not blocked_dispatches and (work / "sample.txt").read_text() == "fixture"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX command syntax")
+def test_unparsed_shell_cannot_receive_a_reusable_approval(tmp_path, monkeypatch, blocked_dispatches):
+    from agent.runtime.tools.consequence import command_category
+
+    registry, _, _, _ = install(tmp_path, monkeypatch)
+    registry.set_approval_handler(lambda _: pytest.fail("malformed input must not reach approval"))
+    result = asyncio.run(registry.execute("execute_shell", {"command": "bash -c 'unfinished"}))
+    assert result["code"] == HardlineIncomplete.code and result["not_executed"] and not blocked_dispatches
+    assert command_category(["bash -c 'unfinished"]) == "unknown"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX glob syntax")
+@pytest.mark.parametrize("pattern", ["*", ".*", "{*,.*}", "./*", "./.*", "./{*,.*}"])
+def test_project_wide_glob_refuses_only_at_project_root(tmp_path, monkeypatch, blocked_dispatches, pattern):
+    registry, sandbox, work, _ = install(tmp_path, monkeypatch)
+    build = work / "build"
+    build.mkdir()
+    sample = build / "sample.txt"
+    sample.write_text("fixture")
+    cards = []
+
+    async def deny(request):
+        cards.append(request)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    command = f"rm -rf {pattern}"
+    root = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert root["code"] == HardlineDenied.code and root["not_executed"] and not cards
+    scoped = asyncio.run(registry.execute("execute_shell", {"command": f"cd build && {command}"}))
+    assert scoped["code"] == "approval_denied" and scoped["not_executed"]
+    assert len(cards) == 1 and cards[0]["choices"] == ["once", "deny"]
+    # Quoted '*' is a literal filename. Inspect only, with no command transport.
+    execution.inspect_host("shell", "rm -rf '*'", execution.context_for(sandbox), sandbox.process_guard)
+    assert not blocked_dispatches and sample.read_text() == "fixture"
 
 
 @pytest.mark.parametrize("entry,field", [("execute_shell", "command"), ("execute_python", "code")])

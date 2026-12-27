@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .bounded_artifacts import positive_int_env
+from .context_compressor import starts_compaction_turn
 from .token_estimator import estimate_value_tokens
 from .tool_execution import result_failed
 
@@ -139,13 +140,7 @@ def micro_compact_tool_results(
         return messages, MicroCompactStats()
 
     latest_user = max(
-        (
-            index
-            for index, message in enumerate(messages)
-            if message.get("role") == "user"
-            and message.get("provenance") not in {"notification", "delegate", "synthetic"}
-            and not str(message.get("content") or "").startswith("[SYSTEM-SUPPLIED")
-        ),
+        (index for index, message in enumerate(messages) if starts_compaction_turn(message)),
         default=-1,
     )
     if latest_user <= 0:

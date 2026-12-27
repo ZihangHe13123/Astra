@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import logging
 import re
+import uuid
 from contextlib import suppress
 from functools import wraps
 from pathlib import Path
@@ -35,6 +36,7 @@ from ..browser_control_transport import BROWSER_ENDPOINT_RECOVERY, BrowserEndpoi
 
 from ..browser_session import (
     BrowserMode,
+    BrowserNavigationError,
     BrowserSessionManager,
     LegacyBrowserExtractBackend,
     format_session,
@@ -589,13 +591,16 @@ def register_browser_tools(
         ):
             try:
                 content = await manager.extract(url, max_length=max_length)
-                if content and not content.startswith("[Browser Error]") and not content.startswith("[CDP Error]"):
-                    if len(content.strip()) >= _MIN_STATIC_CHARS:
+                text = (content or "").strip()
+                if text and not text.startswith(("[Browser Error]", "[CDP Error]", "[Extract Error]")):
+                    # The length threshold is a reason to try the live page.
+                    # A static-only reader has already returned its best text.
+                    if len(text) >= _MIN_STATIC_CHARS or not backend.capabilities.interactive:
                         return content, "static"
                     # Too short — likely JS-only page, escalate
                     logger.info(
                         "Static extract got %d chars for %s, escalating to CDP",
-                        len(content.strip()), url,
+                        len(text), url,
                     )
             except Exception as exc:
                 logger.info("Static extract failed for %s: %s", url, exc)
@@ -635,14 +640,16 @@ def register_browser_tools(
                     "CDP get_text got %d chars for %s, escalating to screenshot",
                     len(text.strip()) if text else 0, url,
                 )
+            except BrowserNavigationError as exc:
+                # A failed navigation may leave the previous page visible.
+                return f"[Browser Error] {exc}", "error"
             except Exception as exc:
                 logger.info("CDP interactive failed for %s: %s", url, exc)
-                if enforce_requested_origin:
-                    return (
-                        f"[Browser Error] Unable to verify final origin after navigation: "
-                        f"{type(exc).__name__}: {exc}",
-                        "error",
-                    )
+                # A screenshot is only meaningful after a successful navigation
+                # and origin check, never after a failed read of the active tab.
+                reason = ("Unable to verify final origin after navigation" if enforce_requested_origin
+                          else "All extraction rungs failed")
+                return f"[Browser Error] {reason}: {type(exc).__name__}: {exc}", "error"
 
         if enforce_requested_origin:
             return (
@@ -656,7 +663,7 @@ def register_browser_tools(
             try:
                 effective_tab = tab_id or "default"
                 path = await backend.interactive_screenshot(tab_id=effective_tab, url=url)  # type: ignore[union-attr]
-                if path and not path.startswith("["):
+                if path and not path.startswith(("[", "{")):
                     return json.dumps({
                         "success": True,
                         "type": "image_attachment",
@@ -724,6 +731,8 @@ def register_browser_tools(
                 with suppress(Exception):
                     await backend.close_connection(tab.tab_id)
                 manager.close_tab(tab.tab_id)
+                if isinstance(exc, BrowserNavigationError):
+                    return _failure(str(exc), code="browser_navigation_failed")
                 return f"[Browser Error] open failed: {sanitize_snapshot(str(exc))}"
             opened = f"Opened tab {tab.tab_id} at {tab.url} (live browser)"
             if not extract:
@@ -827,12 +836,20 @@ def register_browser_tools(
 
     async def _browser_extract(url: str, *, max_length: int = 12000) -> str | ToolFailure:
         if not url or not str(url).strip():
-            return "[Browser Error] url is required"
+            return _failure("url is required", code="invalid_url")
         if error := _page_url_error(url):
             return error
-        content, rung = await _fallback_extract(url, max_length=max_length)
+        # A standalone read must neither navigate an attached tab nor leave
+        # a binding that prevents subsequent extension reads.
+        temporary = f"extract-{uuid.uuid4().hex}"
+        close = getattr(manager.backend, "close_connection", None)
+        try:
+            content, rung = await _fallback_extract(url, tab_id=temporary, max_length=max_length)
+        finally:
+            if callable(close):
+                await _await_backend_result(close(tab_id=temporary))
         if rung == "error":
-            return content
+            return _failure(content, code="browser_extract_failed")
         return content
 
     # ── interactive: browser_click / browser_type ───────────────────

@@ -192,6 +192,10 @@ class BrowserSession:
 # Backend protocol (pluggable transport)
 # ---------------------------------------------------------------------------
 
+class BrowserNavigationError(RuntimeError):
+    """The browser rejected a navigation. Its current document is not the requested page."""
+
+
 @dataclass(frozen=True)
 class BackendCapabilities:
     read: bool

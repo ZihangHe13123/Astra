@@ -26,7 +26,7 @@ class NativeProcessIdentity:
     pgid: int
 
 
-def linux_process_start_token(pid: int, *, proc_root: Path = Path("/proc")) -> str:
+def linux_process_start_token(pid: int, *, proc_root: Path = Path("/proc"), require_live: bool = False) -> str:
     try:
         boot_id = (proc_root / "sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
         process_stat = (proc_root / str(pid) / "stat").read_text(
@@ -37,6 +37,8 @@ def linux_process_start_token(pid: int, *, proc_root: Path = Path("/proc")) -> s
     fields = process_stat[process_stat.rfind(")") + 2:].split()
     if not boot_id or len(fields) <= 19:
         return ""
+    if require_live and fields[0] in {"Z", "X"}:
+        raise ProcessLookupError(pid)
     return f"linux:{boot_id}:{fields[19]}"
 
 
@@ -147,7 +149,7 @@ def darwin_libproc():
     return proc_pidinfo, proc_pidpath
 
 
-def darwin_process_start_token(pid: int) -> str:
+def darwin_process_start_token(pid: int, *, require_live: bool = False) -> str:
     try:
         proc_pidinfo, _ = darwin_libproc()
         info = DarwinProcBsdInfo()
@@ -157,7 +159,50 @@ def darwin_process_start_token(pid: int) -> str:
         return ""
     if result != size or info.pbi_pid != pid:
         return ""
+    if require_live and info.pbi_status == 5:  # SZOMB
+        raise ProcessLookupError(pid)
     return f"darwin:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}"
+
+
+def _live_start_token(pid: int) -> str:
+    if sys.platform == "darwin":
+        return darwin_process_start_token(pid, require_live=True)
+    if sys.platform.startswith("linux"):
+        return linux_process_start_token(pid, require_live=True)
+    if sys.platform == "win32":
+        from .appshot_process import AppshotProcessIdentityError
+        from .appshot_windows_process import read_windows_process_identity
+
+        try:
+            return "windows:" + read_windows_process_identity(pid).process_start
+        except (AppshotProcessIdentityError, OSError):
+            return ""
+    return ""
+
+
+def journal_owner() -> str:
+    """The backend, distinct from the worker handle used in a tool call."""
+    pid = os.getpid()
+    return f"{pid} {_live_start_token(pid)}"
+
+
+def journal_owner_exited(owner: str) -> bool:
+    """Only recover on definite process loss, including PID reuse and unreaped children."""
+    from .process_env import pid_alive
+
+    if not isinstance(owner, str):
+        return False
+    number, _, start = owner.partition(" ")
+    if not (0 < len(number) <= 10 and number.isascii() and number.isdecimal() and 0 < int(number) < 2**31):
+        return False
+    pid = int(number)
+    try:
+        current = _live_start_token(pid)
+    except ProcessLookupError:
+        return True
+    if not current:
+        return not pid_alive(pid)
+    return bool(start and current != start)
 
 
 def _darwin_process_argv(pid: int) -> tuple[str, ...]:

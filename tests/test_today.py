@@ -76,6 +76,25 @@ def test_runs_are_distinct_without_transcripts_and_reading_never_delivers(home):
     assert all(row["read_at"] is None for row in store.inbox())
 
 
+@pytest.mark.parametrize("read_only", [True, False])
+def test_codex_access_is_visible_without_exposing_private_session_or_consuming_the_report(home, read_only):
+    path = home / "test-peers.db"
+    manager, worker = PeerLink(path), PeerLink(path)
+    manager.join("personal", "Lyra")
+    worker.agent, worker.agent_read_only = "codex", read_only
+    worker.join("codex_test", "codex", workspace=str(home / "copy"))
+    worker.save_agent(session="private-thread")
+    task = manager.send("Review", to=worker.peer_id)["task_id"]
+    worker.claim_inbox()
+    worker.update(task, "completed", "Done")
+    worker.leave()
+    items = WorkItems(path).overview(manager.peer_id)
+    for row in (items["tasks"][0], page()["rows"][0], detail(task)):
+        assert row["agent"] == "codex" and row["read_only"] is read_only
+        assert "private-thread" not in json.dumps(row)
+    assert manager.has_mail()
+
+
 def test_reports_keep_their_own_identity_across_rework_and_acceptance(home):
     yesterday = datetime.now(ZoneInfo("Asia/Shanghai")) - timedelta(days=1)
     now = yesterday.timestamp()
@@ -222,7 +241,7 @@ def test_work_given_out_in_another_reply_version_stays_in_view(home):
     for task in (checked, waiting, loose):
         worker.claim_inbox()
         worker.update(task, "completed", "报告")
-    before.update(checked, "accepted", "看过")
+    before.update(checked, "accepted", "看过", version=detail(checked)["version"])
     before.leave()
     # The person had a reply written again: the thread goes on under a peer id of its own.
     branch = "b" * 32
@@ -255,7 +274,7 @@ def test_work_given_out_in_another_reply_version_stays_in_view(home):
     assert {task["task_id"]: task.get("personal", False) for task in worker.tasks(thread) if task["state"] == "submitted"} == dict.fromkeys(foreign, False)
     given = now.send("新的活", to="project")["task_id"]
     assert [task["task_id"] for task in worker.tasks(thread) if task.get("personal")] == [given]
-    now.update(given, "canceled", "不做了")
+    now.update(given, "canceled", "不做了", version=detail(given, branch=branch)["version"])
     # What is still open says that it waits in the other version; a settled result has nothing to wait for.
     assert [bool(rows[task].get("other_version")) for task in (checked, waiting, loose)] == [False, True, True]
     assert detail(waiting, branch=branch)["other_version"] and "other_version" not in detail(waiting)
@@ -264,3 +283,28 @@ def test_work_given_out_in_another_reply_version_stays_in_view(home):
     listed = overview["tasks"] + overview["items"][0]["tasks"]
     assert {task["task_id"]: bool(task.get("other_version")) for task in listed} == {checked: False, waiting: True, loose: True}
     assert not any(row.get("other_version") for row in page()["rows"])
+
+
+def test_ended_items_are_read_in_another_process_without_making_or_changing_anything(home):
+    def ask(limit):
+        value = query({"method": "closed_items", "params": {"limit": limit}})
+        assert isinstance(value, dict)
+        return value
+
+    assert ask(5) == {"closed": [], "earlier": 0} and not home.exists()
+    link = PeerLink(home / "test-peers.db")
+    from agent.cli.sessions import session_path
+    items = WorkItems(link.path, thread=session_path("personal"))
+    ids = [items.save(title=f"第 {number} 件", deliverables=["/work/报告.md"])["item_id"] for number in range(3)]
+    for item_id in ids:
+        items.close(item_id, "done", "写好了")
+    items.save(title="还在做")
+    page = ask(2)
+    assert page["earlier"] == 1 and len(page["closed"]) == 2
+    assert [i["item_id"] for i in ask(10)["closed"]] == ids[::-1]
+    assert page["closed"][0]["deliverables"] == ["/work/报告.md"] and page["closed"][0]["progress"] == "写好了"
+    ended = datetime.fromtimestamp(page["closed"][0]["updated_at"], ZoneInfo("Asia/Shanghai"))
+    assert page["closed"][0]["closed_on"] == f"{ended:%Y-%m-%d}"
+    for limit in (None, 0, -1, True, "5", 10_000):
+        with pytest.raises(ValueError):
+            ask(limit)

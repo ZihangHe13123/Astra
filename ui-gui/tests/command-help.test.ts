@@ -39,8 +39,14 @@ test("mode help exposes exact subcommands, nested options and translations witho
 
 test("outside agents are offered in Chinese, and only the model asks for a name", () => {
   assert.match(suggest("/agents")[0].description, /外部编程 agent/);
-  assert.deepEqual(suggest("/agents ").map(item => [item.value, item.more]), [["/agents cc on", false], ["/agents cc off", false], ["/agents cc model", true],
-    ["/agents antigravity on", false], ["/agents antigravity off", false], ["/agents antigravity model", true]]);
+  for (const name of ["cc", "antigravity", "codex"]) {
+    const prefix = "/agents " + name + " ";
+    assert.deepEqual(suggest(prefix).map(item => [item.value, item.more]),
+      [[prefix + "on", false], [prefix + "off", false], [prefix + "model", true]]);
+  }
+  assert.match(suggest("/agents codex on")[0].description, /OpenAI/);
+  assert.match(suggest("/agents codex on")[0].description, /放行.*禁止/);
+  assert.match(commandUsage("/agents codex", modes)!, /codex model/);
   assert.match(suggest("/agents cc on")[0].description, /Anthropic/);
   assert.match(suggest("/agents antigravity on")[0].description, /Google/);
   assert.match(commandUsage("/agents cc", modes)!, /cc model.*antigravity model/);

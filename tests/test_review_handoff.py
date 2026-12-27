@@ -402,7 +402,14 @@ def test_two_real_sessions_share_the_task_with_the_reviewer_and_nothing_else(tmp
         if report in {"text", "unloaded"}:
             assert "超出任务范围" in back["text"]
         elif report == "deferred":
-            assert any('"name": "call_tool"' in json.dumps(r["messages"]) for r in script.requests)
+            # Delivery to the other session can beat the worker's next model request.
+            # Wait for the actual deferred call to appear in that request's history.
+            assert _poll(lambda: any(
+                call["function"]["name"] == "call_tool"
+                and json.loads(call["function"]["arguments"]).get("name") == "peer_task_update"
+                for request in script.requests for message in request["messages"]
+                for call in message.get("tool_calls") or []
+            ))
         denied = told("first.txt")
         assert "超出任务范围" in denied and "peer_task_update" in denied and "input-required" in denied
         wait_thread(lambda e: e.get("type") == "chunk" and "知道了" in e.get("content", ""), timeout=30)

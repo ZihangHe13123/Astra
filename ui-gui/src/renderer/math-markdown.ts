@@ -1,3 +1,4 @@
+import { looksLikeAmount } from "@astra/ui-core/markdown-amount";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
@@ -54,17 +55,6 @@ function closeDelimiter(text: string, delimiter: string, start: number): number 
 }
 function dollarsAsText(text: string): string {
   return text.replace(/\$/g, (value, index: number) => escaped(text, index) ? value : "\\$");
-}
-/** Conservative ambiguity rule: bare amounts remain text, explicitly paired
- * numeric formulas such as $100$ or $2+3$ remain math. This is not TeX parsing. */
-function looksLikeAmount(body: string, following: string): boolean {
-  body = body.trim();
-  if (!body) return true;
-  if (!/^\d/.test(body)) return false;
-  const explicitMath = /[\\^_{}=+*/<>]/.test(body);
-  const currencyWords = /^\d[\d,.]*\s*(?:(?:USD|EUR|GBP|JPY|CNY|RMB|AUD|CAD|HKD|dollars?|euros?|pounds?|per|and|or|to)\b|a\s+(?:month|year|week|day)\b|美元|欧元|英镑|元|块)/i.test(body);
-  const amountRange = /\d/.test(following) && /^\d[\d,.\s-]*$/.test(body);
-  return !explicitMath && (currencyWords || amountRange);
 }
 // remark-math treats a single dollar as a delimiter even after a TeX escape.
 // Preserve a literal TeX dollar without leaving a Markdown delimiter in its body.

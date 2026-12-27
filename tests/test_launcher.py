@@ -919,6 +919,41 @@ def test_new_ignored_collision_after_preview_is_not_overwritten(source):
     assert (inst.root / "ignored.txt").read_text() == "created during preview\n"
 
 
+@pytest.mark.parametrize("when", ["snapshot", "merge"])
+@pytest.mark.parametrize("edited", [False, True])
+def test_incoming_ignored_file_created_during_update_is_preserved(source, monkeypatch, when, edited):
+    inst, seed = source
+    before = git(inst.root, "rev-parse", "HEAD")
+    advance(seed, "draft.txt")
+    directory = Path(git(inst.root, "rev-parse", "--absolute-git-dir"))
+    (directory / "info/exclude").write_text("draft.txt\n")
+    if edited:
+        (inst.root / "astra.py").write_text("preexisting edit\n")
+    path = inst.root / "draft.txt"
+    copy = shutil.copytree
+
+    def snapshot(src, dst, **kwargs):
+        if Path(dst) == inst.root / ".venv" and when == "snapshot":
+            path.write_text("made during update\n")
+        return copy(src, dst, **kwargs)
+
+    def merge(root, *args):
+        if "merge" in args and when == "merge":
+            path.write_text("made during update\n")
+        return git(root, *args)
+
+    monkeypatch.setattr(shutil, "copytree", snapshot)
+    monkeypatch.setattr(update, "git", merge)
+    with pytest.raises(LauncherError, match="incoming path changed|draft.txt"):
+        update.update_source(inst, local_policy="overwrite")
+    assert git(inst.root, "rev-parse", "HEAD") == before
+    assert path.read_text() == "made during update\n"
+    if edited:
+        assert (inst.root / "astra.py").read_text() == "preexisting edit\n"
+    assert not (inst.control / "pending.json").exists()
+    assert_old_environments(inst)
+
+
 def test_process_blocker_also_reports_local_overlap(source, monkeypatch):
     inst, seed = source
     advance(seed, "astra.py")
@@ -1032,6 +1067,104 @@ def test_recovery_preserves_edits_made_after_update_started(source):
         update.update_source(inst, recover=True)
     assert (inst.root / "uv.lock").read_text() == "concurrent edit\n"
     assert (inst.control / "pending.json").exists()
+
+
+@pytest.mark.parametrize("staged", ["edit", "new", "delete", "intent"])
+def test_recovery_pauses_before_discarding_unrelated_new_index_entries(source, staged):
+    inst, seed = source
+    before = git(inst.root, "rev-parse", "HEAD")
+    advance(seed)
+    target, _ = update.fetch_target(inst)
+    transaction = Transaction(inst, before, target)
+    transaction.prepare()
+    git(inst.root, "merge", "--ff-only", target)
+    transaction.save("code_updated")
+    path = inst.root / ("astra.py" if staged in ("edit", "delete") else "new draft")
+    if staged == "delete":
+        git_command(inst.root, "rm", "--cached", path.name)
+    else:
+        path.write_text("staged contents\n")
+        git_command(inst.root, "add", *(["-N"] if staged == "intent" else []), path.name)
+    path.write_text("unstaged contents\n")
+    index = git_command(inst.root, "ls-files", "--stage")
+    with pytest.raises(LauncherError, match="index"):
+        update.update_source(inst, recover=True)
+    assert (inst.control / "pending.json").exists() and transaction.directory.exists()
+    assert git(inst.root, "rev-parse", "HEAD") == target
+    assert git_command(inst.root, "ls-files", "--stage") == index
+    assert path.read_text() == "unstaged contents\n"
+    # After the user has resolved the staged work, recovery can finish and
+    # must leave the unrelated worktree edit alone.
+    git_command(inst.root, "restore", "--staged", "--", path.name)
+    assert update.update_source(inst, recover=True)["outcome"] == "recovered"
+    assert git(inst.root, "rev-parse", "HEAD") == before
+    assert path.read_text() == "unstaged contents\n"
+    assert_old_environments(inst)
+
+
+def test_recovery_preserves_a_new_ignored_file_at_a_path_the_update_deleted(source):
+    inst, seed = source
+    before = git(inst.root, "rev-parse", "HEAD")
+    git_command(seed, "rm", "astra.py")
+    git_command(seed, "commit", "-m", "remove old script")
+    git_command(seed, "push", "origin", "main")
+    target, _ = update.fetch_target(inst)
+    transaction = Transaction(inst, before, target)
+    transaction.prepare()
+    git(inst.root, "merge", "--ff-only", target)
+    directory = Path(git(inst.root, "rev-parse", "--absolute-git-dir"))
+    (directory / "info/exclude").write_text("astra.py\n")
+    path = inst.root / "astra.py"
+    path.write_text("new local content\n")
+    with pytest.raises(LauncherError, match="astra.py"):
+        update.update_source(inst, recover=True)
+    assert git(inst.root, "rev-parse", "HEAD") == target
+    assert path.read_text() == "new local content\n" and (inst.control / "pending.json").exists()
+
+
+@pytest.mark.parametrize("late", ["ignored", "staged"])
+@pytest.mark.parametrize("detached", [False, True])
+def test_recovery_preserves_writes_after_the_final_index_check(source, monkeypatch, late, detached):
+    from agent.launcher import transaction as recovery
+
+    inst, seed = source
+    root = inst.root
+    before = git(root, "rev-parse", "HEAD")
+    git_command(seed, "rm", "astra.py")
+    git_command(seed, "commit", "-m", "retire old script")
+    git_command(root, "fetch", "--no-tags", str(seed), "HEAD")
+    target = git(root, "rev-parse", "FETCH_HEAD")
+    tracking = git(root, "config", "--get-regexp", "^branch[.]main[.]")
+    tx = Transaction(inst, before, target)
+    tx.prepare()
+    git(root, "merge", "--ff-only", target)
+    if detached:
+        git(root, "checkout", "--detach", target)
+    tx.save("code_updated")
+    path = root / ("astra.py" if late == "ignored" else "uv.lock")
+    (root / ".git/info/exclude").write_text("astra.py\n")
+    check = recovery.require_clear_rollback
+
+    def after_check(*args):
+        check(*args)
+        if late == "staged":
+            path.write_text("staged during recovery\n")
+            git_command(root, "add", "--", path.name)
+        path.write_text("still editing\n")
+
+    monkeypatch.setattr(recovery, "require_clear_rollback", after_check)
+    if late == "ignored":
+        with pytest.raises(LauncherError, match="astra.py"):
+            update.update_source(inst, recover=True)
+        assert tx.pending.exists() and git(root, "rev-parse", "HEAD") == target
+    else:
+        assert update.update_source(inst, recover=True)["outcome"] == "recovered"
+        assert git(root, "rev-parse", "HEAD") == before
+        assert git(root, "show", ":" + path.name) == "staged during recovery"
+        assert (root / "astra.py").read_text() == "# source bootstrap fixture\n"
+    assert path.read_text() == "still editing\n"
+    assert git(root, "branch", "--show-current") == ("" if detached else "main")
+    assert git(root, "config", "--get-regexp", "^branch[.]main[.]") == tracking
 
 
 def test_same_commit_with_unverified_environment_is_repaired(source):

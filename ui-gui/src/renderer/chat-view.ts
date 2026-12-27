@@ -1,8 +1,9 @@
 /** The personal thread read as a chat (specs/personal-thread.md D4): the same rows, laid out for talking. */
-import type { Message, SessionState, TurnChangeNote, UIEvent } from "@astra/ui-core/session-state";
+import { peerState, type Message, type SessionState, type TurnChangeNote, type UIEvent } from "@astra/ui-core/session-state";
 import { groupActivity, withActivity, type Row } from "./activity-state.js";
 import { expandRestoredReasoning } from "./restored-reasoning.js";
 import { toolStatus } from "./tool-status.js";
+import { reportPreview } from "./today-view.js";
 
 /** A pause this long between two messages starts a new time heading. */
 export const CHAT_GAP_SECONDS = 10 * 60;
@@ -45,6 +46,30 @@ export function jobResult(content: string): { title: string; body: string } | un
   return match ? { title: match[1], body: match[2] } : undefined;
 }
 
+/** Live notices keep the boundary from the event. Restored mail uses the saved display header;
+ * a whole batch has a single source reference and stays one message, with every sender in the body. */
+export function peerNotice(message: Message) {
+  if (message.role !== "system") return;
+  const { content } = message;
+  let peer = message.peer;
+  if (!peer) {
+    const header = /^PEER ← (.+) · ([a-z-]+) · \S+\n/.exec(content);
+    if (!header) return;
+    peer = /\n\nPEER ← .+ · [a-z-]+ · \S+\n/.test(content)
+      ? { who: "会话来信", status: "多条消息", bodyStart: 0 }
+      : { who: "来自 " + header[1], status: header[2] === "input-required" ? "需要处理" : peerState(header[2]), bodyStart: header[0].length };
+  }
+  const body = content.slice(peer.bodyStart);
+  const long = peer.truncated || body.length > 110 || body.trim().includes("\n");
+  // Prefer the opening paragraph to a heading such as "1. 结论". Bound work even for a large saved batch.
+  const sample = body.slice(0, 600).replace(/^PEER ← .+ · [a-z-]+ · \S+$/gm, "").trim();
+  const lead = sample.replace(/^#{1,6}[ \t]+[^\n]*\n+/, "").split(/\n#{1,6}[ \t]+/, 1)[0] || sample;
+  const line = reportPreview(lead.replace(/^#{1,6}\s+/, "").replace(/!?\[([^\]\n]*)\]\([^\n)]*\)/g, "$1"))
+    .replace(/\s+/g, " ").trim();
+  const preview = Array.from(line);
+  return { ...peer, body, long, preview: preview.length > 120 ? preview.slice(0, 119).join("") + "…" : line };
+}
+
 /** Place calls before hiding reasoning, since a live thought can be a call's anchor. */
 export function conversationRows(messages: Message[], tools: UIEvent[] | undefined, changes: TurnChangeNote[] | undefined,
   chat: boolean, reasoning: boolean) {
@@ -57,13 +82,14 @@ export function conversationRows(messages: Message[], tools: UIEvent[] | undefin
 
 /** Count invocations, including repeated uses of the same tool. */
 export function activitySummary(tools: UIEvent[]) {
-  let failed = 0, interrupted = 0;
+  let failed = 0, interrupted = 0, unconfirmed = 0;
   for (const tool of tools) {
     const status = toolStatus(tool);
     if (status === "failed") failed++;
     if (status === "interrupted") interrupted++;
+    if (status === "unconfirmed") unconfirmed++;
   }
-  return { total: tools.length, failed, interrupted };
+  return { total: tools.length, failed, interrupted, unconfirmed };
 }
 
 /** An open task between sessions, as the backend reports them (agent/runtime/peer_link.py tasks()). */

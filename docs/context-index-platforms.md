@@ -92,6 +92,19 @@ For authenticated endpoints use `ASTRA_EMBEDDING_API_KEY`. The HTTP timeout is
 independent of the broker's bounded wait; an unavailable embedding service must
 not prevent normal conversation.
 
+HTTP embeddings default to loopback addresses and `localhost`. For any other
+destination Astra uses word matches and pauses vector indexing. The log explains
+the block without printing the query or the address. To authorize a trusted
+server, including one on your LAN, set `ASTRA_EMBEDDING_ALLOWED_EXTERNAL_URL`
+to the exact value of `ASTRA_EMBEDDING_BASE_URL` in your installation's `.env`.
+Include the scheme, port and base path. A trailing slash is optional.
+
+This allows that server to receive the text of searches and automatic
+recommendations, and content from memories, Wiki pages, conversation history
+and any enabled activity indexing. Changing the server requires a new matching
+value. Remove the authorization to return to local-only operation. Restart the
+backend after editing `.env`.
+
 ## Data and enabling
 
 `/context-index session` enables Astra local-record and conversation recommendations.

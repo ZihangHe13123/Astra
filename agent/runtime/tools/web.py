@@ -65,7 +65,7 @@ from ..network import active_proxy_for_url
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
 from .approval import normalized_origin
-from ..public_fetch import PageTLSContext, fetch_page_text, private_url_origins
+from ..public_fetch import NonTextPage, PageTLSContext, fetch_page_text, page_wire_url, private_url_origins
 from .registry import ToolDef, ToolRegistry
 from .image_search import register_image_search
 from .search_image_reader import load_search_image
@@ -495,7 +495,7 @@ async def _public_url_problem(url: str, *, browser: bool = False) -> str:
     Every non-empty answer is a rejection; the names only pick the wording.
     """
     try:
-        parsed = urllib.parse.urlparse(url)
+        parsed = urllib.parse.urlparse(page_wire_url(url))
     except ValueError:
         return "scheme"
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -592,6 +592,7 @@ class _TransportError(str):
     """A request error message that also records whether trying again can help."""
 
     retryable: bool = False
+    non_text: bool = False
     status: int | None = None
 
 
@@ -623,6 +624,7 @@ def _transport_error(exc: BaseException) -> _TransportError:
     # httpx timeouts carry no text; name the exception instead of losing the cause.
     error = _TransportError(str(exc) or type(exc).__name__)
     error.retryable = _is_transient_error(exc)
+    error.non_text = isinstance(exc, NonTextPage)
     return error
 
 
@@ -983,8 +985,10 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         except Exception:
             return _html_to_text(body)
 
-    def _looks_like_spa_or_antibot(body: str, text: str) -> bool:
-        if len(text) < 120:
+    def _looks_like_spa_or_antibot(body: str, text: str, minimum: int = 120) -> bool:
+        # Han characters carry more text per character than the Latin
+        # prose these heuristics target. Keep explicit size limits literal.
+        if len(text) < minimum and len(text) + 2 * len(re.findall(r"[㐀-鿿]", text)) < minimum:
             return True
         lower = body.lower()
         signals = (
@@ -1829,7 +1833,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     error=error or "empty HTTP response",
                 )
             content = _html_to_markdown(body)
-            if len(content) < 50 or _looks_like_spa_or_antibot(body, content):
+            if _looks_like_spa_or_antibot(body, content):
                 result = _extract_result(
                     requested_url=url,
                     backend="http",
@@ -1969,6 +1973,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     if _retryable(result.get("error")) and (backend != "firecrawl" or firecrawl_configured):
                         notes[index]["retryable"] = True
                     notes[index]["plain_body"] = result.get("plain_body") or ""
+                    if getattr(result.get("error"), "non_text", False):
+                        notes[index].update(non_text=True, retryable=False)
                     continue
 
                 final_url = str(result.get("url") or pending[index])
@@ -2172,11 +2178,12 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         # An automatic extraction may fail because a search result points at a
         # moved or stale page. Recover only after the complete provider chain
         # fails, and keep both the retry count and candidate provenance visible.
-        if pending and background_guard is None and (provider or "auto").strip().lower() == "auto":
+        recoverable = [index for index in pending if not extract_notes[index].get("non_text")]
+        if recoverable and background_guard is None and (provider or "auto").strip().lower() == "auto":
             candidate_lists = await asyncio.gather(
-                *(_recovery_candidates(urls[index]) for index in pending)
+                *(_recovery_candidates(urls[index]) for index in recoverable)
             )
-            recovery_by_index = dict(zip(pending, candidate_lists))
+            recovery_by_index = dict(zip(recoverable, candidate_lists))
             for rank in range(_WEB_EXTRACT_RECOVERY_CANDIDATES):
                 round_candidates = {
                     index: candidates[rank]
@@ -2215,7 +2222,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     pending.pop(index, None)
 
             for index in pending:
-                if not recovery_by_index.get(index):
+                if index in recovery_by_index and not recovery_by_index[index]:
                     fallback_errors[index].append(
                         "search recovery: no safe alternative URLs found"
                     )
@@ -2323,6 +2330,11 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         )
 
     def _fetch_failure(url: str, err: str | None) -> ToolFailure:
+        if getattr(err, "non_text", False):
+            return ToolFailure(
+                code="non_text_response", message=f"{err} from {url}", retryable=False,
+                recovery_hint="Use a text or HTML URL, or open the file with a reader for its format.",
+            )
         if not err:
             return ToolFailure(
                 code="empty_response",
@@ -2367,7 +2379,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return _fetch_failure(url, err)
 
         text = _html_to_text(body)
-        if not text or len(text) < 50:
+        if len(text) < 50 and _looks_like_spa_or_antibot(body, text, minimum=50):
             # A short JSON or plain-text body is the whole response; only
             # markup that yields almost no text points at JavaScript or a block.
             raw = _plain_body(body)
@@ -2405,6 +2417,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         static_retryable = False
         if not browser_first:
             body, err = await _cached_url_text(url)
+            if getattr(err, "non_text", False):
+                return _fetch_failure(url, err)
             if body:
                 text = _html_to_text(body)
                 if len(text) >= min_static_chars and not _looks_like_spa_or_antibot(body, text):

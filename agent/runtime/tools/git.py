@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass
 import inspect
 import shlex
+import signal
 import os
 import re
 import subprocess
@@ -18,6 +19,7 @@ from ..git_readonly import prepare_git_read
 from ..process_env import hidden_process_creationflags, inherited_environment
 from ..tool_failure import ToolFailure
 from ..unicode_guard import guarded_excerpt
+from ..workspace_artifacts import RUNTIME_DIRECTORIES, is_directory_link
 from .approval import ScopedApprovalStore
 from .registry import PermissionArguments, ToolPreparationError, ToolRegistry, ToolDef
 
@@ -26,6 +28,7 @@ _READ_ONLY_COMMANDS = {"status", "log", "diff", "show", "branch"}
 _NETWORK_COMMANDS = {"push", "pull", "clone"}
 # A patch can be as large as the repository. The registry shortens what the model sees and saves the rest.
 _READ_OUTPUT_LIMIT = 1_000_000
+_GIT_STOP_GRACE = 0.75
 
 
 def _git_timeout(args: tuple[str, ...]) -> int:
@@ -38,8 +41,20 @@ def _git_timeout(args: tuple[str, ...]) -> int:
 
 
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
-    """Terminate a Git process and every descendant without using pipes."""
+    """Give Git's signal handler time to release its own locks before a hard stop."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=_GIT_STOP_GRACE)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
     if os.name == "nt":
+        if proc.poll() is not None:
+            return
         try:
             subprocess.run(
                 ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
@@ -54,7 +69,8 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
             pass
     else:
         try:
-            os.killpg(proc.pid, 9)
+            # A helper can ignore TERM even if Git itself already exited.
+            os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, OSError):
             pass
     if proc.poll() is None:
@@ -177,9 +193,12 @@ async def _run_git(*args, cwd: str = ".") -> dict:
         cancel_event,
     ))
     try:
-        return await execution
+        return await asyncio.shield(execution)
     except asyncio.CancelledError:
         cancel_event.set()
+        # Cancelling to_thread does not stop the worker. Let it finish the
+        # bounded cleanup before the next command can try to take the index.
+        await asyncio.wait((execution,), timeout=_GIT_STOP_GRACE + 5.5)
         raise
 
 
@@ -233,6 +252,36 @@ def _git_result(r: dict, empty: str, *, readonly: bool = False) -> str | ToolFai
 
 _PATH_TOKEN = re.compile(r"\"([^\"]*)\"|'([^']*)'|(\S+)")
 _ADD_FLAGS = frozenset({"-A", "--all", "-u", "--update"})
+# Apply exclusions from the repository root, including workspaces in subdirectories.
+_ADD_EXCLUSIONS = tuple(f":(top,glob,icase,exclude)**/.astra/{name}/**" for name in RUNTIME_DIRECTORIES)
+
+
+def _add_exclusions(cwd: Path, workspace: Path) -> tuple[str, ...]:
+    """Git can also reach an in-tree link target by its ordinary checkout path."""
+    repo = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), None)
+    if repo is None:
+        return _ADD_EXCLUSIONS
+    targets = set()
+    # Only inspect known runtime locations. Do not walk arbitrary project trees.
+    for base in {repo, workspace, cwd}:
+        if not base.is_relative_to(repo):
+            continue
+        directory = base / ".astra"
+        linked = is_directory_link(directory)
+        for name in RUNTIME_DIRECTORIES:
+            leaf = directory / name
+            if not linked and not is_directory_link(leaf):
+                continue
+            try:
+                target = leaf.resolve(strict=True)
+            except (FileNotFoundError, NotADirectoryError, RuntimeError):
+                continue
+            if not target.is_relative_to(repo) or target == repo or workspace.is_relative_to(target):
+                continue
+            if target.is_dir():
+                # A target such as "saved [1]" must not also exclude "saved 1".
+                targets.add(":(top,literal,exclude)" + target.relative_to(repo).as_posix())
+    return (*_ADD_EXCLUSIONS, *sorted(targets))
 
 
 def _path_tokens(files: str) -> list[str]:
@@ -258,6 +307,7 @@ class _GitCommand:
     argv: tuple[str, ...]
     cwd: str
     empty: str = ""
+    exclusions: tuple[str, ...] = ()
 
 
 def _git_witness(cmd: _GitCommand):
@@ -287,7 +337,7 @@ def _git_witness(cmd: _GitCommand):
     if cmd.argv[0] == "clone":
         paths.add(Path(cmd.argv[-1]))
     if "--" in cmd.argv and cmd.argv[0] in {"add", "checkout"}:
-        paths.update(cwd / p for p in cmd.argv[cmd.argv.index("--") + 1:])
+        paths.update(cwd / p for p in cmd.argv[cmd.argv.index("--") + 1:] if p not in cmd.exclusions)
     return {path: path_stamp(path) for path in paths}
 
 
@@ -421,7 +471,7 @@ def register_git_tools(
                 result = _git_result(await _run_git(*cmd.argv, cwd=cmd.cwd), cmd.empty)
             if isinstance(result, ToolFailure) or cmd.argv[0] != "add":
                 return result
-            return f"Staged: {values.get('files', '.')}" + (f"\n{result}" if result else "")
+            return f"Staged: {values.get('files', '.')} (excluding Astra runtime data)" + (f"\n{result}" if result else "")
         return run
 
     def _write_validator(builder):
@@ -554,10 +604,17 @@ def register_git_tools(
     # ── 写入（安全） ──
     def _git_add(path: str = ".", files: str = ".") -> _GitCommand | ToolFailure:
         tokens = _path_tokens(files)
+        # With only negative pathspecs Git would stage the entire repository.
+        if not tokens:
+            return ToolFailure("invalid_arguments", "Specify files to stage or '.' for the working tree.", False)
+        if os.getenv("GIT_LITERAL_PATHSPECS", "").lower() not in {"", "0", "no", "off", "false"}:
+            return ToolFailure("invalid_arguments", "git_add needs pathspec exclusions for Astra runtime data.", False)
         flags = [token for token in tokens if token in _ADD_FLAGS]
         paths = [token for token in tokens if token not in _ADD_FLAGS]
         # Everything after "--" is a path, so a name such as "-notes.txt" is staged, not parsed.
-        return _GitCommand(("add", *flags, "--", *paths), _safe_path(path))
+        cwd = _safe_path(path)
+        exclusions = _add_exclusions(Path(cwd), root)
+        return _GitCommand(("add", *flags, "--", *paths, *exclusions), cwd, exclusions=exclusions)
 
     def _git_commit(path: str = ".", message: str = "") -> _GitCommand | ToolFailure:
         if not message:

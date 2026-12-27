@@ -594,3 +594,82 @@ def test_core_memory_rejects_secrets_next_to_chinese_text(tmp_path, text):
 def test_core_memory_keeps_ordinary_hyphenated_words(tmp_path):
     text = "用户在用sklearn和task-runner-v2，偏好desk-top布局，问过ask-questions-first"
     assert MemoryStore(tmp_path / "memory.db").add_core("memory", text)["content"] == text
+
+
+@pytest.mark.parametrize(("bad_scope", "bad_name", "other_name"), [
+    ("user", "USER.md", "MEMORY.md"), ("memory", "MEMORY.md", "USER.md"),
+])
+@pytest.mark.parametrize("encoding", ["gbk", "utf-16", "utf-16-le"])
+def test_unreadable_core_file_is_skipped_with_a_filename_and_never_overwritten(
+        tmp_path, caplog, bad_scope, bad_name, other_name, encoding):
+    from agent.core.msg import ContentBlock, Msg
+    from test_saved_memories import SavingLLM
+
+    folder = tmp_path / "core"
+    folder.mkdir()
+    original = "private fixture 中文偏好".encode(encoding)
+    bad = folder / bad_name
+    bad.write_bytes(original)
+    (folder / other_name).write_text("Read this preference\r\n§\r\n另一条", encoding="utf-8-sig")
+    store = MemoryStore(tmp_path / "memory.db", core_dir=folder)
+    llm, registry = SavingLLM(), ToolRegistry()
+    agent = ReActAgent("agent", llm, registry, system_prompt="base", memory_store=store)
+    register_memory_tools(registry, store, session_id=lambda: agent.context.session_scope,
+                          messages=lambda: agent.context.messages)
+    agent.context.set_session(str(tmp_path / "session.json"))
+
+    async def turn():
+        async for _ in agent.reply_stream(Msg(content=[ContentBlock.text("hello")])):
+            pass
+
+    asyncio.run(turn())
+    assert store.record_store.list_records(status="active")
+    sent = str(llm.requests[0])
+    assert "Read this preference" in sent and "另一条" in sent
+    assert "private fixture" not in sent and "\\ufeff" not in sent and "\\x00" not in sent
+    assert store.list_core(bad_scope) == []
+    assert any(bad_name in msg and "UTF-8" in msg for msg in caplog.messages)
+    status, error = execute_memory_command(store, ["status"], session_id="s")
+    assert not error and any(bad_name in line and "UTF-8" in line for line in status.splitlines())
+    assert "private fixture" not in caplog.text
+    with pytest.raises(ValueError, match=bad_name):
+        store.add_core(bad_scope, "Replacement")
+    _, error = execute_memory_command(store, ["validate-core"], session_id="s")
+    assert bad_name in error
+    for apply in (False, True):
+        refused = store.migrate_core(apply=apply)
+        assert refused["status"] == "refused" and refused["problems"][0]["file"] == bad_name
+    assert bad.read_bytes() == original and not store.core_migrated()
+    bad.write_text("Fixed by the user", encoding="utf-8")
+    assert "Fixed by the user" in store.format_core_prompt() and "UTF-8" not in store.status("s")
+
+
+def test_legacy_core_import_keeps_pending_rows_for_an_unreadable_file(tmp_path):
+    filename = tmp_path / "memory.db"
+    core = tmp_path / "core"
+    core.mkdir()
+    original = "个人偏好".encode("utf-16")
+    (core / "USER.md").write_bytes(original)
+    with sqlite3.connect(filename) as db:
+        db.execute("CREATE TABLE core_memories (id INTEGER PRIMARY KEY, scope TEXT, content TEXT)")
+        db.executemany("INSERT INTO core_memories VALUES (?,?,?)", [(1, "user", "old"), (2, "memory", "valid")])
+    store = MemoryStore(filename, core_dir=core)
+    assert store.list_core("user") == [] and store.list_core("memory")[0]["content"] == "valid"
+    with sqlite3.connect(filename) as db:
+        assert db.execute("SELECT * FROM core_memories").fetchall() == [(1, "user", "old")]
+    assert (core / "USER.md").read_bytes() == original
+
+
+def test_bom_core_files_share_ids_with_utf8_and_restore_the_exact_bytes(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    original = "记住偏好\r\n§\r\nNew line\r\n".encode("utf-8-sig")
+    file = store.core_dir / "USER.md"
+    file.write_bytes(original)
+    items = store.list_core("user")
+    assert [item["content"] for item in items] == ["记住偏好", "New line"]
+    assert store.migrate_core(apply=True)["status"] == "migrated"
+    assert "\ufeff" not in store.standing_block()[0]
+    assert store.restore_core(apply=True)["status"] == "restored"
+    assert file.read_bytes() == original
+    file.write_bytes(original[3:])
+    assert store.list_core("user") == items

@@ -299,11 +299,11 @@ def test_budget_follows_the_main_agent_rule_and_is_lowered_by_compaction_and_cap
 
 def test_a_large_window_is_used_instead_of_a_fixed_64k_cap(monkeypatch):
     monkeypatch.delenv("ASTRA_SUBAGENT_MAX_PROMPT_TOKENS", raising=False)
-    # Half the window for most models, the window less the reserve for GPT models: the main agent's thresholds.
+    # Half the window for most models, near the window's edge for GPT models: the main agent's thresholds.
     assert replay_budget(OfflineLLM(context_limit=1_000_000)) == 500_000
     gpt = OfflineLLM(context_limit=400_000)
     gpt.config.model = "gpt-5.5"
-    assert replay_budget(gpt) == 400_000 - 8192
+    assert replay_budget(gpt) == 400_000 - 8192 - 400_000 // 16
 
 
 def test_explicit_budget_cannot_override_provider_capacity():

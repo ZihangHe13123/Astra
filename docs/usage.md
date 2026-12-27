@@ -6,6 +6,21 @@ Choose a model, adjust the interface and manage work in the terminal.
 
 [Model connections](#model-connections) · [Model time context](#model-time-context) · [Reasoning intensity](#reasoning-intensity) · [Structured clarification](#structured-clarification) · [TUI themes](#tui-themes) · [Durable tasks](#durable-tasks)
 
+## Keeping and resetting conversations
+
+In Work mode, `/reset` saves the current conversation and starts a new one. You can
+reopen the previous conversation from history even when you launched Astra with
+`AGENT_SESSION`. Minimal clears its current history. Bar and the optional local mode each open
+a fresh conversation in their own mode.
+
+Wait for a reply or tool to finish, or cancel it, before using `/reset` or
+`/compress`. The same backend also declines to switch, reload or rename the
+conversation while it is replying. You can still open other conversations on
+the desktop and toggle reasoning display with `/think on` and `/think off`.
+If an automatic summary fails, Astra keeps the history when
+the request, tool definitions and reserved reply tokens fit the model window.
+When the window is unknown, Astra uses the configured budget.
+
 ## Conversational commands
 
 These commands start normal model turns, keeping their evidence available for
@@ -330,6 +345,12 @@ For an empty or negated comparison, or to pass output to another command, assign
 as in `V=$(git status --porcelain); test -z "$V"`. Existing goals keep their checks and use
 the command's actual exit status. These rules do not detect every failure inside a script.
 
+Each gated goal command gets 300 seconds by default. Set `ASTRA_GOAL_CHECK_TIMEOUT`
+to a positive number of whole seconds in `.env` and restart Astra to change it.
+Ordinary shell calls and GitHub job queries keep the sandbox limit. A timed-out
+check waits for review. Inspect any effects before running `/goal check` or
+replacing the check with a shorter one using `/goal replace gated`.
+
 An artifact must be a nonempty regular file. Add `sha256` to require an exact digest. A GitHub Actions job check accepts
 `{"type":"github_job","repo":"owner/repo","id":12345,"sha":"<full commit SHA>"}`.
 It queries GitHub through `gh` in the active execution environment. Queued jobs are checked every
@@ -418,6 +439,9 @@ the same for every open task there; it also works during a reply, which goes on.
 /agents antigravity on
 /agents antigravity off
 /agents antigravity model <name>
+/agents codex on
+/agents codex off
+/agents codex model <name>
 ```
 
 On the desktop, the personal thread can also give work in a project to Claude Code, once
@@ -445,6 +469,43 @@ auto mode: commands run in [its sandbox](https://antigravity.google/docs/sandbox
 one that cannot work there, such as a test run that needs tools outside the copy, Antigravity may run
 outside it after its own review, with your own permissions. Anything it asks permission for is
 refused and listed at the end of its result.
+
+**Codex CLI** is a separate, opt-in destination on macOS and Linux. Install the CLI and
+sign in with `codex login`, then use `/agents codex on`. The CLI uses your own account
+and sends the task and relevant code to OpenAI. If the executable is missing from
+`/agents`, set `ASTRA_CODEX_COMMAND` to its absolute path. A custom `CODEX_HOME` is
+respected. To refresh an older conversation's tool list, use `/guidance refresh --now`
+while it is idle. Selecting Codex as Astra's model does not turn on this destination.
+
+Ask Lyra to **give Codex a task in a project** and confirm the scope. By default Codex
+can edit the new Git worktree, which starts at the project's latest commit. For a review,
+ask for **read-only Codex review** before Lyra dispatches it. Today and the task details
+show the access level. Both modes use the CLI sandbox. Dispatch uses the peer mailbox
+and does not require Lyra to launch a shell command. An operation that the sandbox
+refuses may appear in the run record even when Codex returns a report.
+
+**Both modes ignore user and project Codex `.rules` files, including explicit allow and
+forbidden rules.** If a task depends on a local prohibition, do not delegate it this way.
+New assignments and follow-ups run without automatic privilege escalation, local MCP tools,
+plugins or hooks. Before each turn Astra asks the CLI for the configured MCP servers and
+disables them individually. If it cannot get that list, the task stops. Astra's own dispatch
+policy still applies. These options leave other Codex sessions and your settings unchanged.
+
+The CLI selects the model unless you specify one for the task or set a preference with
+`/agents codex model <name>`. Use `/agents codex model default` to clear that preference.
+Follow-ups keep the original copy and access level and use the saved thread ID. If that
+thread is gone, the task stops. A later explicit retry supplies the earlier instructions
+in a new thread. Use a new task for a different access level. Turning Codex off prevents
+new dispatches and reopening a closed worker. It leaves current work running.
+
+Lyra gets a specific hint if the allowance runs out, the model is unavailable or you need
+to sign in again. Astra keeps raw provider errors out of the conversation. It never retries
+the task or switches models automatically.
+
+The personal thread receives the final report for review. Astra keeps the task text,
+thread ID, command status and final result under `.astra/external-agents/`. It filters
+the CLI event stream before storing it. Codex maintains its own history separately.
+Earlier jobs started manually in the terminal stay separate.
 
 Each session works with its own tools and permissions, so a session in YOLO mode
 does the requested work without approvals, as it would for your own request. A
@@ -495,6 +556,10 @@ requests a durable cancellation; pressing it again forces the process to exit.
 Resume is restricted to the original session so its conversation checkpoint is
 available.
 
+Host Shell and Python approvals apply to the directory where the command runs.
+The same command in a different project requires separate approval. Older exact
+rules saved without a directory no longer apply.
+
 If saving an “Always allow” rule fails, the current call is approved and the grant
 lasts only for this conversation. The desktop and terminal show a notice. Chat
 channels include it in the reply. Activity distinguishes saved rules, session-only
@@ -509,13 +574,20 @@ YOLO can be changed while a reply is streaming or tools are running:
 `/yolo status` reports the current setting. `Ctrl+Y` also toggles it from
 approval panels, questions, and tool details without submitting the input draft.
 The input bar displays `YOLO` while enabled. Turning it on releases pending
-approvals that support YOLO with a one-time decision; mandatory permission
-boundaries still apply. The Git write tools (`git_add`, `git_commit`, `git_push`
-and the others) run without asking while YOLO is on. Turning it off restores approval checks at subsequent
+approvals that support YOLO with a one-time decision. Mandatory permission
+checks still apply. In the Native sandbox, every Git write (including
+`git_add`, `git_commit` and `git_push`) runs on the host and needs your
+confirmation, even with YOLO or `AGENT_ALLOW_GIT_WRITE` enabled. Outside
+Native, YOLO skips the Git write prompt. Turning it off restores approval checks at subsequent
 tool boundaries, including running Team members. It does not cancel a tool
 that has already been authorized or erase separately granted session permissions.
 YOLO is available in Work and Minimal modes. Commands that cannot run during a
 reply show an explanation; `/help` lists the available controls.
+
+`git_add` skips `checkpoints`, `turn-changes`, `processes`, `process-output`,
+`handoffs` and `tool-results` under each workspace's `.astra` directory.
+You can still stage project hooks and skills. Previously staged files remain
+in the index. Review them with `git diff --staged` before committing.
 
 `git_log` lists a range such as `main..HEAD`, named paths and whole messages.
 `git_show` prints one commit's changes with `patch`. `git_diff` compares the
@@ -543,7 +615,13 @@ Slash-command suggestions use a fixed-height scrolling window so filtering does
 not leak old menu rows into terminal scrollback. `TUI_COMMAND_MENU_ROWS` defaults
 to 8; arrow keys still traverse every matching command.
 
-Pasting an image file path into the composer preserves text already typed before
-or after the cursor. Image paths stay separate from the question when converted
-to `[Image #N]` placeholders and when submitted. Pasting does not send the message;
-press Enter when the draft is ready.
+To attach an image in the terminal, paste the path to an existing local image
+on its own. An `[Image #N]` placeholder appears beside your question. Press Enter
+when the draft is ready. You can also use `/image "path with spaces.png" question`.
+The desktop file picker and clipboard can add images to the current draft.
+
+Mentioning a file or URL in a sentence keeps the text and spacing intact.
+Ordinary messages include the path of each selected image. If an attachment
+exceeds the upload limit, Astra shows a notice and sends the text without that
+image. For `/image`, the model also receives the path and a note identifying
+which image was skipped.

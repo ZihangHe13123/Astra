@@ -1,6 +1,9 @@
 import asyncio
+import json
 import threading
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent.cli.model_catalog import CatalogEntry, ModelCatalog
@@ -393,6 +396,70 @@ def test_conclave_tool_reuses_runtime_search_and_has_research_timeout(monkeypatc
     assert any(item["stage"] == "sources_collected" for item in progress)
 
 
+@pytest.mark.parametrize("entry", ["direct", "tool"])
+@pytest.mark.parametrize("outcome", ["ok", "failed", "partial", "empty", "failed-and-empty"])
+def test_conclave_entry_uses_selected_exa_and_reports_failed_searches(monkeypatch, entry, outcome):
+    from agent.cli.backend import _handle_conclave
+    from agent.runtime.tools import web
+
+    requests = []
+    prompts = []
+    legacy = []
+
+    def answer(request):
+        requests.append((request.method, str(request.url), json.loads(request.content)))
+        if outcome == "failed" or outcome in {"partial", "failed-and-empty"} and len(requests) == 1:
+            return httpx.Response(503, json={})
+        if outcome in {"empty", "failed-and-empty"}:
+            return httpx.Response(200, json={"results": []})
+        return httpx.Response(200, json={"results": [{
+            "title": "Fixture", "url": "https://evidence.invalid/item", "highlights": ["observed detail"],
+        }]})
+
+    class ActiveLlm:
+        config = SimpleNamespace(model="active-model")
+
+        async def chat_limited(self, messages, **kwargs):
+            prompts.append(messages[0]["content"])
+            return {"content": "fixture synthesis"}
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    monkeypatch.setattr(web.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(core, "expert_search", lambda *args: legacy.append(args) or [])
+    monkeypatch.setenv("EXA_API_KEY", "fixture")
+    monkeypatch.setenv("EXA_API_URL", "https://search.invalid")
+    monkeypatch.setattr(config_module.ConclaveConfig, "load", classmethod(lambda cls: cls(
+        chairperson_model="active", experts="GitHub专家", max_sources_per_expert=2,
+        max_search_rounds=2, cross_discussion=False,
+    )))
+    registry = ToolRegistry()
+    search = web.register_web_tools(registry, None, default_provider="searxng")
+    register_conclave_tools(registry, llm_getter=ActiveLlm)
+    search.set("exa")
+    if entry == "direct":
+        events = []
+        run(_handle_conclave("/conclave compare options", events.append, SimpleNamespace(tools=registry, llm=ActiveLlm())))
+        result = events[-1]
+    else:
+        result = run(registry.execute("conclave", {"question": "compare options"}))
+    if outcome == "failed":
+        assert result["code"] == "conclave_search_failed"
+        assert result["error"] and not result["output"]
+    elif outcome in {"empty", "failed-and-empty"}:
+        assert result["code"] == "conclave_no_sources"
+        assert "no usable sources" in result["error"] and not result["output"]
+        assert "search_web" in result["recovery_hint"]
+        assert "fixture synthesis" not in result["error"]
+        assert ("1 failed" in result["error"]) == (outcome == "failed-and-empty")
+    else:
+        assert not result["error"] and "1 条来源" in result["output"]
+        assert any("https://evidence.invalid/item" in prompt for prompt in prompts)
+    assert not legacy
+    assert {url for _, url, _ in requests} == {"https://search.invalid/search"}
+    assert len({body["query"] for _, _, body in requests}) == 2
+    assert all(method == "POST" and body["numResults"] == 2 for method, _, body in requests)
+
+
 def _conclave_with_search(monkeypatch, search):
     registry = ToolRegistry()
     registry.register(ToolDef(
@@ -433,6 +500,20 @@ def test_conclave_tool_fails_when_every_search_failed(monkeypatch):
     assert "searches failed" in result["error"]
     assert "search backend is down" in result["error"]
     assert "search_web" in result["recovery_hint"]
+
+
+@pytest.mark.parametrize("outcome", ["empty", "failed"])
+def test_unsourced_research_does_not_publish_a_discussion_transcript(tmp_path, monkeypatch, outcome):
+    async def search(query: str, **kwargs):
+        if outcome == "failed":
+            raise RuntimeError("offline")
+        return "No results"
+
+    monkeypatch.setattr(conclave_tool_module, "DEFAULT_TRANSCRIPT_DIR", tmp_path)
+    registry = _conclave_with_search(monkeypatch, search)
+    result = run(registry.execute("conclave", {"question": "compare storage options", "discussion": True}))
+    assert not list(tmp_path.glob("conclave-*.md"))
+    assert result["error"] and not result["output"]
 
 
 def test_conclave_tool_counts_failed_searches_next_to_the_sources(monkeypatch):
@@ -748,27 +829,48 @@ def test_chairperson_failure_returns_complete_expert_reports():
     assert result.stats["chairperson_failures"] == 1
 
 
-def test_multiple_search_rounds_respect_per_expert_source_limit():
+@pytest.mark.parametrize(("rounds", "limit", "expected"), [
+    (["ABC", "DEF"], 3, "ADB"),
+    (["ABC", "ADE"], 3, "ADB"),  # A duplicate must not use up the second round's slot.
+    (["AB", "CDE", "FGH"], 5, "ACFBD"),
+    (["AB", None, "CD"], 4, "ACBD"),
+    (["AB", "AB"], 4, "AB"),
+    (["AB", "CD"], 1, "A"),
+    (["", "BC"], 2, "BC"),
+    (["ABC", "!"], 3, "ABC"),
+    (["ABC", "!D"], 3, "ADB"),
+])
+def test_multiple_search_rounds_respect_per_expert_source_limit(rounds, limit, expected):
+    queries = []
+    reports = []
+
     async def search(expert, query, limit):
-        marker = "first" if "primary sources" not in query else "second"
-        return [
-            {
-                "title": f"{marker}-{index}",
-                "url": f"https://example.com/{marker}-{index}",
-                "snippet": query,
-            }
-            for index in range(limit)
-        ]
+        letters = rounds[len(queries)]
+        queries.append(query)
+        if letters is None:
+            raise OSError("fixture search unavailable")
+        return [None if c == "!" else {"title": c, "url": f"https://source.invalid/{c}", "snippet": query}
+                for c in letters[:limit]]
+
+    async def report(messages):
+        reports.append(messages[0]["content"])
+        return "Findings"
 
     result = run(core.Conclave().run(
         "bounded evidence",
         experts="GitHub专家",
         cross_discussion=False,
         search=search,
-        max_sources_per_expert=3,
+        expert_llm_chat=report,
+        max_search_rounds=len(rounds),
+        max_sources_per_expert=limit,
     ))
 
-    assert len(result.findings["GitHub 专家"]) == 3
+    assert len(set(queries)) == len(rounds)
+    assert result.stats["search_failures"] == rounds.count(None)
+    assert [row["title"] for row in result.findings["GitHub 专家"]] == list(expected)
+    assert len(reports) == 1
+    assert all((f"https://source.invalid/{c}" in reports[0]) == (c in expected) for c in "ABCDEFGH")
 
 
 def test_discussion_failure_is_recorded_and_later_experts_continue():

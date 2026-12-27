@@ -76,11 +76,12 @@ Ordinary Chat Completions sampling/output-limit parameters are not forwarded:
 the subscription endpoint does not support those parameters.
 
 GPT models and ChatGPT / Codex connections use the model's context window minus
-the configured output reserve (at least 8,192 tokens) as the automatic compaction
-threshold. Astra does not apply its additional 50% proactive threshold to these
-models. For a 272,000-token window and 4,096-token configured output allowance,
-compaction starts at 263,808 tokens. Startup, model switching and catalog refresh
-all use this rule.
+the configured output reserve (at least 8,192 tokens) and a sixteenth of the
+window as the automatic compaction threshold. That sixteenth is room to ask for
+the summary by repeating the whole conversation. Astra does not apply its
+additional 50% proactive threshold to these models. For a 272,000-token window
+and 4,096-token configured output allowance, compaction starts at 246,808 tokens.
+Startup, model switching and catalog refresh all use this rule.
 
 Encrypted reasoning continuation and assistant message phases are saved with
 the session. They are sent back only to the same account and model. They are

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from agent.runtime.process_identity import journal_owner, journal_owner_exited
 from agent.runtime.sqlite_wal import enable_wal
 
 
@@ -271,6 +272,7 @@ class AgentTeamStore:
                     ON team_episodes(team_task_id);
                 """
             )
+            db.execute("BEGIN IMMEDIATE")
             message_columns = {str(row["name"]) for row in db.execute("PRAGMA table_info(agent_messages)")}
             team_columns = {str(row["name"]) for row in db.execute("PRAGMA table_info(agent_teams)")}
             if "keep_alive_limit" not in team_columns:
@@ -302,6 +304,8 @@ class AgentTeamStore:
                 db.execute(
                     "ALTER TABLE team_agents ADD COLUMN restart_count INTEGER NOT NULL DEFAULT 0"
                 )
+            if "owner_process" not in agent_columns:
+                db.execute("ALTER TABLE team_agents ADD COLUMN owner_process TEXT NOT NULL DEFAULT ''")
             if "conv_path" not in agent_columns:
                 db.execute("ALTER TABLE team_agents ADD COLUMN conv_path TEXT NOT NULL DEFAULT ''")
 
@@ -310,6 +314,7 @@ class AgentTeamStore:
         if row is None:
             return None
         value = dict(row)
+        value.pop("owner_process", None)
         if "lifecycle_json" in value:
             value["lifecycle"] = json.loads(value.pop("lifecycle_json") or "{}")
         if "assignment_json" in value:
@@ -350,10 +355,16 @@ class AgentTeamStore:
 
         now = time.time()
         with self._lock, self._connection() as db:
+            # A simultaneous restart or adoption must not change ownership
+            # between the process check and fencing the running episodes.
+            db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                f"SELECT id FROM team_agents WHERE status IN ({_ACTIVE_STATUS_SQL})"
+                f"SELECT id, owner_process FROM team_agents WHERE status IN ({_ACTIVE_STATUS_SQL})"
             ).fetchall()
-            ids = [str(row["id"]) for row in rows]
+            owners = {row["owner_process"] for row in rows}
+            expired = {owner for owner in owners if journal_owner_exited(owner)}
+            # Legacy rows without an owner wait for explicit session adoption.
+            ids = [row["id"] for row in rows if row["owner_process"] in expired]
             if ids:
                 for agent_id in ids:
                     self._interrupted_lifecycle(db, agent_id, now, "backend_interrupted")
@@ -374,7 +385,9 @@ class AgentTeamStore:
                 ).fetchall()
                 for row in team_ids:
                     db.execute(
-                        "UPDATE agent_teams SET status='interrupted', updated_at=? WHERE id=? AND status='active'",
+                        f"""UPDATE agent_teams SET status='interrupted', updated_at=? WHERE id=? AND status='active'
+                            AND NOT EXISTS (SELECT 1 FROM team_agents WHERE team_id=agent_teams.id
+                                            AND status IN ({_ACTIVE_STATUS_SQL}))""",
                         (now, row["team_id"]),
                     )
         return len(ids)
@@ -416,9 +429,9 @@ class AgentTeamStore:
             )
             db.execute(
                 """INSERT INTO team_agents
-                   (id, team_id, name, role, mode, status, created_at, updated_at)
-                   VALUES (?, ?, 'lead', 'coordinator', 'lead', 'running', ?, ?)""",
-                (lead_id, team_id, now, now),
+                   (id, team_id, name, role, mode, status, created_at, updated_at, owner_process)
+                   VALUES (?, ?, 'lead', 'coordinator', 'lead', 'running', ?, ?, ?)""",
+                (lead_id, team_id, now, now, journal_owner()),
             )
         return self.get_team(team_id) or {}
 
@@ -576,8 +589,8 @@ class AgentTeamStore:
             db.execute(
                 """INSERT INTO team_agents
                    (id, team_id, parent_agent_id, name, role, mode, status,
-                    spawn_spec_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)""",
+                    spawn_spec_json, created_at, updated_at, owner_process)
+                   VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?)""",
                 (
                     agent_id,
                     team_id,
@@ -588,6 +601,7 @@ class AgentTeamStore:
                     json.dumps(spawn_spec or {}, ensure_ascii=False, default=str),
                     now,
                     now,
+                    journal_owner(),
                 ),
             )
             db.execute("UPDATE agent_teams SET updated_at=? WHERE id=?", (now, team_id))
@@ -678,9 +692,9 @@ class AgentTeamStore:
                 """UPDATE team_agents
                    SET previous_process_id=CASE
                          WHEN process_id<>'' THEN process_id ELSE previous_process_id END,
-                       process_id=?, status='running', updated_at=?
+                       process_id=?, status='running', updated_at=?, owner_process=?
                    WHERE id=?""",
-                (str(process_id), now, str(agent_id)),
+                (str(process_id), now, journal_owner(), str(agent_id)),
             )
         return self.get_agent(agent_id) or {}
 
@@ -718,9 +732,9 @@ class AgentTeamStore:
                    SET previous_process_id=CASE
                          WHEN process_id<>'' THEN process_id ELSE previous_process_id END,
                        process_id='', status='starting', restart_count=restart_count+1,
-                       updated_at=?, finished_at=NULL, lifecycle_json='{}', spawn_spec_json=?
+                       updated_at=?, finished_at=NULL, lifecycle_json='{}', spawn_spec_json=?, owner_process=?
                    WHERE id=? AND status=?""",
-                (now, json.dumps(spawn_spec), str(agent["id"]), status),
+                (now, json.dumps(spawn_spec), journal_owner(), str(agent["id"]), status),
             )
             if cursor.rowcount != 1:
                 raise ValueError("team agent state changed while preparing restart")
@@ -869,7 +883,7 @@ class AgentTeamStore:
                 )
             raise ValueError(ended)
         recipients = [
-            dict(row)
+            {k: row[k] for k in row.keys() if k != "owner_process"}
             for row in rows
             if str(row["id"]) != sender_id
             and str(row["status"]) in ACTIVE_AGENT_STATUSES
@@ -1207,12 +1221,18 @@ class AgentTeamStore:
                 }:
                     raise ValueError("previous Agent Team owner task is still active")
 
+            helpers = db.execute(
+                f"SELECT id, process_id, owner_process FROM team_agents WHERE team_id=? AND id<>? "
+                f"AND status IN ({_ACTIVE_STATUS_SQL})",
+                (str(team_id), str(team["lead_agent_id"])),
+            ).fetchall()
+            # The local process list cannot disprove another backend's live
+            # worker, even when its parent task has already returned.
+            owner = journal_owner()
+            for other in {helper["owner_process"] for helper in helpers}:
+                if other and other != owner and not journal_owner_exited(other):
+                    raise AgentTeamOwnershipError("Agent Team still has a live worker in another process")
             if live_process_ids is not None:
-                helpers = db.execute(
-                    f"SELECT id, process_id FROM team_agents WHERE team_id=? AND id<>? "
-                    f"AND status IN ({_ACTIVE_STATUS_SQL})",
-                    (str(team_id), str(team["lead_agent_id"])),
-                ).fetchall()
                 for helper in helpers:
                     if str(helper["process_id"] or "") not in live_process_ids:
                         self._interrupted_lifecycle(db, str(helper["id"]), now, "process_missing")
@@ -1231,9 +1251,9 @@ class AgentTeamStore:
                 (new_owner, now, str(team_id)),
             )
             db.execute(
-                """UPDATE team_agents SET status='running', updated_at=?, finished_at=NULL
+                """UPDATE team_agents SET status='running', updated_at=?, finished_at=NULL, owner_process=?
                    WHERE id=?""",
-                (now, str(team["lead_agent_id"])),
+                (now, owner, str(team["lead_agent_id"])),
             )
             db.execute(
                 """UPDATE team_tasks SET lease_until=NULL, updated_at=?, version=version+1

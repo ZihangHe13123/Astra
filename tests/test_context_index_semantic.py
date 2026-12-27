@@ -1,5 +1,6 @@
 """Semantic retrieval contracts; fixed vectors test wiring, not model accuracy."""
 import asyncio
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 import math
@@ -49,7 +50,9 @@ def archive(tmp_path, monkeypatch):
     db.close()
     memory = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
     record = memory.add_record(kind="preference", content=TEXT)
-    with sqlite3.connect(memory.path) as db:
+    # Close the fixture's writer before sampling the WAL. Its eventual
+    # collection must not look like an archive change during a cache refill.
+    with closing(sqlite3.connect(memory.path)) as db, db:
         for column in ("created_at", "last_confirmed_at", "valid_from"):
             db.execute(f"UPDATE memory_records SET {column}=?", ("2026-09-09T09:00:00+00:00",))
     vectors = tmp_path / "vectors.db"

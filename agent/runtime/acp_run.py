@@ -3,7 +3,7 @@
     python -I acp_run.py [--resume ID] [--model NAME] [--mode NAME]... FOLDER -- COMMAND [ARGUMENT]...
 
 The task text comes in on standard input. Standard output gets one line of JSON when the agent has named its
-conversation and one at the end. To the worker (agent/runtime/external_agent_worker.py) this is an agent like Claude Code.
+conversation, filtered tool events during the prompt and a final result.
 
 The agent works with its own tools in FOLDER: it is offered no files, no terminal and no MCP servers from here. A
 permission it asks for is refused and written down, never granted, and nobody is signed in from here.
@@ -17,9 +17,17 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from functools import partial
+from pathlib import Path
+
+if not __package__:  # Launched with -I, with the agent copy as the working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from agent.runtime.cli_events import keep_tail, startup_error
+from agent.runtime.external_progress import CATEGORIES, Progress
 
 VERSION = 1
 SETUP_SECONDS = 120.0  # for all that comes before the task
@@ -44,8 +52,15 @@ class Connection:
     """JSON-RPC, one message a line. Whatever the agent sends while an answer is awaited is dealt with here."""
 
     def __init__(self, command: list[str], folder: str) -> None:
-        # Its log goes to our own standard error, which the worker keeps.
-        self.process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        self.process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, bufsize=0)
+        self.tool_seen = False
+        self.notice = ""
+        self.diagnostics = bytearray()
+        self.log_reader = threading.Thread(target=self.read_errors, daemon=True)
+        self.log_reader.start()
+        self.session = ""
+        self.progress = Progress(say)
         self.unsent = bytearray()
         self.lines = self.read()  # one reader for all calls
         self.over = False  # whether it has nothing more to say
@@ -54,6 +69,14 @@ class Connection:
         self.reply, self.message = "", None  # the last message and its id
         self.apart = True  # whether text without an id begins a new one
         self.denials: list[str] = []
+
+    def read_errors(self) -> None:
+        # The agent may fill stderr even while closing down, after its final RPC reply.
+        assert self.process.stderr is not None
+        with self.process.stderr as stream:
+            while chunk := stream.read(65536):
+                if not self.tool_seen:
+                    keep_tail(self.diagnostics, chunk)
 
     def send(self, **message) -> None:
         self.unsent += json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n"  # goes out while the answer is awaited
@@ -99,10 +122,13 @@ class Connection:
             text = line.decode("utf-8", "replace").strip()
             try:
                 message = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 message = None
             if not isinstance(message, dict):
-                print("not a message:", text[:500], file=sys.stderr)
+                # Some CLIs print an upgrade or setup error instead of starting RPC. Never copy a broken JSON stream.
+                if method == "initialize" and text and text[0] not in "[{":
+                    self.notice = text[:500]
+                continue
             elif "method" in message:
                 self.heard(message)
             elif message.get("id") == self.number:
@@ -117,19 +143,30 @@ class Connection:
         if self.late:
             raise Failed(f"it did not answer {method} within {SETUP_SECONDS:g} seconds.")
         try:
-            raise Failed(f"it ended with exit code {self.process.wait(10)} before it answered {method}.")
+            code = self.process.wait(10)
+            ended = f"was ended by signal {-code}" if code < 0 else f"ended with exit code {code}"
+            raise Failed(f"it {ended} before it answered {method}.")
         except subprocess.TimeoutExpired:
             raise Failed(f"it closed its output before it answered {method}.") from None
 
     def heard(self, message: dict) -> None:
         params = message.get("params") or {}
+        if not isinstance(params, dict):
+            return
+        active = self.deadline is None and params.get("sessionId", self.session) == self.session
         if message["method"] == "session/update":
-            if self.deadline is None:  # before that it is the earlier conversation, told again
-                self.update(params.get("update") or {})
+            update = params.get("update")
+            if isinstance(update, dict) and update.get("sessionUpdate") in ("tool_call", "tool_call_update"):
+                self.tool_seen = True  # includes replays and calls with no usable ID
+            if self.deadline is None and isinstance(update, dict):  # ignore replay during load
+                self.update(update, record=active)
         elif "id" not in message:
             pass
         elif message["method"] == "session/request_permission":
+            self.tool_seen = True
             call = params.get("toolCall") or {}
+            if active and isinstance(call, dict):
+                self.tool(call, "denied")
             given = call.get("rawInput")
             given = given if isinstance(given, dict) else {}
             detail = next((str(given[key]) for key in ("command", "path", "file_path", "url") if given.get(key)), "")
@@ -142,8 +179,23 @@ class Connection:
         else:
             self.send(id=message["id"], error={"code": -32601, "message": "Method not found"})
 
-    def update(self, update: dict) -> None:
-        if update.get("sessionUpdate") != "agent_message_chunk":
+    def tool(self, data: dict, status: str) -> None:
+        kind = data.get("kind")
+        category = "command" if kind == "execute" else kind if isinstance(kind, str) and kind in CATEGORIES else "tool"
+        given = data.get("rawInput")
+        path = (given.get("path") or given.get("file_path")) if isinstance(given, dict) else None
+        locations = data.get("locations")
+        if not path and isinstance(locations, list) and locations and isinstance(locations[0], dict):
+            path = locations[0].get("path")
+        self.progress.step(data.get("toolCallId"), status, category, path=path)
+
+    def update(self, update: dict, *, record: bool) -> None:
+        kind = update.get("sessionUpdate")
+        if record and kind in ("tool_call", "tool_call_update"):
+            status = str(update.get("status", "pending" if kind == "tool_call" else ""))
+            self.tool(update, {"pending": "requested", "in_progress": "started",
+                               "completed": "returned", "failed": "failed"}.get(status, ""))
+        if kind != "agent_message_chunk":
             self.apart = self.apart or update.get("sessionUpdate") in ("tool_call", "plan")
             return
         content = update.get("content") or {}
@@ -253,6 +305,7 @@ def run(options: argparse.Namespace, text: str) -> dict:
         say(session=session["sessionId"])
         choose(connection, session, "model", [options.model] if options.model else [])
         choose(connection, session, "mode", options.mode)
+        connection.session = session["sessionId"]
         connection.deadline = None
         ended = connection.call("session/prompt", sessionId=session["sessionId"],
                                 prompt=[{"type": "text", "text": text}]).get("stopReason")
@@ -273,6 +326,11 @@ def run(options: argparse.Namespace, text: str) -> dict:
             connection.process.kill()
             connection.process.wait()
         end_all(started(running))
+    if not result["ok"] and not connection.tool_seen:
+        connection.log_reader.join(LOOK_SECONDS)  # a surviving child can hold the pipe open
+        tail = bytearray(connection.notice.encode("utf-8") + b"\n") + connection.diagnostics
+        if message := startup_error(tail):
+            print(message, file=sys.stderr)
     return {**result, "result": connection.reply.strip(), "denials": connection.denials,
             "seconds": round(time.monotonic() - began, 1)}
 

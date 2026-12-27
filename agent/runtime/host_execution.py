@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import os
 import shlex
 import sys
-import textwrap
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from agent.sandbox.capabilities import WorkspaceMount, capabilities_of
 from .protected_files import resolved_safety_keys
@@ -30,6 +30,15 @@ from .shell_parse import Dialect, ParserBudgetExceeded, command_invocation
 from .shell_preflight import IncompleteShellScan, ShellAssessment, assess_shell
 from .shell_scripts import ScriptWorkspace
 from .unicode_guard import guarded_excerpt
+
+
+class _DockerLimits(NamedTuple):
+    command: str
+    image: str
+    memory: str
+    socket_id: tuple[int, int] | None
+    workspace_id: tuple[int, int] | None
+    git_metadata_id: tuple[int, int] | None
 
 
 @dataclass(frozen=True)
@@ -196,6 +205,7 @@ def context_for(
     if pty is None and caps.mount is not None:
         if environment not in {"auto", "posix"}:
             raise HardlineIncomplete("Requested shell is unavailable in the mounted container")
+        from agent.sandbox.docker import git_mount
         from agent.sandbox.docker_endpoint import local_endpoint, socket_identity
 
         endpoint = local_endpoint(active.endpoint)
@@ -204,12 +214,17 @@ def context_for(
             mount_id = (identity.st_dev, identity.st_ino)
         except FileNotFoundError:
             mount_id = None
+        try:
+            metadata = git_mount(caps.mount)
+        except (ValueError, OSError) as exc:
+            raise HardlineDenied("Cannot verify the Docker .git mount") from exc
         return HostContext(
             caps.mount.host,
             caps.mount.guest,
             "sh",
             tuple(sorted(map(str, safety_paths))),
-            limits=(active.docker_cmd, active.image, active.memory_limit, socket_identity(endpoint), mount_id),
+            limits=_DockerLimits(active.docker_cmd, active.image, active.memory_limit, socket_identity(endpoint),
+                                 mount_id, metadata[1] if metadata else None),
             mount=caps.mount,
             network=caps.allows_network,
             endpoint=endpoint,
@@ -283,7 +298,6 @@ class Inspection:
 
     def literal_io_only(self) -> bool:
         """Closed forms in a fresh Native process whose only data comes from literals."""
-        import ast
         import re
 
         if self.context.pty_generation:
@@ -482,6 +496,34 @@ def inspect_quickjs(source: str, context: HostContext) -> Inspection:
     return Inspection("quickjs", source, context, findings, version)
 
 
+def _ptc_body(source: str) -> str:
+    """Accept a pasted indented suite without ever dedenting the inside of a token."""
+    import io
+    import tokenize
+
+    # Only the first token of a logical line can carry the outer indent. Lines
+    # inside strings and backslash continuations have no such leading token.
+    rows = io.StringIO(source).readlines()
+    margin = ""
+    start = True
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type in (tokenize.COMMENT, tokenize.NL, tokenize.DEDENT, tokenize.ENDMARKER):
+            continue
+        if token.type == tokenize.INDENT:
+            margin = margin or token.string
+        elif token.type == tokenize.NEWLINE:
+            start = True
+        elif start:
+            if not margin:
+                return source
+            i = token.start[0] - 1
+            if not rows[i].startswith(margin):
+                raise IndentationError("inconsistent outer indentation")
+            rows[i] = rows[i][len(margin):]
+            start = False
+    return "".join(rows)
+
+
 def inspect_host(
     kind: str,
     source: str,
@@ -531,6 +573,8 @@ def inspect_host(
             if context.native_platform == "wsl2-bwrap"
             else MountedPaths(context.mount, extra)
         )
+        if isinstance(context.limits, _DockerLimits) and context.limits.git_metadata_id is not None:
+            mounted_paths.checks["readonly_git"] = True
         guard = None
     elif guard is None:
         guard = HostProcessGuard()
@@ -645,13 +689,25 @@ def inspect_host(
         elif notebook["cell_programs"] != findings.cell_programs:
             raise HardlineIncomplete("Notebook cell effects changed before execution")
     else:
-        checked_source = textwrap.dedent(source) if kind == "ptc" else source
+        checked_source = source
         if kind == "ptc":
-            wrapped = "async def __ptc_main__():\n" + textwrap.indent(checked_source, "    ")
+            import tokenize
+
             try:
-                compile(wrapped, "<host PTC>", "exec", dont_inherit=True)
-            except (SyntaxError, ValueError, RecursionError) as exc:
+                checked_source = _ptc_body(source)
+                # Match the isolated run_code wrapper. Parsing the body separately
+                # allows top-level return/await without rewriting string constants.
+                wrapper = ast.parse("async def __ptc_main__(): pass")
+                function = wrapper.body[0]
+                assert isinstance(function, ast.AsyncFunctionDef)
+                function.body = ast.parse(checked_source, "<host PTC>").body
+                if not function.body:
+                    raise SyntaxError("expected a function body")
+                compile(wrapper, "<host PTC>", "exec", dont_inherit=True)
+            except (SyntaxError, ValueError, RecursionError, tokenize.TokenError) as exc:
                 raise HardlineIncomplete("Cannot inspect the PTC function body") from exc
+            if checked_source != source:
+                executable = checked_source
         findings = python_effects(checked_source, cwd, ns, paths, guard, context.dialect)
         if findings.edits:
             executable = findings.rewrite(checked_source)

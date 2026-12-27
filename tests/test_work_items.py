@@ -310,5 +310,84 @@ def test_a_task_goes_only_to_an_item_of_the_thread_that_gives_it(tmp_path):
         db.execute("UPDATE peer_tasks SET item_id=? WHERE task_id=?", (item, stray))
     assert [t["task_id"] for t in mine.get(item)["tasks"]] == [own] and not mine.overview(here.peer_id)["tasks"]
     assert [t["task_id"] for t in theirs.overview(there.peer_id)["tasks"]] == [stray]
-    here.update(own, "canceled", "不做了")
+    here.update(own, "canceled", "不做了", version=here.tasks()[0]["version"])
     assert mine.close(item, "done")["state"] == "done"
+
+
+def ended(items, clock, count):
+    """That many items, each closed a day after the one before it. Returns their ids, the last one closed first."""
+    ids = []
+    for number in range(count):
+        ids.insert(0, items.save(title=f"第 {number + 1} 件", deliverables=[f"/work/{number + 1}.md"])["item_id"])
+        items.close(ids[0], "done")
+        clock.now += 86_400
+    return ids
+
+
+def test_what_ended_longer_ago_is_counted_and_can_be_read(desk, monkeypatch):
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Shanghai")
+    items, thread, _, clock = desk
+    ids = ended(items, clock, ledger.RECENT_CLOSED)
+    assert items.overview(thread.peer_id)["earlier"] == 0
+    ids = ended(items, clock, 3) + ids
+    overview = items.overview(thread.peer_id)
+    assert [i["item_id"] for i in overview["closed"]] == ids[:ledger.RECENT_CLOSED] and overview["earlier"] == 3
+    days = [i["closed_on"] for i in overview["closed"]]
+    assert days == sorted(set(days), reverse=True), "each says the day it ended"
+    whole = items.closed(limit=50)
+    assert ([i["item_id"] for i in whole["closed"]], whole["earlier"]) == (ids, 0)
+    # One taken up again is open, not among them, and says no day it ended.
+    assert "closed_on" not in items.save(ids[-1], progress="又提起来了")
+    overview = items.overview(thread.peer_id)
+    assert overview["earlier"] == 2 and [i["item_id"] for i in overview["items"]] == [ids[-1]]
+
+
+def test_items_ended_at_one_moment_are_neither_skipped_nor_repeated(desk):
+    items, _, _, clock = desk
+    ids = {items.save(title=f"第 {number} 件")["item_id"] for number in range(7)}
+    for item_id in ids:
+        items.close(item_id, "dropped")
+    seen, page = [], items.closed(limit=3)
+    while True:
+        seen += [i["item_id"] for i in page["closed"]][1 if seen else 0:]
+        if not page["earlier"]:
+            break
+        page = items.closed(seen[-1], limit=3)
+    assert len(seen) == 7 and set(seen) == ids
+
+
+def test_the_tool_says_how_to_go_further_back(desk):
+    items, thread, _, clock = desk
+    ids = ended(items, clock, 25)
+    current = items.save(title="还在做")["item_id"]
+
+    async def changed():
+        raise AssertionError("listing changes nothing")
+
+    async def run():
+        tools = ToolRegistry()
+        register_work_items_tool(tools, items, requester=lambda: thread.peer_id, changed=changed)
+        call = tools.get("work_items").fn
+        page = json.loads(await call(action="list"))
+        assert [i["item_id"] for i in page["items"]] == [current]
+        seen = [i["item_id"] for i in page["closed"]]
+        while "note" in page:
+            assert seen[-1] in page["note"] and str(25 - len(seen)) in page["note"]
+            page = json.loads(await call(action="list", item_id=seen[-1]))
+            assert page["closed"][0]["item_id"] == seen[-1]
+            seen += [i["item_id"] for i in page["closed"][1:]]
+        assert seen == ids
+        # An open item's id is no place in the past: the list is what it always was.
+        assert [i["item_id"] for i in json.loads(await call(action="list", item_id=current))["items"]] == [current]
+        with pytest.raises(ValueError, match="No work item"):
+            await call(action="list", item_id="w-nothing")
+    asyncio.run(run())
+
+
+def test_a_reader_only_reads(desk):
+    items, _, _, clock = desk
+    ended(items, clock, 2)
+    reader = WorkItems(items.path, clock=clock, read_only=True)
+    assert len(reader.closed()["closed"]) == 2
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        reader.save(title="新事项")

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import hashlib
 import json
 import os
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -43,8 +44,8 @@ def _read() -> dict:
         return {}
 
 
-def _write(value: dict) -> None:
-    path = auth_path()
+def _write(value: dict, *, path: Path | None = None) -> None:
+    path = path or auth_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".codex-", dir=path.parent)
     try:
@@ -67,10 +68,9 @@ async def _locked():
                 break
             except InstanceAlreadyRunning:
                 await asyncio.sleep(0.05)
-        try:
-            yield
-        finally:
-            lock.release()
+    with ExitStack() as lease:
+        lease.callback(lock.release)
+        yield lease
 
 
 def _claims(token: str) -> dict:
@@ -121,13 +121,44 @@ async def logout() -> None:
         auth_path().unlink(missing_ok=True)
 
 
-async def credentials(*, client: httpx.AsyncClient | None = None, rejected_token: str = "") -> dict:
-    """Serialize rotating refresh tokens, rereading after the cross-process lock."""
-    if client is None:
+async def _exchange(client: httpx.AsyncClient, data: dict, path: Path) -> dict:
+    async with asyncio.timeout(20):
+        response = await client.post(TOKEN_URL, data={"grant_type": "refresh_token",
+            "refresh_token": data["refresh_token"], "client_id": CLIENT_ID})
+    if response.status_code == 403:
+        raise CodexAuthError("ChatGPT token refresh was refused (HTTP 403). Check network or regional access and retry.")
+    if response.status_code in {400, 401}:
+        # Do not retry a consumed/revoked rotating token on the next request.
+        _write({"version": 1, "reauth_required": True}, path=path)
+        raise CodexAuthError("ChatGPT login was revoked or expired. Run astra auth login again.")
+    if response.status_code != 200:
+        raise CodexAuthError(f"ChatGPT token refresh failed (HTTP {response.status_code}); try again later.")
+    try:
+        fresh = _credentials(response.json(), data)
+    except (TypeError, ValueError) as exc:
+        raise CodexAuthError("Invalid OpenAI token response; run astra auth login again.") from exc
+    _write(fresh, path=path)
+    return fresh
+
+
+def _owned_exchange(lease: ExitStack, data: dict, path: Path) -> dict:
+    async def run() -> dict:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False,
-                                     proxy=active_proxy_for_url(ISSUER)) as owned:
-            return await credentials(client=owned, rejected_token=rejected_token)
-    async with _locked():
+                                     proxy=active_proxy_for_url(ISSUER)) as client:
+            return await _exchange(client, data, path)
+
+    with lease:
+        return asyncio.run(run())
+
+
+def _observe_rotation(operation: asyncio.Future) -> None:
+    if not operation.cancelled():
+        operation.exception()  # The original caller may have timed out.
+
+
+async def credentials(*, client: httpx.AsyncClient | None = None, rejected_token: str = "") -> dict:
+    """An issued exchange owns its lock and HTTP connection through the atomic save."""
+    async with _locked() as lease:
         data = _read()
         if data.get("reauth_required") or not data.get("access_token"):
             raise CodexAuthError("ChatGPT is not signed in. Run astra auth login or use /connect.")
@@ -136,20 +167,37 @@ async def credentials(*, client: httpx.AsyncClient | None = None, rejected_token
             return data
         if not data.get("refresh_token"):
             raise CodexAuthError("ChatGPT login expired. Run astra auth login again.")
-        response = await client.post(TOKEN_URL, data={"grant_type": "refresh_token",
-            "refresh_token": data["refresh_token"], "client_id": CLIENT_ID})
-        if response.status_code in {400, 401, 403}:
-            # Do not retry a consumed/revoked rotating token on the next request.
-            _write({"version": 1, "reauth_required": True})
-            raise CodexAuthError("ChatGPT login was revoked or expired. Run astra auth login again.")
-        if response.status_code != 200:
-            raise CodexAuthError(f"ChatGPT token refresh failed (HTTP {response.status_code}); try again later.")
+        path = auth_path()
+        if client is None:
+            # A short-lived CLI's asyncio.run cancels *all* unfinished loop
+            # tasks on exit, including shielded ones. It drains executor work.
+            # Only a committed rotation outlives the caller, never lock waits.
+            owner = lease.pop_all()
+            try:
+                context = contextvars.copy_context()
+                operation = asyncio.get_running_loop().run_in_executor(
+                    None, lambda: context.run(_owned_exchange, owner, data, path))
+            except BaseException:
+                owner.close()
+                raise
+            operation.add_done_callback(_observe_rotation)
+            return await asyncio.shield(operation)
+
+        # A borrowed client belongs to this event loop. Drain the exchange
+        # before allowing its caller to close it, even on repeated cancellation.
+        task = asyncio.create_task(_exchange(client, data, path))
         try:
-            fresh = _credentials(response.json(), data)
-        except (TypeError, ValueError) as exc:
-            raise CodexAuthError("Invalid OpenAI token response; run astra auth login again.") from exc
-        _write(fresh)
-        return fresh
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            _observe_rotation(task)
+            raise
 
 
 def headers(data: dict) -> dict[str, str]:
@@ -202,12 +250,16 @@ async def fetch_models(*, client: httpx.AsyncClient | None = None) -> list[dict]
     if client is None:
         async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False,
                                      proxy=active_proxy_for_url(BASE_URL)) as owned:
-            return await fetch_models(client=owned)
-    data = await credentials(client=client)
+            return await _fetch_models(owned, auth_client=None)
+    return await _fetch_models(client, auth_client=client)
+
+
+async def _fetch_models(client: httpx.AsyncClient, *, auth_client: httpx.AsyncClient | None) -> list[dict]:
+    data = await credentials(client=auth_client)
     url = BASE_URL + "/models?client_version=" + CATALOG_CLIENT_VERSION
     response = await client.get(url, headers=headers(data))
     if response.status_code == 401:
-        data = await credentials(client=client, rejected_token=data["access_token"])
+        data = await credentials(client=auth_client, rejected_token=data["access_token"])
         response = await client.get(url, headers=headers(data))
     if response.status_code != 200:
         raise CodexAuthError(f"ChatGPT model listing failed (HTTP {response.status_code}). Check your account access or sign in again.")

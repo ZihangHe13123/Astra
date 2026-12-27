@@ -295,6 +295,89 @@ def test_cancel_after_committed_desktop_reply_keeps_card_answered(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("choice", "state"), [("once", "approved"), ("deny", "denied")])
+@pytest.mark.parametrize("cancel_before_receipt", [True, False])
+def test_independent_card_cancelled_after_commit_reports_the_original_decision_once(
+    tmp_path, choice, state, cancel_before_receipt,
+):
+    async def scenario():
+        inbox = ApprovalInbox(tmp_path / "approvals.db")
+        committed, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def durable_io(fn, *args, **kwargs):
+            record = fn(*args, **kwargs)
+            if fn == inbox.resolve and cancel_before_receipt:
+                committed.set()
+                await release.wait()
+            return record
+
+        def send(event):
+            events.append(event)
+            if event["type"] == "approval_resolved" and not cancel_before_receipt:
+                waiter.cancel()  # The waiter has not resumed, but the client already has the receipt.
+
+        ns = _backend(inbox, durable_io, send)
+        waiter = asyncio.create_task(ns["request_tool_approval"]({"request_id": "r", "choices": ["once", "deny"]}))
+        await _until_queue(lambda: events)
+        assert events[0]["owner_task"] == ""
+        assert ns["resolve_tool_approval"]("r", choice)
+        writer = ns["approval_resolutions"]["r"]
+        try:
+            if cancel_before_receipt:
+                await asyncio.wait_for(committed.wait(), 1)
+                waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(writer, 1)
+        assert (inbox.get("r").state, inbox.get("r").decision) == (state, choice)
+        assert [(e["type"], e["request_id"], e["state"], e["decision"]) for e in events[1:]] == [
+            ("approval_resolved", "r", state, choice),
+        ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("storage_failure", [False, True])
+def test_independent_card_cancelled_during_save_has_one_terminal_event(tmp_path, storage_failure):
+    async def scenario():
+        inbox = ApprovalInbox(tmp_path / "approvals.db")
+        saving, release = asyncio.Event(), asyncio.Event()
+        events = []
+
+        async def durable_io(fn, *args, **kwargs):
+            if fn == inbox.resolve:
+                saving.set()
+                await release.wait()
+            if storage_failure and fn in (inbox.resolve, inbox.cancel):
+                raise ApprovalError("approval_storage_error")
+            return fn(*args, **kwargs)
+
+        ns = _backend(inbox, durable_io, events.append)
+        waiter = asyncio.create_task(ns["request_tool_approval"]({"request_id": "r", "choices": ["once", "deny"]}))
+        await _until_queue(lambda: events)
+        assert ns["resolve_tool_approval"]("r", "once")
+        writer = ns["approval_resolutions"]["r"]
+        try:
+            await asyncio.wait_for(saving.wait(), 1)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        finally:
+            release.set()
+            await asyncio.wait_for(writer, 1)
+        assert inbox.get("r").state == ("pending" if storage_failure else "cancelled")
+        terminal, = events[1:]
+        if storage_failure:
+            assert (terminal["type"], terminal["code"]) == ("approval_response_rejected", "approval_storage_error")
+        else:
+            assert (terminal["type"], terminal["state"], terminal["decision"]) == ("approval_resolved", "cancelled", "")
+
+    asyncio.run(scenario())
+
+
 def test_reply_at_exact_channel_deadline_expires_before_dispatch(tmp_path, monkeypatch):
     inbox = ApprovalInbox(tmp_path / "approvals.db")
     events = []

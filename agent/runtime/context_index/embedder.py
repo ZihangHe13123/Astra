@@ -19,9 +19,9 @@ import sys
 import threading
 import time
 from typing import Callable, Protocol, Sequence
-from urllib.parse import urlsplit
 
 ENV_SWITCH = "ASTRA_CONTEXT_INDEX_EMBEDDING"
+_EXTERNAL_URL = "ASTRA_EMBEDDING_ALLOWED_EXTERNAL_URL"
 MODEL_ID = "mlx-community/Qwen3-Embedding-4B-mxfp8"
 FAILURE_BACKOFF_SECONDS = 60.0
 
@@ -38,7 +38,7 @@ class EmbeddingUnavailable(RuntimeError):
 
     def __init__(self, message: str, *, reason: str = "encode_error"):
         super().__init__(message)
-        self.reason = reason if reason in {"busy", "cold", "timeout"} else "encode_error"
+        self.reason = reason if reason in {"busy", "cold", "timeout", "external_endpoint"} else "encode_error"
 
 
 class _EmbeddingBackend(Protocol):
@@ -131,6 +131,8 @@ class _MlxBackend:
 class _HttpBackend:
     """OpenAI-compatible embeddings served by a separately managed llama.cpp."""
 
+    _reported_block = False
+
     def load(self) -> None:
         import httpx
 
@@ -143,6 +145,10 @@ class _HttpBackend:
     def encode(self, texts: Sequence[str]):
         if not texts:
             return []
+        # Recheck on every send, including warmup, activity, and an already running
+        # indexing batch. The client may outlive a change in approval.
+        if not endpoint_allowed(self):
+            raise EmbeddingUnavailable("External embedding endpoint not authorized", reason="external_endpoint")
         key = os.getenv("ASTRA_EMBEDDING_API_KEY", "")
         headers = {"Authorization": f"Bearer {key}"} if key else {}
         import httpx
@@ -201,15 +207,39 @@ def ready_embedder() -> Embedder | None:
     return _instance if _enabled() else None
 
 
-def uses_external_endpoint(backend: Embedder) -> bool:
-    """Check the ready client's destination before sending a local-only query."""
-    if not isinstance(backend, Embedder) or not isinstance(backend._backend, _HttpBackend):
+def uses_external_endpoint(backend: Embedder | _HttpBackend) -> bool:
+    """Classify the destination used by the transport without resolving a hostname."""
+    client = backend._backend if isinstance(backend, Embedder) else backend
+    if not isinstance(client, _HttpBackend):
         return False
+    import httpx
+
     try:
-        host = urlsplit(backend._backend.url).hostname
-        return host != "localhost" and (host is None or not ip_address(host).is_loopback)
-    except ValueError:
+        url = httpx.URL(client.url + "/embeddings")
+        return (url.scheme not in {"http", "https"} or
+                (url.host != "localhost" and not ip_address(url.host).is_loopback))
+    except (ValueError, httpx.InvalidURL):
         return True
+
+
+def endpoint_allowed(backend: Embedder | _HttpBackend) -> bool:
+    """An external grant covers one exact base URL, including its path."""
+    if not uses_external_endpoint(backend):
+        return True
+    client = backend._backend if isinstance(backend, Embedder) else backend
+    if not isinstance(client, _HttpBackend):
+        return False
+    approved = os.getenv(_EXTERNAL_URL, "").strip().rstrip("/")
+    if approved and approved == client.url:
+        return True
+    if not client._reported_block:
+        client._reported_block = True
+        logger.warning(
+            "External embedding endpoint blocked. Using word matches and pausing vector indexing. "
+            "To allow this service to receive queries and archive text, set %s to its exact base URL.",
+            _EXTERNAL_URL,
+        )
+    return False
 
 
 def get_embedder(backend_factory: Callable[[], _EmbeddingBackend] | None = None) -> Embedder | None:

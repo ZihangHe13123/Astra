@@ -16,10 +16,14 @@ _leases: weakref.WeakValueDictionary[str, SessionLease] = weakref.WeakValueDicti
 _guard = threading.RLock()
 
 
+def _writer_lock(path: Path, key: str) -> InstanceLock:
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return InstanceLock(path.parent / ".writers" / f"{digest}.lock")
+
+
 class SessionLease:
     def __init__(self, path: Path, key: str):
-        digest = hashlib.sha256(key.encode()).hexdigest()
-        lock = InstanceLock(path.parent / ".writers" / f"{digest}.lock")
+        lock = _writer_lock(path, key)
         try:
             lock.acquire()
         except InstanceAlreadyRunning as exc:
@@ -57,3 +61,20 @@ def claim_session(path: str | Path) -> SessionLease:
             lease = SessionLease(canonical, key)
             _leases[key] = lease
         return lease
+
+
+def session_may_be_in_use(path: str | Path) -> bool:
+    """Probe an existing lease without creating a session or changing its owner marker."""
+    try:
+        canonical, key = session_path_identity(path)
+        with _guard:
+            if key in _leases:
+                return True
+            lock = _writer_lock(canonical, key)
+            lock.acquire(existing=True)
+            lock.release()
+        return False
+    except FileNotFoundError:
+        return False
+    except (InstanceAlreadyRunning, OSError):
+        return True

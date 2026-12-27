@@ -392,7 +392,7 @@ class ConversationBranches:
         store = SessionStore(self.logical_path, branch_id=branch_id)
         if not store.exists:
             raise FileNotFoundError("Conversation branch does not exist")
-        return store.load(readonly=True)
+        return store.load(readonly=True, allow_partial=False)
 
     def checkpoint(self, version_id: str) -> dict:
         manifest = self._read()
@@ -527,7 +527,8 @@ class ConversationBranches:
                 group_id, original_id = uuid.uuid4().hex, uuid.uuid4().hex
                 original = copy.deepcopy(data)
                 original["messages"] = original["messages"][:reply + 1]
-                original.update(runtime_context_projection={}, plan_projection={}, system_prompt_projection={}, last_prompt_tokens=0)
+                original.update(runtime_context_projection={}, plan_projection={}, recent_chat_projection={},
+                                system_prompt_projection={}, last_prompt_tokens=0)
                 self._freeze(original_id, original)
                 original_choice = {"group_id": group_id, "version_id": original_id}
                 manifest["groups"][group_id] = {"id": group_id, "user_text": _text(messages[anchor])[:1000],
@@ -568,7 +569,8 @@ class ConversationBranches:
             candidate_id, version_id = uuid.uuid4().hex, uuid.uuid4().hex
             seed = copy.deepcopy(data)
             seed["messages"] = normalized_seed
-            seed.update(runtime_context_projection={}, plan_projection={}, system_prompt_projection={}, last_prompt_tokens=0)
+            seed.update(runtime_context_projection={}, plan_projection={}, recent_chat_projection={},
+                        system_prompt_projection={}, last_prompt_tokens=0)
             head = self._head_path(candidate_id)
             journal = session_journal(head)
             with journal.lock:
@@ -658,7 +660,7 @@ class ConversationBranches:
             normalized = self._prompt_prefix(data, index)
             data.update(messages=normalized, last_prompt_tokens=0, idle_summary=None,
                         runtime_context_projection={}, standing_memory_projection={}, plan_projection={},
-                        system_prompt_projection={})
+                        recent_chat_projection={}, system_prompt_projection={})
             identity = uuid.uuid4().hex
             path = self._head_path(identity)
             journal = session_journal(path)

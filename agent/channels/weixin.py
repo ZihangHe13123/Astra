@@ -54,9 +54,10 @@ from agent.runtime.network import active_proxy_for_url
 from agent.runtime.paths import state_path
 
 from .approvals import ChatApproval, ChatApprovalOutcome, approval_reply
-from .base import ChannelAdapter, ChannelImage, ChannelMessage, FilePolicy, MessageHandler
+from .base import ChannelAdapter, ChannelImage, ChannelMessage, FilePolicy, MessageHandler, ProgressSink
 from .config import WeixinConfig
 from .keep_awake import KeepAwake
+from .weixin_marks import FILE_BODY_MARK, FILE_MARK, IMAGE_MARK, QUOTE_MARK, VIDEO_MARK, VOICE_MARK
 
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,15 @@ class WeixinRejected(WeixinError):
     """The server explicitly declined a send; the piece may be tried later."""
 
 
+class _CancelledAfterRejection(asyncio.CancelledError):
+    """Cancelled while waiting after a refusal, before another send was attempted."""
+
+
+# A connection that never opened, or an explicit negative receipt, is safe to retry.
+_NOT_SENT = (WeixinRejected, _CancelledAfterRejection, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError)
+_DELIVERY_UNCERTAIN = "上一段回复无法确认是否送达，未重复发送。"
+
+
 class WeixinMediaTooLarge(WeixinError):
     """A media download passed the size it was allowed."""
 
@@ -154,6 +164,16 @@ class WeixinAccount:
 
 def _can_reply(config: WeixinConfig, account: WeixinAccount, sender: str) -> bool:
     return bool(sender) and (sender == account.user_id or sender in config.allow_users)
+
+
+def _can_resume_reply(entry: dict, account: WeixinAccount, config: WeixinConfig) -> bool:
+    sender = entry["message"].get("from_user_id")
+    parts = entry.get("reply")
+    return (isinstance(sender, str) and _can_reply(config, account, sender)
+            and not any(entry["message"].get(key) for key in ("group_id", "room_id", "chat_room_id"))
+            and entry.get("started") is True and not entry.get("notice")
+            and entry.get("reply_for") == [account.account_id, account.user_id, sender]
+            and isinstance(parts, list) and bool(parts) and all(isinstance(part, str) and part for part in parts))
 
 
 def mask(value: str) -> str:
@@ -678,24 +698,47 @@ async def _finish(task: asyncio.Task, timeout: float) -> None:
     await asyncio.wait({task}, timeout=timeout)
 
 
+# Stop at Chinese sentence marks adjacent to a link so its trailing
+# explanation can still be formatted. Keep ASCII query punctuation.
+_LINK = r"(?:https?://|~/)[^\s。！？；，、”’」』》】]+"
+_PATH_OR_LINK = re.compile(_LINK + r"|(?<![^\s：，、（“。])(?:[a-z]:|[\w.-]+)?[/\\][^\s。！？；，、”’」』》】]+", re.I)
+
+
 def split_reply(text: str, limit: int) -> list[str]:
     """Pieces of at most ``limit`` characters, cut at a paragraph or line break when one is near."""
-    text = text.strip()
+    # Deferred replies pass through this splitter again after their fences
+    # are gone. Leading spaces can be the indentation of a code line.
+    text = text.strip("\r\n")
     pieces: list[str] = []
     while len(text) > limit:
         window = text[:limit]
-        cut = max(window.rfind("\n\n"), window.rfind("\n"))
-        cut = cut if cut >= limit // 2 else limit
-        pieces.append(text[:cut].rstrip())
-        text = text[cut:].lstrip()
-    if text:
+        cut = window.rfind("\n")
+        if cut <= 0:
+            # If a complete link or path fits in the next piece, move the
+            # boundary before it. A single oversized token still needs a cut.
+            cut = next((match.start() for match in _PATH_OR_LINK.finditer(text, 0, limit * 2)
+                        if 0 < match.start() < limit < match.end()
+                        and len(match[0]) <= limit and window[:match.start()].strip()), limit)
+        pieces.append(text[:cut])
+        text = text[cut + 1:] if text[cut] == "\n" else text[cut:]
+    if text.strip():
         pieces.append(text)
     return pieces
 
 
-_FENCE = re.compile(r"^\s*(```|~~~)")
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MARKDOWN = re.compile(
+    r"`[^`]*`|" + _LINK +
+    # A recursive wildcard is not an emphasis delimiter. A highlighted
+    # absolute path, e.g. **/usr/local/bin**, is still real emphasis.
+    r"|(?<=[/\\])\*\*"
+    r"|\*\*(?=[/\\])(?=(?:(?!\*\*).)*\*\*(?:[/\\]|[^*\s]+\*\*))"
+    r"|\*\*(.+?)\*\*|(?<![\w./\\])__((?:(?!__).)+)__(?![\w/\\]|\.\w)",
+    re.I,
+)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*•·]|\d+[.、)）])\s+")
-_SENTENCE_STOPS = frozenset("。！？!?…；;~～")
+_SENTENCE_STOPS = frozenset("。！？!?…；;~～.")
+_CLOSING_QUOTES = frozenset("”’」』》】\"'")
 
 
 def _sentences(text: str) -> list[str]:
@@ -709,13 +752,20 @@ def _sentences(text: str) -> list[str]:
             depth += 1
         elif char in ")）":
             depth = max(0, depth - 1)
-        elif depth == 0 and (char in _SENTENCE_STOPS or (char == "." and text[i + 1:i + 2].isspace())):
+        elif char == "`" and (closing := text.find("`", i + 1)) >= 0:
+            i = closing + 1
+            continue
+        elif depth == 0 and char in _SENTENCE_STOPS:
             end = i + 1
             while end < len(text) and text[end] in _SENTENCE_STOPS:
                 end += 1
-            pieces.append(text[start:end])
-            while end < len(text) and text[end].isspace():
+            spaced = text[i:end].isascii()
+            while end < len(text) and text[end] in _CLOSING_QUOTES:
                 end += 1
+            if spaced and end < len(text) and not text[end].isspace():
+                i = end
+                continue
+            pieces.append(text[start:end])
             start = i = end
             continue
         i += 1
@@ -723,19 +773,31 @@ def _sentences(text: str) -> list[str]:
     return [piece for piece in pieces if piece]
 
 
+def _reply_blocks(text: str) -> list[tuple[bool, str]]:
+    """Keep fenced blocks distinct until after chat has chosen its bubble boundaries."""
+    blocks = []
+    lines = []
+    fence = ""
+    for line in text.splitlines():
+        marker = _FENCE.match(line)
+        if marker and (not fence or (marker[1].startswith(fence) and not line[marker.end():].strip())):
+            if lines:
+                blocks.append((bool(fence), "\n".join(lines)))
+                lines = []
+            fence = "" if fence else marker[1]
+            continue
+        if not fence:
+            line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
+            line = _MARKDOWN.sub(lambda m: m[1] or m[2] or m[0], line)
+        lines.append(line)
+    if lines:
+        blocks.append((bool(fence), "\n".join(lines)))
+    return blocks
+
+
 def plain_text(text: str) -> str:
     """What WeChat shows as written: headings and emphasis markers removed, everything else kept."""
-    lines = []
-    in_code = False
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            in_code = not in_code
-            continue
-        if not in_code:
-            line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
-            line = re.sub(r"(\*\*|__)(.+?)\1", r"\2", line)
-        lines.append(line)
-    return "\n".join(lines).strip()
+    return "\n".join(block for _, block in _reply_blocks(text)).strip("\r\n")
 
 
 def _chatty(lines: list[str]) -> bool:
@@ -748,25 +810,13 @@ def chat_bubbles(text: str, limit: int, max_bubbles: int = 8, long_paragraph: in
     separate messages, a long paragraph at sentence ends. Lists stay whole; nothing
     exceeds ``limit``; past ``max_bubbles`` neighbours are joined while they fit."""
     bubbles: list[str] = []
-    for block in re.split(r"\n\s*\n", plain_text(text)):
-        lines = [line for line in block.splitlines() if line.strip()]
-        if not lines:
+    for code, content in _reply_blocks(text):
+        if code:
+            if content.strip():
+                bubbles.append(content)
             continue
-        if _chatty(lines):
-            bubbles.extend(line.strip() for line in lines)
-        elif len(lines) == 1 and len(lines[0]) > long_paragraph:
-            sentences = _sentences(lines[0].strip())
-            current = ""
-            for sentence in sentences:
-                if current and len(current) + len(sentence) > sentences_up_to:
-                    bubbles.append(current)
-                    current = ""
-                # The split took the space after an English sentence; put it back between two.
-                current += (" " if current and current[-1] in ".!?;" else "") + sentence
-            if current:
-                bubbles.append(current)
-        else:
-            bubbles.append("\n".join(lines))
+        for block in re.split(r"\n\s*\n", content):
+            bubbles.extend(_paragraph_bubbles(block, long_paragraph, sentences_up_to))
     pieces = [piece for bubble in bubbles for piece in split_reply(bubble, limit)]
     while len(pieces) > max_bubbles:
         pairs = [(len(pieces[i]) + len(pieces[i + 1]), i) for i in range(len(pieces) - 1)
@@ -776,6 +826,26 @@ def chat_bubbles(text: str, limit: int, max_bubbles: int = 8, long_paragraph: in
         _, i = min(pairs)
         pieces[i:i + 2] = [pieces[i] + "\n" + pieces[i + 1]]
     return pieces
+
+
+def _paragraph_bubbles(block: str, long_paragraph: int, sentences_up_to: int) -> list[str]:
+    lines = [line for line in block.splitlines() if line.strip()]
+    if not lines:
+        return []
+    if _chatty(lines):
+        return [line.strip() for line in lines]
+    if len(lines) != 1 or len(lines[0]) <= long_paragraph:
+        return ["\n".join(lines).strip()]
+    bubbles = []
+    current = ""
+    for sentence in _sentences(lines[0].strip()):
+        if current and len(current) + len(sentence.lstrip()) > sentences_up_to:
+            bubbles.append(current)
+            current = ""
+        current += sentence if current else sentence.lstrip()
+    if current:
+        bubbles.append(current)
+    return bubbles
 
 
 def spoken_text(text: str) -> str:
@@ -915,6 +985,9 @@ class WeixinAdapter(ChannelAdapter):
         # Messages taken from WeChat and not answered yet, kept in the store with the cursor (see save_sync).
         self._inbox: asyncio.Queue[dict] = asyncio.Queue()
         self._pending: list[dict] = []
+        self._delivering: dict | None = None
+        self._start_blocked = False
+        self._pending_unsaved = False
         self._cursor = ""
         self._pending_lock = asyncio.Lock()
         # Saves go through one thread, so they land in the order they were made even when a turn waiting on one
@@ -947,10 +1020,21 @@ class WeixinAdapter(ChannelAdapter):
         account = self._account or self.store.account()
         return account.user_id if account is not None else ""
 
+    def _status_error(self) -> str:
+        if self.startup_error:
+            return f"微信渠道启动失败（{self.startup_error}）"
+        if self._start_blocked:
+            return "暂时无法保存消息，正在重试。保存成功后再开始处理。"
+        if self._error:
+            return self._error
+        if self.running and any(item.get("reply") and item is not self._delivering for item in self._pending):
+            return "有回复尚未确认送达。等对方再次来信时，只补发确定未送达的内容。"
+        return ""
+
     def state_key(self) -> tuple:
         """What a status shows that can change on its own, read without touching the disk."""
-        return (self._state, self._lock is not None, self._keep_awake.active, self._error, self.config.problems,
-                self._settings_unreadable)
+        return (self._state, self._lock is not None, self._keep_awake.active, self._status_error(),
+                self.config.problems, self._settings_unreadable)
 
     def _refresh(self) -> WeixinConfig:
         """Follow channels.json: the saved settings replace the ones in use, read before each message and,
@@ -992,7 +1076,7 @@ class WeixinAdapter(ChannelAdapter):
     def status(self) -> dict[str, Any]:
         account = self.store.account()
         return {"state": self._state, "account": mask(account.account_id) if account else "",
-                "owner": self._lock is not None, "keep_awake": self._keep_awake.active, "error": self._error}
+                "owner": self._lock is not None, "keep_awake": self._keep_awake.active, "error": self._status_error()}
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -1101,6 +1185,10 @@ class WeixinAdapter(ChannelAdapter):
                     self._keep_awake.start()
                 if self._client is None:
                     self._client = IlinkClient()
+                if self._account is not None and (self._account.account_id, self._account.user_id) != (
+                    account.account_id, account.user_id,
+                ):
+                    self._seen.clear()
                 self._account = account
                 self._tokens = self.store.context_tokens()
                 self._state = "online"
@@ -1170,10 +1258,11 @@ class WeixinAdapter(ChannelAdapter):
                          # An answer to a waiting approval cannot queue behind the turn that waits for it.
                          if isinstance(message, dict) and not await self._answered_approval(message, received_at)]
                 new_cursor = str(response.get("get_updates_buf") or "")
-                if taken or (new_cursor and new_cursor != self._cursor):
+                if taken or (new_cursor and new_cursor != self._cursor) or (self._pending_unsaved and not self._start_blocked):
                     # Saved with the cursor that passes them: WeChat does not send them again, and a stop
                     # before they are answered leaves them for the next poller.
                     async with self._pending_lock:
+                        taken = self._distinct_inputs(taken, self._pending)
                         self._pending.extend(taken)
                         self._cursor = new_cursor or self._cursor
                         await self._save_pending()
@@ -1181,6 +1270,28 @@ class WeixinAdapter(ChannelAdapter):
                     self._inbox.put_nowait(entry)
         finally:
             await _finish(worker, 5.0)
+            # Keep a known unsent reply or unstarted turn over a handover
+            # even if its first write failed. Late saves are fenced by epoch.
+            if worker.done() and self._pending_unsaved:
+                async with self._pending_lock:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(self._save_pending(), timeout=_SETTLE_SECONDS)
+
+    def _distinct_inputs(self, entries: list[dict], queued: list[dict]) -> list[dict]:
+        """Drop retransmissions before saving them as new work.
+
+        A queued duplicate can outlive the first turn and its poller's
+        in-memory record. Owed replies and unfinished notices always stay.
+        """
+        known = {str(e["message"].get("message_id") or "") for e in queued}
+        unique = []
+        for entry in entries:
+            identity = str(entry["message"].get("message_id") or "")
+            if identity and not entry.get("started") and (identity in known or identity in self._seen):
+                continue
+            known.add(identity)
+            unique.append(entry)
+        return unique
 
     async def _resume_pending(self, account: WeixinAccount) -> bool:
         """Take over what the last poller (this backend or another) left: messages it had not started are
@@ -1196,11 +1307,17 @@ class WeixinAdapter(ChannelAdapter):
             return False
         epoch, cursor, pending = claimed
         self._epoch = epoch
+        self._pending_unsaved = False
         self._inbox = asyncio.Queue()
         async with self._pending_lock:
             self._cursor = cursor
             kept: list[dict] = []
             for entry in pending:
+                if "reply" in entry or "reply_for" in entry:
+                    # Completed turns only owe text. Wait for this person's new reply token.
+                    if _can_resume_reply(entry, account, self.config):
+                        kept.append(entry)
+                    continue
                 if entry.get("started") and not entry.get("notice"):
                     message = entry["message"]
                     sender = str(message.get("from_user_id") or "").strip()
@@ -1209,6 +1326,12 @@ class WeixinAdapter(ChannelAdapter):
                         continue
                     entry = {**entry, "notice": True}
                 kept.append(entry)
+            # A retransmitted inbound message can arrive alongside an owed
+            # reply. Its original turn must never be run a second time.
+            started = [entry for entry in kept if entry.get("started")]
+            for entry in started:
+                self._seen_before(str(entry["message"].get("message_id") or ""))
+            kept = self._distinct_inputs(kept, started)
             changed = kept != pending
             self._pending = kept
             if changed:
@@ -1236,27 +1359,29 @@ class WeixinAdapter(ChannelAdapter):
             logger.warning("weixin could not say a message was left unfinished, kept for later: %s",
                            type(exc).__name__)
             return
-        async with self._pending_lock:
-            self._pending = [each for each in self._pending if each is not entry]
-            await self._save_pending()
+        await self._record_outcome(entry)
 
-    async def _save_pending(self) -> None:
+    async def _save_pending(self) -> bool:
         """Write the cursor and the unanswered messages; called with _pending_lock held, and only by the backend
         that polls. A save that lands after another backend claimed the channel is refused, so it cannot undo
-        what that one did. A failed write is logged: the messages are still answered."""
+        what that one did. Starting a turn and dispatching a final reply require a confirmed write."""
         lock = self._lock
         if lock is None:
-            return
+            return False
         cursor, snapshot, epoch = self._cursor, [dict(entry) for entry in self._pending], self._epoch
 
         def write() -> bool:
-            return self._lock is not lock or self.store.save_sync(cursor, snapshot, epoch, lambda: self._lock is lock)
+            return self._lock is lock and self.store.save_sync(cursor, snapshot, epoch, lambda: self._lock is lock)
 
         try:
-            if not await self._in_writer(write):
-                logger.info("weixin left a save unwritten: another backend has taken the channel since")
+            if await self._in_writer(write):
+                self._pending_unsaved = False
+                return self._lock is lock
+            logger.info("weixin left a save unwritten: another backend has taken the channel since")
         except OSError as exc:
+            self._pending_unsaved = True
             logger.warning("weixin could not save the messages it is answering: %s", type(exc).__name__)
+        return False
 
     async def _in_writer(self, call: Callable[[], Any]) -> Any:
         """Run a store call on the one writer thread, in order; one already on its way when the waiting turn
@@ -1282,15 +1407,62 @@ class WeixinAdapter(ChannelAdapter):
         if waiting:
             logger.warning("weixin: %d save(s) still unfinished when the channel was let go", len(waiting))
 
-    async def _mark_started(self, entry: dict) -> None:
-        async with self._pending_lock:
-            entry["started"] = True
-            await self._save_pending()
+    async def _reserve_dispatch(self, entry: dict, field: str, marker: bool | list[str],
+                                unattempted: bool | list[str]) -> bool:
+        """With the pending lock, save a claim before running a turn or sending a piece.
 
-    async def _answered(self, entry: dict) -> None:
-        async with self._pending_lock:
-            self._pending = [each for each in self._pending if each is not entry]
-            await self._save_pending()
+        Cancellation while the write settles still precedes dispatch. Restore
+        the unattempted work to the next snapshot, including on shutdown.
+        """
+        entry[field] = marker
+        saved = False
+        try:
+            saved = await self._save_pending()
+            return saved
+        finally:
+            if not saved:
+                entry[field] = unattempted
+                self._pending_unsaved = True
+
+    async def _mark_started(self, entry: dict, identity: str) -> bool:
+        try:
+            while True:
+                async with self._pending_lock:
+                    if identity and identity in self._seen:
+                        return False
+                    if await self._reserve_dispatch(entry, "started", True, False):
+                        return not self._seen_before(identity)
+                    # Only retry recording the claim, never the work it protects.
+                    self._start_blocked = True
+                await asyncio.sleep(self._failure_delays[0])
+        finally:
+            self._start_blocked = False
+
+    async def _record_outcome(self, entry: dict, *, remaining: dict | None = None) -> None:
+        """Forget an answered input or replace it with the text still owed.
+
+        A stop can arrive while a new inbound batch owns the lock. Settle
+        the in-memory change even then, so the poller's final save includes
+        this completed turn. Never repeat the send or the handler here.
+        """
+        cancellation = None
+        while True:
+            try:
+                async with self._pending_lock:
+                    if remaining is None:
+                        self._pending = [each for each in self._pending if each is not entry]
+                    else:
+                        entry.clear()
+                        entry.update(remaining)
+                    if cancellation is None:
+                        await self._save_pending()
+                    else:
+                        self._pending_unsaved = True
+                break
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if cancellation is not None:
+            raise cancellation
 
     async def _next_updates(self, account: WeixinAccount, cursor: str, timeout_ms: int,
                             yield_to_host: bool) -> dict | str:
@@ -1304,6 +1476,10 @@ class WeixinAdapter(ChannelAdapter):
             return "host"
         if self._switched_off():
             return "off"
+        if self._start_blocked:
+            # Keep checking for a handover without growing an unsaved inbox.
+            await asyncio.sleep(min(self._failure_delays[0], _HOST_CHECK_SECONDS))
+            return {}
         request = asyncio.create_task(self._client.get_updates(account, cursor, timeout_ms))
         try:
             while True:
@@ -1332,15 +1508,16 @@ class WeixinAdapter(ChannelAdapter):
             entry = await self._inbox.get()
             self._busy = True
             try:
-                await self._mark_started(entry)
-                await self._handle(entry["message"])
+                await self._handle(entry)
             except asyncio.CancelledError:
-                self._busy = False
                 raise
             except Exception:
                 logger.exception("weixin message handling failed")
-            self._busy = False
-            await self._answered(entry)
+            finally:
+                self._busy = False
+            # Dropped, ignored and invalid inputs are also consumed.
+            if "reply" not in entry and any(other is entry for other in self._pending):
+                await self._record_outcome(entry)
             if _stop_requested():
                 raise asyncio.CancelledError
 
@@ -1681,7 +1858,56 @@ class WeixinAdapter(ChannelAdapter):
             except OSError as exc:
                 logger.warning("weixin could not save reply tokens: %s", type(exc).__name__)
 
-    async def _handle(self, message: dict) -> None:
+    async def _keep_unsent(self, entry: dict, parts: list[str]) -> None:
+        await self._record_outcome(entry, remaining={**entry, "reply": parts})
+
+    async def _deliver_reply(self, entry: dict, account: WeixinAccount, *, first: bool = False) -> bool:
+        """Send the unaccepted suffix. False means wait for this person to write again."""
+        sender = entry["message"]["from_user_id"]
+        config = self._refresh()
+        if not _can_resume_reply(entry, account, config):
+            await self._record_outcome(entry)
+            return True
+        parts = [piece for text in entry["reply"] for piece in split_reply(text, config.max_output_chars)]
+        for index, piece in enumerate(parts):
+            if first and index:
+                # Record the accepted bubble before the inter-message pause.
+                await self._keep_unsent(entry, parts[index:])
+                await asyncio.sleep(self._pause(piece))
+            async with self._pending_lock:
+                # A stop or lost receipt after dispatch means this piece might have arrived.
+                # Keep the unattempted tail, never replay the uncertain piece.
+                marker = [_DELIVERY_UNCERTAIN, *parts[index + 1:]]
+                if not await self._reserve_dispatch(entry, "reply", marker, parts[index:]):
+                    return False
+            # Saving can wait on another writer. Check the login and access again at dispatch.
+            client, settings, login = self._client, self._refresh(), self.store.account()
+            if (login is not None and login != account) or not _can_reply(settings, account, sender):
+                await self._record_outcome(entry)
+                return True
+            if client is None or self._account is not account or login is None or not settings.enabled:
+                await self._keep_unsent(entry, parts[index:])
+                return False
+            try:
+                receipt = await self._send_piece(client, account, sender, piece)
+            except _NOT_SENT as exc:
+                logger.warning("weixin reply still undelivered (%s)", type(exc).__name__)
+                await self._keep_unsent(entry, parts[index:])
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                if first and not _stop_requested():
+                    return await self._deliver_reply(entry, account)
+                return False
+            except Exception as exc:
+                # Even an unexpected transport failure must not abandon the newly received turn.
+                logger.warning("weixin reply delivery unconfirmed (%s)", type(exc).__name__)
+                return False
+            self._note_conversation_message((account.account_id, sender), receipt)
+        await self._record_outcome(entry)
+        return True
+
+    async def _handle(self, incoming: dict) -> None:
+        message = incoming["message"]
         account = self._account
         if account is None:
             return
@@ -1689,7 +1915,8 @@ class WeixinAdapter(ChannelAdapter):
         # if they change while it is handled.
         config = self._refresh()
         sender = str(message.get("from_user_id") or "").strip()
-        if not sender or sender == account.account_id or self._seen_before(str(message.get("message_id") or "")):
+        identity = str(message.get("message_id") or "")
+        if not sender or sender == account.account_id or identity in self._seen:
             return
         if message.get("group_id") or message.get("room_id") or message.get("chat_room_id"):
             logger.info("weixin group message ignored")
@@ -1698,10 +1925,22 @@ class WeixinAdapter(ChannelAdapter):
             logger.info("weixin message from a sender who is not allowed: %s", mask(sender))
             return
         await self._remember_token(sender, message)
-        # The person wrote, so WeChat takes a note it refused before: first say what a stop left unfinished.
-        for entry in [entry for entry in self._pending if entry.get("notice")
-                      and str(entry["message"].get("from_user_id") or "").strip() == sender]:
-            await self._tell_unfinished(entry)
+        # This person wrote again. Only their own replies may use the fresh token.
+        for entry in list(self._pending):
+            if str(entry["message"].get("from_user_id") or "").strip() != sender:
+                continue
+            if "reply" in entry:
+                if not await self._deliver_reply(entry, account):
+                    # Do not keep trying other old replies on a connection that refused this one.
+                    break
+            elif entry.get("notice"):
+                await self._tell_unfinished(entry)
+        if _stop_requested():
+            raise asyncio.CancelledError
+        # An older reply used this inbound token, but that did not process this task.
+        # Defer deduplication and the durable claim until we start its own work.
+        if not await self._mark_started(incoming, identity):
+            return
         text, context, images = await self._content(message.get("item_list") or [], config)
         # The limit is for what the person typed or said. What came with it (a quote, a file) is bounded by its
         # own limits and passed beside their words, never as them, so it never stands in for a request.
@@ -1709,13 +1948,36 @@ class WeixinAdapter(ChannelAdapter):
         if not text and not context and not images:
             return
         if not text and not context:
-            context = "[图片]"
+            context = f"{IMAGE_MARK}]"
         event = ChannelMessage(channel=self.name, conversation_id=sender, sender_id=sender, text=text,
                                attachments=context, message_id=str(message.get("message_id") or ""),
                                images=images, raw=message, local_tools=sender == account.user_id)
 
+        unsent: list[str] = []
+
         async def reply(answer: str) -> None:
-            await self.send_text(sender, answer)
+            await self.send_text(sender, answer, deferred=unsent)
+
+        prepared, first = False, False
+
+        async def save_reply(response: str) -> None:
+            nonlocal prepared, first
+            first = not unsent
+            if unsent:
+                if response:
+                    unsent.append(plain_text(response))
+                pieces = split_reply("\n\n".join(unsent), config.max_output_chars)
+            else:
+                pieces = self._reply_pieces(response or "", config)
+            if not pieces:
+                await self._record_outcome(incoming)
+            else:
+                self._delivering = incoming
+                await self._record_outcome(incoming, remaining={
+                    "message": {"from_user_id": sender, "message_id": identity},
+                    "started": True, "reply": pieces, "reply_for": [account.account_id, account.user_id, sender],
+                })
+            prepared = True
 
         # "Typing…" shows in WeChat from the message until the last reply is sent; it is on before
         # the turn starts, so even a quick reply never arrives ahead of it.
@@ -1724,15 +1986,22 @@ class WeixinAdapter(ChannelAdapter):
         typing = asyncio.create_task(self._keep_typing(sender), name="weixin-typing")
         try:
             try:
-                response = await self.handler(event, reply)
+                response = await self.handler(event, ProgressSink(reply, save_reply))
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("weixin turn failed")
                 response = "Astra 处理消息时发生错误，请稍后重试。"
-            if response:
-                await reply(response)
+            # Simple handlers return their answer directly. The shared router
+            # has already journaled it before finishing its task record.
+            if not prepared:
+                await save_reply(response)
+            if _stop_requested():
+                raise asyncio.CancelledError
+            if "reply" in incoming:
+                await self._deliver_reply(incoming, account, first=first)
         finally:
+            self._delivering = None
             await _finish(typing, 5.0)
 
     async def _content(self, items: list, config: WeixinConfig) -> tuple[str, str, tuple[ChannelImage, ...]]:
@@ -1751,7 +2020,7 @@ class WeixinAdapter(ChannelAdapter):
                     if image is not None:
                         images.append(image)
                     else:
-                        context.append("[图片：没能读取]")
+                        context.append(f"{IMAGE_MARK}：没能读取]")
             elif kind in (_ITEM_FILE, _ITEM_VIDEO):
                 context.append(await self._attachment(item, config))
 
@@ -1766,7 +2035,7 @@ class WeixinAdapter(ChannelAdapter):
                 if quoted.get("title") or quoted_text:
                     # Earlier words, maybe not the person's; their own limit, so they never crowd out the reply.
                     shown = " | ".join(p for p in (str(quoted.get("title") or ""), quoted_text) if p)
-                    context.append(f"[引用: {shown[:limit]}]")
+                    context.append(f"{QUOTE_MARK}{shown[:limit]}]")
                 words.append(str((item.get("text_item") or {}).get("text") or ""))
                 # A quoted image, file or video comes along, so "看看这份" about an earlier file can be answered.
                 if isinstance(quoted_item, dict):
@@ -1776,7 +2045,7 @@ class WeixinAdapter(ChannelAdapter):
                 if spoken:
                     words.append(f"[语音，微信转写] {spoken}")
                 else:
-                    context.append("[语音]")
+                    context.append(VOICE_MARK)
             else:
                 await media(item)
         return ("\n".join(part for part in words if part), "\n".join(context), tuple(images))
@@ -1793,7 +2062,7 @@ class WeixinAdapter(ChannelAdapter):
             return await self._received(payload, name, kind, config)
         except Exception:
             logger.exception("weixin %s could not be handled", "video" if kind == "视频" else "file")
-            return f"[{kind}: {name}，没能处理]" if kind == "文件" else "[视频，没能处理]"
+            return f"{FILE_MARK}{name}，没能处理]" if kind == "文件" else f"{VIDEO_MARK}，没能处理]"
 
     async def _media(self, payload: dict, max_bytes: int, *, strict: bool = False) -> tuple[bytes, int] | None:
         """An item's media from WeChat's CDN, decrypted, with the size that was fetched; None when it names
@@ -1824,11 +2093,11 @@ class WeixinAdapter(ChannelAdapter):
 
         Only a file that arrived whole is saved: the key opens it, and it matches the size (and for a video
         the MD5) WeChat gave. These catch a cut or garbled download; they say nothing about who sent it."""
-        title = f"{kind}: {name}" if kind == "文件" else kind
+        title = f"{FILE_MARK}{name}" if kind == "文件" else VIDEO_MARK
         what = "video" if kind == "视频" else "file"
         limit = config.max_receive_file_bytes
         if limit <= 0:
-            return f"[{title}]"
+            return f"{title}]"
         # As Astra and Hermes send them: a file's len is its plain size, a video's video_size the size of its
         # encrypted copy (up to one AES block more) and video_md5 the MD5 of the video itself. A value that is
         # given but malformed is not taken as absent.
@@ -1840,12 +2109,12 @@ class WeixinAdapter(ChannelAdapter):
         bad_digest = given not in (None, "") and not re.fullmatch(r"[0-9a-f]{32}", digest)
         if plain_size == -1 or sealed_size == -1 or bad_digest:
             logger.warning("weixin %s came with a malformed size or checksum", what)
-            return f"[{title}，微信给出的大小或校验值格式不对，没有下载]"
+            return f"{title}，微信给出的大小或校验值格式不对，没有下载]"
         if plain_size is not None and plain_size > limit:
-            return f"[{title}（{_size(plain_size)}），超过 {_size(limit)} 的上限，没有下载]"
+            return f"{title}（{_size(plain_size)}），超过 {_size(limit)} 的上限，没有下载]"
         if sealed_size is not None and sealed_size > limit + 16:
-            return f"[{title}（约 {_size(sealed_size)}），超过 {_size(limit)} 的上限，没有下载]"
-        too_large = f"[{title}，超过 {_size(limit)} 的上限，没有下载]"
+            return f"{title}（约 {_size(sealed_size)}），超过 {_size(limit)} 的上限，没有下载]"
+        too_large = f"{title}，超过 {_size(limit)} 的上限，没有下载]"
         try:
             # The encrypted copy is padded by up to one AES block.
             fetched = await self._media(payload, limit + 16, strict=True)
@@ -1853,12 +2122,12 @@ class WeixinAdapter(ChannelAdapter):
             return too_large
         except (httpx.HTTPError, WeixinError, ImportError) as exc:
             logger.warning("weixin %s could not be read: %s", what, type(exc).__name__)
-            return f"[{title}，没能下载]"
+            return f"{title}，没能下载]"
         except ValueError as exc:
             logger.warning("weixin %s did not decrypt: %s", what, exc)
-            return f"[{title}，下载的内容不完整或解不开，没有保存]"
+            return f"{title}，下载的内容不完整或解不开，没有保存]"
         if fetched is None:
-            return f"[{title}，没能下载]"
+            return f"{title}，没能下载]"
         data, sealed = fetched
         if len(data) > limit:
             return too_large
@@ -1866,19 +2135,19 @@ class WeixinAdapter(ChannelAdapter):
                 or (sealed_size is not None and sealed_size != sealed)
                 or (digest and hashlib.md5(data).hexdigest() != digest)):
             logger.warning("weixin %s did not match its declared size or checksum", what)
-            return f"[{title}，下载的内容不完整或解不开，没有保存]"
+            return f"{title}，下载的内容不完整或解不开，没有保存]"
         try:
             directory = received_files_root(config) / time.strftime("%Y-%m-%d")
             path = await asyncio.to_thread(_save_received, directory, name, data)
         except (OSError, RuntimeError) as exc:
             logger.warning("weixin %s could not be saved: %s", what, type(exc).__name__)
-            return f"[{title}（{_size(len(data))}），下载了但没能保存]"
-        note = f"[{kind}: {path.name}（{_size(len(data))}），已保存到 {path}]"
+            return f"{title}（{_size(len(data))}），下载了但没能保存]"
+        note = f"{FILE_MARK if kind == '文件' else VIDEO_MARK + ': '}{path.name}（{_size(len(data))}），已保存到 {path}]"
         text = _inline_text(path.name, data) if kind == "文件" else None
         if text is not None:
             # The text exactly as written; the markers stand on their own lines around it.
             ending = "" if text.endswith("\n") or not text else "\n"
-            note += f"\n[文件内容开始: {path.name}]\n{text}{ending}[文件内容结束: {path.name}]"
+            note += f"\n{FILE_BODY_MARK}{path.name}]\n{text}{ending}[文件内容结束: {path.name}]"
         return note
 
     async def _image(self, payload: dict, config: WeixinConfig) -> ChannelImage | None:
@@ -1925,19 +2194,37 @@ class WeixinAdapter(ChannelAdapter):
             # Without an explicit stop WeChat can keep showing "typing…".
             await asyncio.shield(self._typing(to, _TYPING_STOP))
 
-    async def send_text(self, to: str, text: str, *, bubbles: bool = True) -> None:
+    @staticmethod
+    def _reply_pieces(text: str, config: WeixinConfig, *, bubbles: bool = True) -> list[str]:
+        if bubbles and config.chat_bubbles:
+            return chat_bubbles(text, config.max_output_chars, config.max_bubbles)
+        return split_reply(plain_text(text), config.max_output_chars)
+
+    async def send_text(self, to: str, text: str, *, bubbles: bool = True, deferred: list[str] | None = None) -> None:
         """A reply reads as chat bubbles. Pushed text (``bubbles=False``) goes in as few messages as fit: WeChat
         lets the bot send only a few messages after each one from the person, and a bubble is a message."""
         account, client = self._account, self._client
+        if deferred is not None and (deferred or account is None or client is None):
+            # Keep later phases in order, and use as few messages as possible at the end.
+            deferred.append(plain_text(text))
+            return
         if account is None or client is None:
             raise WeixinError("the WeChat channel is not online")
-        limit = self.config.max_output_chars
-        pieces = (chat_bubbles(text, limit, self.config.max_bubbles) if bubbles and self.config.chat_bubbles
-                  else split_reply(plain_text(text), limit))
+        pieces = self._reply_pieces(text, self.config, bubbles=bubbles)
         for index, piece in enumerate(pieces):
             if index:
                 await asyncio.sleep(self._pause(piece))
-            receipt = await self._send_piece(client, account, to, piece)
+            try:
+                receipt = await self._send_piece(client, account, to, piece)
+            except Exception as exc:
+                if deferred is None:
+                    raise
+                if _stop_requested():
+                    raise asyncio.CancelledError from exc
+                logger.warning("weixin reply interrupted (%s)", type(exc).__name__)
+                deferred.append(piece if isinstance(exc, _NOT_SENT) else _DELIVERY_UNCERTAIN)
+                deferred.extend(pieces[index + 1:])
+                return
             self._note_conversation_message((account.account_id, to), receipt)
 
     async def send_job_text(self, to: str, text: str, store: JobStore, run_id: str,
@@ -1957,7 +2244,7 @@ class WeixinAdapter(ChannelAdapter):
             try:
                 receipt = await self._send_piece(client, account, to, piece)
                 self._note_conversation_message((account.account_id, to), receipt)
-            except (WeixinRejected, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+            except _NOT_SENT:
                 await asyncio.to_thread(store.settle_piece, run_id, index, False, to)
                 raise
             await asyncio.to_thread(store.settle_piece, run_id, index, True, to)
@@ -2003,7 +2290,7 @@ class WeixinAdapter(ChannelAdapter):
                 continue
             try:
                 await self._send_items(client, account, to, [item])
-            except (WeixinRejected, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+            except _NOT_SENT:
                 await asyncio.to_thread(store.attachment_state, run_id, position, "sending", "ready")
                 raise
             except Exception:
@@ -2074,7 +2361,12 @@ class WeixinAdapter(ChannelAdapter):
                 self._tokens.pop(to, None)
                 continue
             if code == _RATE_LIMITED and note not in {"unknown error", "prepare failed"}:
-                await asyncio.sleep(1.5 * (attempt + 1))
+                # Only this delay is known to follow a refusal. Cancellation
+                # inside the next send still leaves an uncertain outcome.
+                try:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                except asyncio.CancelledError as exc:
+                    raise _CancelledAfterRejection() from exc
                 continue
             if code == _RATE_LIMITED:
                 raise WeixinRejected("WeChat will not take a reply until this person writes to the bot again")

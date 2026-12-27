@@ -1,17 +1,17 @@
 import React from "react";
-import { approvalLabel, groupByDay, sourceLabel, timeLabel, toolLabel, type ActivityEntry } from "./jobs-view.js";
+import { activityPreview, approvalLabel, groupByDay, sourceLabel, timeLabel, toolLabel, type ActivityEntry } from "./jobs-view.js";
 import { statusLabel } from "@astra/ui-core/display-names";
 import { RunLink } from "./background-runs.js";
 import { UsagePanel, type UsageDay } from "./usage-panel.js";
 
 /** What Astra did in the last week: conversation turns from every surface, with their effects and approvals, and job runs. */
-export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) => void; openSession: (name: string) => void }) {
+export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) => void; openSession: (name: string, mode: string, branch: string) => void }) {
   const [entries, setEntries] = React.useState<ActivityEntry[]>();
   const [usage, setUsage] = React.useState<UsageDay | null>();
   const [quiet, setQuiet] = React.useState(true);
   const load = React.useCallback(async () => {
     const result = await window.astra.query("activity", { days: 7 });
-    setEntries(result.entries as ActivityEntry[]); setUsage((result.usage ?? null) as UsageDay | null);
+    setEntries(result.entries.map(activityPreview)); setUsage((result.usage ?? null) as UsageDay | null);
   }, []);
   React.useEffect(() => { void load().catch(fail); }, [load, fail]);
   if (!entries) return <p className="muted small">正在读取活动…</p>;
@@ -32,7 +32,9 @@ export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) =>
           <li key={index}><span>{toolLabel(effect.name)}</span>{effect.summary && <code>{effect.summary}</code>}{effect.status !== "completed" && <span className="muted">（{statusLabel(effect.status)}）</span>}</li>)}</ul>}
         {!!entry.approvals?.length && <ul className="activity-approvals small">{entry.approvals.map((approval, index) =>
           <li key={index}>{approvalLabel(approval)}：{approval.title}</li>)}</ul>}
-        {entry.session && <button className="link small" onClick={() => openSession(entry.session!)}>打开这次对话</button>}
+        {entry.kind === "turn" && (entry.session && entry.mode && entry.branch_id
+          ? <button className="link small" onClick={() => openSession(entry.session!, entry.mode!, entry.branch_id!)}>打开这次对话</button>
+          : <span className="muted small">无法定位原对话。</span>)}
         {entry.kind === "job" && <RunLink id={entry.id}/>}
       </li>)}</ul>
     </section>)}

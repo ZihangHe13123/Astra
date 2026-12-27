@@ -364,6 +364,59 @@ def test_tracked_real_command_sequence_reverting_to_original_is_not_listed(tmp_p
     assert stores[0].manifest(0) is None
 
 
+@pytest.mark.parametrize("initial", ["clean", "dirty", "edited"])
+@pytest.mark.parametrize("location", ["ordinary", "alias", "linked"])
+def test_formatter_from_subdirectory_keeps_workspace_path_and_state(tmp_path, monkeypatch, initial, location):
+    repo = tmp_path / "repo"
+    directory = " 中文 App" if location == "linked" else "App"
+    workspace = repo / directory
+    source = workspace / ".Config" / "Probe.py"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"value=0\n")
+    if location == "alias" and not (repo / "app").exists():
+        # A case-sensitive volume has two different folders.
+        (repo / "app" / ".Config").mkdir(parents=True)
+        (repo / "app" / ".Config" / "Probe.py").write_bytes(b"value=0\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=test", "-c", "user.email=t@example.test",
+                    "commit", "-qm", "init"], check=True)
+    if location == "linked":
+        linked = tmp_path / "other tree"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(linked)], check=True)
+        workspace = linked / directory
+    elif location == "alias":
+        workspace = repo / "app"
+    source = workspace / ".Config" / "Probe.py"
+    if initial == "dirty":
+        source.write_bytes(b"value=11\n")
+    replies = []
+    if initial == "edited":
+        replies.append(call("edit_file", {"path": str(source), "old": "value=0", "new": "value=11"},
+                            call_id="edit"))
+    replies.append(call("execute_shell", {"command": "ruff format .Config/Probe.py"}, call_id="format"))
+    agent, stores = make_turn_agent(workspace, replies, monkeypatch)
+    agent._sandbox = SimpleNamespace(workdir=workspace)
+
+    def format_file(command):
+        source.write_bytes(source.read_bytes().replace(b"=", b" = "))
+        return "formatted"
+
+    agent.tools.register(ToolDef("execute_shell", "Format fixture",
+                                 {"type": "object", "properties": {"command": {"type": "string"}}},
+                                 format_file, risk="execute", group="code"))
+    events = run(collect_stream(agent, Msg(content=[ContentBlock.text("format")], id="format")))
+    assert b" = " in source.read_bytes()
+    changes = [item for event in events if event["type"] == "turn_changes" for item in event["files"]]
+    assert [(item["path"], item["state"]) for item in changes] == [(".Config/Probe.py", "modified")]
+    assert not stores[0].manifest(0).unknown
+    journals = [event["coding_change_journal"] for event in events if "coding_change_journal" in event]
+    assert journals[-1] == [".Config/Probe.py"]
+    original = repo / directory / ".Config" / "Probe.py"
+    if not source.samefile(original):
+        assert original.read_bytes() == b"value=0\n"
+
+
 def test_sessions_are_isolated_in_the_ledger(tmp_path, monkeypatch):
     """Turns from a different session never leak into another session's ledger."""
     (tmp_path / "sessions").mkdir(exist_ok=True)

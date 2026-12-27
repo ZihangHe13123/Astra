@@ -177,6 +177,8 @@ def test_conversational_review_keeps_evidence_for_authorized_followup(tmp_path, 
         assert "skill_review_snapshot" in names and "skill_review_apply" not in names
         send({"type": "message", "text": "Apply the proposed change; skip execution testing."})
         wait(lambda e: e.get("type") == "chunk" and "Selected change saved" in e.get("content", ""), timeout=15)
+        # A streamed chunk can precede the save. Reload only after the follow-up finishes.
+        wait(lambda e: e.get("type") == "task_status" and e.get("task", {}).get("status") == "completed")
         assert "temporary copy" in learned._snapshot("debug-one")["SKILL.md"]
         assert all(b.get("stream") for b in server.requests)
         assert any("Review proposal" in str(m.get("content", "")) for m in server.requests[3]["messages"])

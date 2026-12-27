@@ -159,3 +159,35 @@ def test_busy_turn_drains_before_restart_and_due_wakeup_does_not_start(tmp_path,
     finally:
         model[2].set()
         _stop_protocol_backend(proc)
+
+
+def test_wakeup_task_record_failure_does_not_leave_an_invisible_running_check(tmp_path, model):
+    before = """
+import sqlite3
+from agent.runtime.task_store import TaskStore
+original_start = TaskStore.start_run
+def fail_once(self, *args, **kwargs):
+    TaskStore.start_run = original_start
+    raise sqlite3.OperationalError('fixture offline')
+TaskStore.start_run = fail_once
+"""
+    proc, _, seen, wait = _start_question_protocol_backend(
+        tmp_path, model[0], "wakeup_session", bootstrap_code=before + BOOTSTRAP,
+        env_overrides={"ASTRA_CHANNEL_CONFIG": str(tmp_path / "none.json"),
+                       "ASTRA_CONTEXT_INDEX_EMBEDDING": "off"},
+    )
+    try:
+        wait(lambda e: e.get("type") == "startup_banner")
+        send(proc, {"type": "command", "cmd": "/wakeup after 60 Check first"})
+        wait(lambda e: e.get("code") == "task_start_failed")
+        wait(lambda e: e.get("type") == "done")
+        send(proc, {"type": "command", "cmd": "/wakeup"})
+        status = wait(lambda e: e.get("type") == "wakeup_status" and e.get("message"))
+        assert status["plan"]["state"] == "failed", status
+        assert not model[1]
+        assert all("fixture offline" not in str(event) for event in seen)
+        send(proc, {"type": "command", "cmd": "/wakeup after 60 Check second"})
+        wait(lambda e: e.get("type") == "wakeup_status" and e["plan"].get("outcome") == "unchanged")
+        assert len(model[1]) == 2
+    finally:
+        _stop_protocol_backend(proc)

@@ -1219,16 +1219,42 @@ def test_accept_conflict_becomes_a_pending_revision(tmp_path, decision):
         assert out == "Dismissed P1." and repo.list_records() == [old]
 
 
+def test_an_accepted_case_sensitive_option_still_needs_confirmation_to_replace_another(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="Report option", content="Use -S", standing="notes")
+    item = _queue(store, action="remember", summary="Report option", content="Use -s", standing="critical")
+    assert memory_proposals.accept_proposal(store, item) == _conflict_notice(item["id"], old, "Use -s")
+    reopened = MemoryStore(store.path)
+    assert reopened.record_store.list_records() == [old]
+    [revision] = reopened.record_store.proposals()
+    assert (revision["action"], revision["memory_id"], revision["content"]) == ("revise", old.record_id, "Use -s")
+
+
 @pytest.mark.parametrize("standing", [None, "notes"])
 def test_accept_existing_body_reports_actual_summary_and_applies_group(tmp_path, standing):
     store = MemoryStore(tmp_path / "memory.db")
     old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
-    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+    item = _queue(store, action="remember", content="用  Yarn", summary="包管理器",
                   **({"standing": standing} if standing else {}))
     assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{old.record_id[:8]}: 当前工具"
     repo = MemoryStore(store.path).record_store
     [current] = repo.list_records()
     assert current.record_id == old.record_id and current.metadata.get("standing") == standing
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
+
+
+@pytest.mark.parametrize("standing", [None, "notes"])
+def test_accept_keeps_different_case_under_another_title_separate(tmp_path, standing):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
+    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+                  **({"standing": standing} if standing else {}))
+    reply = memory_proposals.accept_proposal(store, item)
+    repo = MemoryStore(store.path).record_store
+    assert repo.get(old.record_id) == old
+    [new] = [r for r in repo.list_records() if r.record_id != old.record_id]
+    assert new.content == "用 yarn" and new.metadata.get("standing") == standing
+    assert reply == f"Saved #{new.record_id[:8]}: 包管理器"
     assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
 
 
@@ -1279,6 +1305,25 @@ def test_accept_conflict_is_reported_as_waiting_in_auto_mode(tmp_path):
     assert item["action"] == "revise" and item["memory_id"] == current.record_id
     assert notices[0] == {"type": "memory_notice", "event": "proposed", "count": 1, "summary": "包管理器"}
     assert notices[1]["pending"] == 1 and notices[1]["proposals"][0]["action"] == "revise"
+
+
+def test_auto_cannot_decide_a_new_revision_using_the_original_remember(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    other = MemoryStore(store.path)
+    saved, _ = store.remember(kind="preference", summary="Flags", content="keep -S")
+    original = _queue(store, action="remember", summary="Flags", content="use -s")
+    assert memory_proposals.accept_proposal_result(other, original).outcome == "pending_revision"
+    [waiting] = other.record_store.proposals()
+    scheduler = ConsolidationScheduler(store, tmp_path / "sessions.db", lambda: (None, ""),
+                                       mode="auto", notify=lambda event: None)
+    earlier = {k: original[k] for k in ("id", "action", "kind", "scope", "summary", "content")}
+    scheduler._apply([earlier], datetime.now(timezone.utc))
+    assert store.record_store.list_records() == [saved]
+    assert store.record_store.proposals() == [waiting]
+    assert memory_proposals.accept_proposal_result(store, original, automatic=True).outcome == "stale"
+    assert other.record_store.proposals() == [waiting]
+    assert memory_proposals.accept_proposal_result(other, waiting).outcome == "applied"
+    assert [row.content for row in store.record_store.list_records(status="active")] == ["use -s"]
 
 
 def test_accept_all_reports_saved_existing_and_conflicting_rows(tmp_path):

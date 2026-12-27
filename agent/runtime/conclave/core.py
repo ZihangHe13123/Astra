@@ -265,6 +265,7 @@ class Conclave:
                     search_round_limit,
                 )
                 try:
+                    batches: list[list[dict]] = []
                     for round_index, query in enumerate(queries, start=1):
                         try:
                             more = await run_search(expert, query)
@@ -276,7 +277,8 @@ class Conclave:
                                 exc,
                             )
                             continue
-                        findings = self._merge_findings(findings, more)[:source_limit]
+                        batches.append(more)
+                    findings = self._merge_findings(batches, source_limit)
 
                     if expert_chat:
                         await increment("expert_llm_calls")
@@ -447,18 +449,27 @@ class Conclave:
         return result
 
     @staticmethod
-    def _merge_findings(existing: list[dict], incoming: list[dict]) -> list[dict]:
-        merged = list(existing)
-        seen = {
-            str(item.get("url") or item.get("title") or "").strip().casefold()
-            for item in existing
-        }
-        for item in incoming:
-            key = str(item.get("url") or item.get("title") or "").strip().casefold()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            merged.append(item)
+    def _merge_findings(batches: list[list[dict]], limit: int) -> list[dict]:
+        """Take one previously unseen source per round, in each search's ranked order."""
+        rounds = [iter(batch) for batch in batches]
+        merged: list[dict] = []
+        seen: set[str] = set()
+        while len(merged) < limit:
+            start = len(merged)
+            for batch in rounds:
+                for item in batch:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("url") or item.get("title") or "").strip().casefold()
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    merged.append(item)
+                    if len(merged) == limit:
+                        return merged
+                    break
+            if len(merged) == start:
+                break
         return merged
 
     @staticmethod

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
@@ -47,6 +48,7 @@ class ChannelManager:
         self._on_weixin_release = on_weixin_release
         self.adapters = adapters if adapters is not None else self._build_adapters()
         self._started: list[ChannelAdapter] = []
+        self._lifecycle = asyncio.Lock()
 
     def _build_adapters(self) -> list[ChannelAdapter]:
         adapters: list[ChannelAdapter] = []
@@ -76,56 +78,94 @@ class ChannelManager:
 
     async def replace(self, name: str, adapter: ChannelAdapter | None, config: ChannelsConfig | None = None) -> None:
         """Stop the named adapter, then start ``adapter`` in its place (None leaves it off)."""
-        if config is not None:
-            self.config = config
-        current = self.adapter(name)
-        if current is not None:
-            self.adapters.remove(current)
-            if current in self._started:
-                self._started.remove(current)
-            try:
-                await current.stop()
-            except Exception:
-                logger.exception("channel failed to stop cleanly name=%s", name)
-        if adapter is not None:
-            self.adapters.append(adapter)
-            self._started.append(adapter)
+        async with self._lifecycle:
+            if config is not None:
+                self.config = config
+            current = self.adapter(name)
+            if current is not None:
+                self.adapters.remove(current)
+                if current in self._started:
+                    self._started.remove(current)
+                    await self._stop_adapter(current)
+            if adapter is not None:
+                self.adapters.append(adapter)
+                await self._start_adapter(adapter)
+
+    async def _start_adapter(self, adapter: ChannelAdapter) -> None:
+        adapter.startup_error = ""
+        try:
             await adapter.start()
+        except BaseException as exc:
+            # A partially started adapter may already hold a listener, task or account lock.
+            await self._stop_adapter(adapter)
+            if isinstance(exc, OSError) and is_address_in_use(exc):
+                adapter.startup_error = "port_in_use"
+                logger.warning("channel port already in use; skipping optional channel name=%s", adapter.name)
+            elif isinstance(exc, Exception):
+                adapter.startup_error = type(exc).__name__
+                logger.warning("channel failed to start name=%s reason=%s", adapter.name, adapter.startup_error)
+            raise
+        self._started.append(adapter)
+        logger.info("channel started name=%s", adapter.name)
 
     async def start(self) -> None:
-        for adapter in self.adapters:
-            # Track before starting so a partially initialized adapter is still
-            # included in rollback. Adapter.stop() is required to be idempotent.
-            self._started.append(adapter)
+        """Attempt each configured channel independently. A retry leaves the healthy ones alone."""
+        async with self._lifecycle:
+            first_failure = None
+            previous_count = len(self._started)
+            for adapter in self.adapters:
+                if adapter in self._started:
+                    continue
+                try:
+                    await self._start_adapter(adapter)
+                except asyncio.CancelledError:
+                    await self._stop_started(previous_count)
+                    raise
+                except Exception as exc:
+                    if first_failure is None:
+                        first_failure = exc
+            # Preserve the startup failure signal for callers when no adapter could be started.
+            if first_failure is not None and not self._started:
+                raise first_failure
+
+    @staticmethod
+    async def _stop_adapter(adapter: ChannelAdapter) -> None:
+        # Once an adapter is removed from the manager, nobody else can finish
+        # releasing its listener or account lock. Drain even a cancelled replace.
+        closing = asyncio.create_task(adapter.stop())
+        cancellation = None
+        while True:
             try:
-                await adapter.start()
-            except OSError as exc:
-                if is_address_in_use(exc):
-                    logger.warning(
-                        "channel port already in use; skipping optional channel name=%s",
-                        adapter.name,
-                    )
-                else:
-                    logger.exception("channel failed to start name=%s", adapter.name)
-                await self.stop()
-                raise
-            except Exception:
-                logger.exception("channel failed to start name=%s", adapter.name)
-                await self.stop()
-                raise
-            logger.info("channel started name=%s", adapter.name)
+                await asyncio.shield(closing)
+            except asyncio.CancelledError as exc:
+                if closing.cancelled():
+                    raise
+                cancellation = exc
+                continue
+            except Exception as exc:
+                logger.warning("channel failed to stop cleanly name=%s reason=%s", adapter.name, type(exc).__name__)
+            break
+        if cancellation is not None:
+            raise cancellation
+
+    async def _stop_started(self, keep: int = 0) -> None:
+        cancellation = None
+        while len(self._started) > keep:
+            try:
+                await self._stop_adapter(self._started.pop())
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if cancellation is not None:
+            raise cancellation
 
     async def stop(self) -> None:
-        while self._started:
-            adapter = self._started.pop()
-            try:
-                await adapter.stop()
-            except Exception:
-                logger.exception("channel failed to stop cleanly name=%s", adapter.name)
+        async with self._lifecycle:
+            await self._stop_started()
 
     def statuses(self) -> list[dict[str, object]]:
         return [
-            {"name": adapter.name, "running": adapter.running}
+            {"name": adapter.name, "running": adapter.running,
+             **({"error": adapter.startup_error} if adapter.startup_error else {})}
             for adapter in self.adapters
         ]
 

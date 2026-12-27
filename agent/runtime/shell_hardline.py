@@ -20,7 +20,7 @@ from .approval_policy import Effects
 from .approved_file_write import BoundFile, execution_file_version
 from .host_statements import python_write, shell_write, transfer_expression
 from .paths import state_dir
-from .protected_files import installation_paths, protected_kind, safety_keys
+from .protected_files import installation_paths, is_git_metadata, protected_kind, safety_keys
 from .self_protection import HostProcessGuard
 from .shell_parse import (
     Dialect,
@@ -244,9 +244,10 @@ class HostPaths:
             raise HardlineIncomplete("Cannot determine the target of " + operation)
         foreign = dialect == "wsl"
         # A final whole-directory glob affects its parent, including a root or a live environment.
-        whole = not literal and raw.replace("\\", "/").endswith(("/*", "/.*", "/{*,.*}"))
+        parent, slash, pattern = raw.replace("\\", "/").rpartition("/")
+        whole = not literal and pattern in {"*", ".*", "{*,.*}"} and (bool(slash) or destructive)
         if whole:
-            raw = raw.replace("\\", "/").rsplit("/", 1)[0] or "/"
+            raw = (parent or "/") if slash else "."
         if not literal and (
             raw == "~"
             or raw.startswith("~/")
@@ -373,7 +374,7 @@ class HostPaths:
                     self.home == name or name == Path(name.anchor) or name.as_posix() in protected_roots
                 ):
                     raise HardlineDenied("Destructive change to a system or home directory")
-                if tree and (
+                if (tree or destructive and whole) and (
                     self.workspace == name or self.workspace.is_relative_to(name) or name == self.workspace / ".git"
                 ):
                     raise HardlineDenied("Would clear the working project or its Git metadata")
@@ -485,6 +486,64 @@ def _quoted_path(spelling: str, dialect: Dialect) -> bool:
 def _word_literals(command, word: str, dialect: Dialect) -> bool:
     spellings = [raw for value, raw in zip(command.words, command.raw_words) if value == word]
     return bool(spellings) and all(_quoted_path(spelling, dialect) for spelling in spellings)
+
+
+def _artifact_cleanup(findings, paths, tree, cmd, args, cwd, dialect, ns) -> bool:
+    """Bind one local, narrowly filtered cleanup for a single human decision."""
+    if (type(paths) is not HostPaths or dialect not in {"bash", "sh"} or cwd != paths.workspace
+            or len(tree.commands) != 1 or tree.commands[0] is not cmd or cmd.redirections
+            or cmd.words != ["find", *args]):
+        return False
+    # Accept just one quoted filter and an optional regular-file test.
+    # Additional paths, boolean operators, actions and general globs retain
+    # the ordinary destructive traversal check.
+    match args:
+        case [".", test, pattern, "-delete"]:
+            regular_only = False
+        case [".", "-type", "f", test, pattern, "-delete"] | [".", test, pattern, "-type", "f", "-delete"]:
+            regular_only = True
+        case _:
+            return False
+    if test not in {"-name", "-path"} or not _word_literals(cmd, pattern, dialect):
+        return False
+    directory, _, leaf = pattern.rpartition("/")
+    if leaf not in {"*.pyc", "*.pyo", "*.tmp", "*.log"}:
+        return False
+    if test == "-name":
+        if pattern != leaf:
+            return False
+    elif not re.fullmatch(r"(?:\.|\*)/[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", directory):
+        return False
+
+    def unreadable(_error):
+        raise HardlineIncomplete("Cannot verify all artifact cleanup targets")
+
+    # The path-prefix policy still covers the entire search. The directory
+    # is a traversal root, not itself a deletion target. Do not follow links.
+    paths.target(findings, ".", cwd, dialect, ns, "遍历删除", destructive=True)
+    count = 0
+    try:
+        for base, dirs, files in os.walk(paths.workspace, onerror=unreadable, followlinks=False):
+            charge(1 + len(dirs) + len(files))
+            dirs.sort()
+            for name in sorted(n for n in dirs + files if n.endswith(leaf[1:])):
+                candidate = Path(base) / name
+                charge(len(str(candidate)))
+                if test == "-path" and not fnmatch.fnmatchcase("./" + candidate.relative_to(paths.workspace).as_posix(), pattern):
+                    continue
+                if not stat.S_ISREG(candidate.lstat().st_mode):
+                    if regular_only:
+                        continue
+                    raise HardlineIncomplete("Artifact cleanup includes a non-regular file")
+                if (candidate.resolve() != candidate or is_git_metadata(candidate, candidate)
+                        or protected_kind(candidate, candidate, paths.settings)):
+                    raise HardlineDenied("Artifact cleanup includes a protected file")
+                paths.target(findings, str(candidate), cwd, dialect, ns, "删除", destructive=True, literal=True)
+                count += 1
+    except OSError as exc:
+        raise HardlineIncomplete("Cannot verify artifact cleanup targets") from exc
+    findings.add("host_execution", f"在当前项目递归删除匹配 {pattern} 的普通文件（{count} 项）")
+    return True
 
 
 def shell_effects(
@@ -708,8 +767,9 @@ def shell_effects(
                     target(a, "删除", recursive=recursive, destructive=True)
             elif name == "find" and any(a in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for a in args):
                 if "-delete" in args or any(a in {"rm", "rmdir", "unlink"} for a in args):
-                    for raw in find_starting_paths(args):
-                        target(raw, "遍历删除", recursive=True, destructive=True)
+                    if not _artifact_cleanup(findings, paths, tree, cmd, args, cwd, dialect, ns):
+                        for raw in find_starting_paths(args):
+                            target(raw, "遍历删除", recursive=True, destructive=True)
             elif name in {"chmod", "chown", "chgrp"}:
                 for raw in operands[1:]:
                     target(raw, "修改权限或属主", recursive=any("R" in f for f in flags), destructive=True)

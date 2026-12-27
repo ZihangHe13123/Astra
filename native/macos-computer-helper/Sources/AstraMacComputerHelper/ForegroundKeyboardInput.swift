@@ -204,6 +204,7 @@ final class ForegroundKeyboardExecutor {
     private let now: () -> TimeInterval
     private let actionTimeout: TimeInterval
     private let experimentalUnicodeChunkGraphemes: Int
+    private let keyboardLayout: KeyboardLayout.Reader
 
     init(
         poster: any PIDTargetedInputPosting = CGPIDTargetedInputPoster(),
@@ -221,8 +222,10 @@ final class ForegroundKeyboardExecutor {
         captureWindowOpening: (() -> (() -> Bool)?)? = nil,
         now: @escaping () -> TimeInterval = ForegroundLoanClock.now,
         actionTimeout: TimeInterval = 10,
-        experimentalUnicodeChunkGraphemes: Int = 8
+        experimentalUnicodeChunkGraphemes: Int = 8,
+        keyboardLayout: @escaping KeyboardLayout.Reader = KeyboardLayout.current
     ) {
+        self.keyboardLayout = keyboardLayout
         self.poster = poster
         self.compatibility = compatibility
         self.genericForegroundEnabled = genericForegroundEnabled
@@ -337,7 +340,15 @@ final class ForegroundKeyboardExecutor {
                     deadline: deadline,
                     lease: lease,
                     proveBoundField: batchInputStarted,
-                    beforeKeyDown: validateSave,
+                    beforeKeyDown: {
+                        // Reading TIS services pending notifications. Check the mapping
+                        // before the live focus, lease, and secure-input validation.
+                        guard case let .virtualKeyDown(code, _) = down,
+                              self.keyCode(for: action.entry.source) == code else {
+                            throw ActionExecutionError.staleSnapshot
+                        }
+                        try validateSave?()
+                    },
                     captureSheetDismissal: plainDismissalKey ? captureSheetDismissal : nil,
                     captureSheetOpening: foreground ? captureSheetOpening : nil,
                     captureWindowOpening: foreground ? captureWindowOpening : nil
@@ -455,6 +466,12 @@ final class ForegroundKeyboardExecutor {
         }
     }
 
+    private func keyCode(for action: NativeAction) -> CGKeyCode? {
+        guard let key = action.key else { return nil }
+        return KeyboardLayout.shortcut(key, command: action.modifiers.contains("command"),
+                                       shift: action.modifiers.contains("shift"), read: keyboardLayout)
+    }
+
     private func prepare(
         _ entry: PlannedDispatchEntry,
         application: PIDTargetApplication
@@ -472,8 +489,7 @@ final class ForegroundKeyboardExecutor {
             guard let chord = ApprovedKeyChord(action: entry.source),
                   (genericForegroundEnabled || compatibility.allows(application: application, backend: .foregroundKeyboard, action: .text)),
                   (genericForegroundEnabled || compatibility.allows(application: application, keyChord: chord)),
-                  let key = entry.source.key,
-                  let keyCode = foregroundKeyboardKeyCodes[key.lowercased()]
+                  let keyCode = keyCode(for: entry.source)
             else { throw ForegroundKeyboardFailure.compatibilityDisabled }
             let flags = foregroundKeyboardFlags(entry.source.modifiers)
             return PreparedAction(
@@ -929,24 +945,13 @@ private func foregroundKeyboardFlags(_ modifiers: [String]) -> CGEventFlags {
     }
 }
 
-private let foregroundKeyboardKeyCodes: [String: CGKeyCode] = [
-    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
-    "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
-    "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
-    "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
-    "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "delete": 51, "escape": 53,
-    "left": 123, "right": 124, "down": 125, "up": 126,
-]
-
 /// Menu observation uses these names without extending the set of dispatchable keys.
-func menuNameForVirtualKey(_ raw: Int) -> String? {
+func menuNameForVirtualKey(_ raw: Int, command: Bool, read: KeyboardLayout.Reader = KeyboardLayout.current) -> String? {
     guard let code = CGKeyCode(exactly: raw) else { return nil }
-    if let known = foregroundKeyboardKeyCodes.first(where: { $0.value == code && $0.key != "enter" }) {
-        return known.key
-    }
-    return [115:"home", 119:"end", 116:"pageup", 121:"pagedown", 117:"forwarddelete",
+    if let fixed = KeyboardLayout.controls[code] { return fixed }
+    let named = [115:"home", 119:"end", 116:"pageup", 121:"pagedown", 117:"forwarddelete",
             122:"f1", 120:"f2", 99:"f3", 118:"f4", 96:"f5", 97:"f6", 98:"f7", 100:"f8", 101:"f9",
             109:"f10", 103:"f11", 111:"f12", 105:"f13", 107:"f14", 113:"f15", 106:"f16",
             64:"f17", 79:"f18", 80:"f19", 90:"f20"][raw]
+    return named ?? read()?.name(for: code, command: command)
 }

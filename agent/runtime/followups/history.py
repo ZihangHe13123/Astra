@@ -44,8 +44,8 @@ def archive_path(home: Path) -> Path:
     return Path(os.getenv("ASTRA_SESSION_RECALL_DB") or home / "sessions.db").expanduser()
 
 
-def _sessions(db: sqlite3.Connection, home: Path) -> dict[str, str]:
-    """Archive sessions that belong to the person, with the place each one is."""
+def weixin_chat(home: Path) -> str:
+    """The session name of the person's own WeChat chat, or "" while no account is logged in or readable."""
     from agent.channels.base import ChannelMessage
     from agent.channels.router import channel_session_name
     from agent.channels.weixin import WeixinStore
@@ -53,7 +53,12 @@ def _sessions(db: sqlite3.Connection, home: Path) -> dict[str, str]:
     account = WeixinStore(home / "channels" / "weixin").account()
     owner = account.user_id if account else ""
     # Other people can write to the same WeChat account. The name is derived from who is talking.
-    chat = channel_session_name(ChannelMessage("weixin", owner, owner, "", local_tools=True)) if owner else ""
+    return channel_session_name(ChannelMessage("weixin", owner, owner, "", local_tools=True)) if owner else ""
+
+
+def _sessions(db: sqlite3.Connection, home: Path) -> dict[str, str]:
+    """Archive sessions that belong to the person, with the place each one is."""
+    chat = weixin_chat(home)
     found = {}
     for row in db.execute("SELECT id,source_session_key AS name FROM sessions WHERE source_session_key='personal' "
                           "OR source_session_key LIKE 'channel_weixin_private_%'"):

@@ -8,7 +8,10 @@ observable and prevents known tool results from being replayed after restart.
 from __future__ import annotations
 
 from agent.runtime.paths import state_path
+from agent.runtime.process_identity import journal_owner, journal_owner_exited
+from agent.runtime.session_identity import session_key
 from agent.runtime.sqlite_wal import enable_wal
+from agent.runtime.utf8_text import utf8_text
 
 import hashlib
 import json
@@ -40,7 +43,9 @@ def _now() -> str:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    # Escape after serialization. Decoding restores the actual path, while a
+    # literal backslash remains distinct in the durable execution key.
+    return utf8_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
 def _loads(value: str | None, fallback: Any = None) -> Any:
@@ -55,8 +60,9 @@ def _loads(value: str | None, fallback: Any = None) -> Any:
 def tool_outcome(step: dict) -> dict:
     """Small, text-free receipt. A completed RPC can report a failed command."""
     result = step.get("output")
-    # A replay keeps the preceding output until the replacement attempt finishes.
-    result = result if step["finished_at"] and isinstance(result, dict) else {}
+    # Older journals can retain a preceding attempt's output even after
+    # crash recovery has closed the new attempt with an unknown outcome.
+    result = result if step["finished_at"] and step["status"] != "unknown" and isinstance(result, dict) else {}
     receipt = {"attempt": step["attempt"], "status": step["status"], "started_at": step["started_at"],
                "finished_at": step["finished_at"]}
     execution = result.get("execution")
@@ -224,6 +230,10 @@ class TaskStore:
                 if name not in goal_columns:
                     db.execute(f"ALTER TABLE session_goals ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
             columns = {str(row["name"]) for row in db.execute("PRAGMA table_info(task_runs)")}
+            if "session_path_key" not in columns:
+                db.execute("ALTER TABLE task_runs ADD COLUMN session_path_key TEXT NOT NULL DEFAULT ''")
+            if "owner_process" not in columns:
+                db.execute("ALTER TABLE task_runs ADD COLUMN owner_process TEXT NOT NULL DEFAULT ''")
             # Phase 4: task lifecycle columns
             if "block_reason" not in columns:
                 db.execute("ALTER TABLE task_runs ADD COLUMN block_reason TEXT NOT NULL DEFAULT ''")
@@ -241,18 +251,39 @@ class TaskStore:
             db.execute("DROP INDEX IF EXISTS idx_task_runs_case_updated")
             db.execute("CREATE INDEX IF NOT EXISTS idx_task_runs_status_scheduled ON task_runs(status, scheduled_at)")
 
-    def recover_interrupted(self, *, session_id: str | None = None) -> int:
+    def recover_interrupted(self, *, session_id: str | None = None, session_path: str | Path | None = None) -> int:
         """Mark work left in-flight by a previous process as interrupted/unknown."""
         now = _now()
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             runs = db.execute(
-                "SELECT id FROM task_runs WHERE status IN ('pending','running','cancelling')"
+                "SELECT id, owner_process FROM task_runs WHERE status IN ('pending','running','cancelling')"
                 + (" AND session_id=?" if session_id is not None else ""),
                 (session_id,) if session_id is not None else (),
             ).fetchall()
-            run_ids = [row["id"] for row in runs]
+            owners = {row["owner_process"] for row in runs}
+            expired = {owner for owner in owners if journal_owner_exited(owner)}
+            if "" in owners and session_path and session_id:
+                # Only the writer for this session may recover legacy rows
+                # without owner stamps. Keep its lease through the transaction.
+                from agent.ui.session_ownership import claim_session
+                try:
+                    lease = claim_session(session_path)
+                except OSError:
+                    pass
+                else:
+                    if lease.owns(session_path):
+                        expired.add("")
+            run_ids = [row["id"] for row in runs if row["owner_process"] in expired]
             if not run_ids:
                 return 0
+            if session_path and session_id:
+                # Minimal uses a separate session file but shares the work task
+                # namespace. Defer ambiguous rows while that file has a writer.
+                # The write transaction keeps new runs out of this recovery.
+                from agent.ui.session_ownership import session_may_be_in_use
+                if session_may_be_in_use(Path(session_path).parent / "minimal" / f"{session_id}.json"):
+                    return 0
             placeholders = ",".join("?" for _ in run_ids)
             db.execute(
                 f"UPDATE steps SET status='unknown', error=?, finished_at=? "
@@ -274,6 +305,7 @@ class TaskStore:
         input_text: str,
         *,
         session_id: str = "",
+        session_path: str | Path | None = None,
         model: str = "",
         parent_id: str | None = None,
         source: str = "",
@@ -284,12 +316,16 @@ class TaskStore:
             return self._task_dict(existing)
         now = _now()
         run_id = uuid.uuid4().hex[:12]
+        # The journal is written before AgentContext sees the incoming text.
+        # Use the same visible escapes, without changing a path used for I/O.
+        input_text = utf8_text(input_text)
         with self._lock, self._connection() as db:
             db.execute(
                 """INSERT OR IGNORE INTO task_runs
-                   (id, request_id, parent_id, session_id, input_text, model, status, created_at, updated_at, source)
-                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)""",
-                (run_id, request_id, parent_id, session_id, input_text, model, now, now, source),
+                   (id, request_id, parent_id, session_id, input_text, model, status, created_at, updated_at, source, owner_process, session_path_key)
+                   VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)""",
+                (run_id, request_id, parent_id, session_id, input_text, model, now, now, source, journal_owner(),
+                 session_key(session_path)),
             )
             row = db.execute("SELECT * FROM task_runs WHERE request_id=?", (request_id,)).fetchone()
         assert row is not None
@@ -382,10 +418,14 @@ class TaskStore:
                     rerun_failed and step["status"] == "failed"
                 ):
                     now = _now()
+                    # Keep the step identity for deduplication, but order this new
+                    # attempt after its own model response. Recovery must not
+                    # mistake a re-authorized call for one that never started.
                     db.execute(
                         """UPDATE steps SET status='running', attempt=attempt+1,
-                           error='', finished_at=NULL, started_at=?, model_call_id=? WHERE id=?""",
-                        (now, model_call_id, step["id"]),
+                           ordinal=(SELECT COALESCE(MAX(ordinal), 0) + 1 FROM steps WHERE run_id=?),
+                           output_json=NULL, error='', finished_at=NULL, started_at=?, model_call_id=? WHERE id=?""",
+                        (run_id, now, model_call_id, step["id"]),
                     )
                     replay_step_id = str(step["id"])
                     replay_attempt = int(step.get("attempt") or 1) + 1
@@ -470,6 +510,7 @@ class TaskStore:
         error: str = "",
     ) -> None:
         now = _now()
+        error = utf8_text(error)
         with self._lock, self._connection() as db:
             row = db.execute(
                 "SELECT run_id FROM steps WHERE id=?",
@@ -501,6 +542,7 @@ class TaskStore:
 
     def finish_run(self, run_id: str, status: str, error: str = "") -> None:
         now = _now()
+        error = utf8_text(error)
         finished_at = now if status in TERMINAL_TASK_STATUSES else None
         with self._lock, self._connection() as db:
             if status in {"cancelled", "failed", "interrupted"}:
@@ -532,6 +574,7 @@ class TaskStore:
     def prepare_resume(self, run_id: str) -> dict[str, Any]:
         now = _now()
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM task_runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown task: {run_id}")
@@ -539,8 +582,8 @@ class TaskStore:
                 raise ValueError(f"Task {run_id} is {row['status']}; only interrupted/failed/cancelled tasks can resume")
             db.execute(
                 """UPDATE task_runs SET status='running', error='', updated_at=?, finished_at=NULL,
-                   resume_count=resume_count+1 WHERE id=?""",
-                (now, run_id),
+                   resume_count=resume_count+1, owner_process=? WHERE id=?""",
+                (now, journal_owner(), run_id),
             )
         self.append_event(run_id, f"task:resumed:{now}", "task_resumed", {})
         result = self.get_task(run_id)
@@ -580,6 +623,7 @@ class TaskStore:
         now = _now()
         resumable = BLOCKED_TASK_STATUSES | SCHEDULED_TASK_STATUSES
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM task_runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown task: {run_id}")
@@ -589,8 +633,8 @@ class TaskStore:
                 )
             db.execute(
                 "UPDATE task_runs SET status='running', block_reason='', blocked_at=NULL, "
-                "scheduled_at=NULL, updated_at=? WHERE id=?",
-                (now, run_id),
+                "scheduled_at=NULL, updated_at=?, owner_process=? WHERE id=?",
+                (now, journal_owner(), run_id),
             )
         self.append_event(run_id, f"task:unblocked:{now}", "task_unblocked", {})
         result = self.get_task(run_id)
@@ -646,6 +690,7 @@ class TaskStore:
             "verified_at": now,
         }
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status FROM task_runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown task: {run_id}")
@@ -662,8 +707,8 @@ class TaskStore:
             else:
                 db.execute(
                     "UPDATE task_runs SET status='running', verification_json=?, "
-                    "verified_at=NULL, finished_at=NULL, updated_at=? WHERE id=?",
-                    (_json(verification), now, run_id),
+                    "verified_at=NULL, finished_at=NULL, updated_at=?, owner_process=? WHERE id=?",
+                    (_json(verification), now, journal_owner(), run_id),
                 )
         event_type = "task_verified" if passed else "task_verification_failed"
         self.append_event(run_id, f"task:verify:{now}", event_type, verification)
@@ -832,12 +877,24 @@ class TaskStore:
             goal = self._transition_session_goal(session_id, from_status="paused", to_status="cleared", allow_gated=allow_gated)
         return goal
 
-    def begin_goal_checks(self, goal_id: str) -> str:
+    def begin_goal_checks(self, goal_id: str, *, explicit: bool = False) -> str:
         token = uuid.uuid4().hex
         with self._lock, self._connection() as db:
-            changed = db.execute("UPDATE session_goals SET check_token=?,check_receipts_json='[]' "
-                "WHERE id=? AND status='active' AND checks_json!='[]'", (token, goal_id)).rowcount
-        return token if changed else ""
+            # Check and reserve together. An ordinary post-turn hook can be
+            # racing a different backend which just saved a timeout receipt.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT check_receipts_json FROM session_goals "
+                             "WHERE id=? AND status='active' AND checks_json!='[]'", (goal_id,)).fetchone()
+            if row is None:
+                return ""
+            held = any(r.get("timed_out") for r in _loads(row["check_receipts_json"], []))
+            if held and not explicit:
+                return ""
+            # If the explicit recheck is cancelled, keep the old receipt
+            # until a fresh set is saved under the new token.
+            db.execute("UPDATE session_goals SET check_token=?,check_receipts_json=? WHERE id=?",
+                       (token, row["check_receipts_json"] if held else "[]", goal_id))
+        return token
 
     def save_goal_checks(self, goal_id: str, token: str, receipts: list[dict]) -> bool:
         if not token or not receipts or any(r.get("state") not in {"pending", "passed", "failed"}
@@ -881,6 +938,7 @@ class TaskStore:
                 receipts = _loads(row["check_receipts_json"], [])
                 states = {r["state"] for r in receipts}
                 if (not check_token or check_token != row["check_token"] or not states
+                        or any(r.get("timed_out") for r in receipts)
                         or (met and states != {"passed"}) or (not met and "failed" not in states and "pending" in states)):
                     return self._goal_dict(row)
                 entry["checks"] = receipts
@@ -1093,6 +1151,8 @@ class TaskStore:
         result = dict(row)
         # Existing databases may retain the removed Case compatibility column.
         result.pop("case_id", None)
+        result.pop("owner_process", None)
+        result.pop("session_path_key", None)
         result["checkpoint"] = _loads(result.pop("checkpoint_json", None), {})
         result["verification"] = _loads(result.pop("verification_json", None), {})
         return result

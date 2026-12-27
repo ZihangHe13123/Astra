@@ -3603,7 +3603,8 @@ private final class MixedForegroundKeyboardFixture {
                 return .authority(sharedFocusState.value)
             },
             continuingTextFocus: continuation,
-            experimentalUnicodeChunkGraphemes: 1
+            experimentalUnicodeChunkGraphemes: 1,
+            keyboardLayout: { .testUS }
         )
         executor = ForegroundPlanExecutor(
             activity: activity,

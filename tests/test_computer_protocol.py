@@ -1947,3 +1947,32 @@ def test_automatic_dialog_read_cannot_escalate_capture(scope, extra):
     with pytest.raises(ValueError, match="default target-window"):
         ComputerRequest("r1", "get_app_state", {"app_ref": "app", "window_ref": "dialog", "catalog_generation": 1,
                         "scope": scope, "artifact_name": "state.png", "expected_focused_dialog_document_identity_ref": "doc", **extra})
+
+
+@pytest.mark.parametrize("focused", [False, True])
+def test_negotiated_nested_overwrite_survives_presentation_catalog_refresh(focused):
+    options = {"window_catalog_relations": True, "sheet_roles": True, "nested_save_panel_overwrite": True}
+    if focused:
+        options["focused_dialog_relations"] = True
+    catalog = {"ok": True, "result": {"catalog_generation": 7, "apps": []}}
+    backend, frames = _presentation_backend({"ok": True, "result": options}, catalog, catalog)
+
+    async def refresh():
+        await backend.status()
+        assert await backend.apps() == await backend.presentation_apps("bound")
+
+    asyncio.run(refresh())
+    assert frames[1:] == [("apps", options), ("presentation_apps", {"takeover_ref": "bound", **options})]
+
+
+@pytest.mark.parametrize("override", [
+    {"window_catalog_relations": False}, {"sheet_roles": None}, {"nested_save_panel_overwrite": 1},
+    {"nested_save_panel_overwrite": False}, {"extra": True},
+])
+def test_nested_overwrite_requires_the_exact_negotiated_catalog_shape(override):
+    payload = {"takeover_ref": "bound", "window_catalog_relations": True, "sheet_roles": True,
+               "nested_save_panel_overwrite": True, **override}
+    with pytest.raises(ValueError):
+        ComputerRequest("req", "presentation_apps", payload)
+    with pytest.raises(ValueError):
+        ComputerRequest("req", "cancel_presentation", payload)

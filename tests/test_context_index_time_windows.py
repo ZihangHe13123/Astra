@@ -64,3 +64,47 @@ def test_a_named_topic_with_no_match_in_a_long_window_abstains_instead_of_fillin
     weight = candidate("weight", "上周称体重 71.6 公斤", timestamp=last_week)
     matched = SourceResult("available", relevance=(weight,), recency=(run,))
     assert {row.identity for row in select_rows(matched, SourceResult("absent"), named)} == {"weight", "run"}
+
+
+@pytest.mark.parametrize(("phrase", "start", "end"), [
+    ("2024年12月25日", "2024-12-25", "2024-12-26"),
+    ("2024年2月29号", "2024-02-29", "2024-03-01"),
+    ("上上周", "2026-12-07", "2026-12-14"),
+    ("上上个星期日", "2026-12-13", "2026-12-14"),
+    ("上个月25号", "2026-11-25", "2026-11-26"),
+    ("上月1日", "2026-11-01", "2026-11-02"),
+    ("5月3日到5月8日", "2026-05-03", "2026-05-09"),
+    ("5月3日至8号", "2026-05-03", "2026-05-09"),
+    ("5月3日—8日", "2026-05-03", "2026-05-09"),
+    ("5月3日 ~ 5月8号", "2026-05-03", "2026-05-09"),
+    ("上个月25号到28号", "2026-11-25", "2026-11-29"),
+    ("上上月25日到11月2号", "2026-10-25", "2026-11-03"),
+    ("2024年12月25日到2024-12-26", "2024-12-25", "2024-12-27"),
+    ("2024-12-25至2024年12月26日", "2024-12-25", "2024-12-27"),
+    ("2024-12-25到27号", "2024-12-25", "2024-12-28"),
+    ("2024年12月31日到1月2日", "2024-12-31", "2025-01-03"),
+    ("12月30日到1月2日", "2025-12-30", "2026-01-03"),
+    ("2026-12-20", "2026-12-20", "2026-12-21"),
+    ("2026-12-19到2026-12-20", "2026-12-19", "2026-12-21"),
+])
+def test_named_dates_have_complete_local_windows_and_no_leftover_date_terms(phrase, start, end):
+    now = datetime(2026, 12, 26, 15, 30, tzinfo=ZONE)
+    plan = plan_query(f"{phrase}我们聊了什么", now)
+    assert (plan.time_start, plan.time_end) == (_day(start), _day(end))
+    assert plan.window_only and plan.intent == "temporal"
+    assert not plan.allows(_day(start) - 0.001) and plan.allows(_day(start))
+    assert plan.allows(_day(end) - 0.001) and not plan.allows(_day(end))
+    dated = plan_query(f"查看{phrase}的会议记录", now)
+    assert dated.dated_topic and "会议记录" in dated.query and phrase not in dated.query
+    assert dated.allows(_day(start) - 1)
+
+
+@pytest.mark.parametrize("text", [
+    "2023年2月29日", "2024年13月1日", "上个月31号", "5月3日到5月32日", "5月8日至3号",
+    "5月8日—5月3日", "上个月25号到31号", "2023年2月29日到2023-03-01", "2024-12-26到2024年12月25日",
+    "batch2026-10-12b", "2026-12-201", "12024年12月25日", "9999-12-31",
+])
+def test_invalid_dates_do_not_silently_filter_to_another_day_or_month(text):
+    plan = plan_query(text, FRIDAY)
+    assert not plan.time_start and not plan.time_end
+    assert text in plan.query

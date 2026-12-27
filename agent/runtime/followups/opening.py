@@ -6,9 +6,9 @@ import asyncio
 import copy
 import json
 import logging
-from dataclasses import replace
 
 from agent.runtime.llm import LLMClient
+from agent.runtime.runtime_context_projection import RecentChatProjection
 from agent.runtime.token_estimator import estimate_messages_tokens
 from agent.runtime.usage import budget_exceeded, usage_context
 
@@ -51,6 +51,8 @@ def _request(context, material, memories):
     view.memory_projection = copy.copy(context.memory_projection)
     view.runtime_projection = copy.copy(context.runtime_projection)
     view.plan_projection = copy.copy(context.plan_projection)
+    # The owner's other conversation has no part in introducing a background result.
+    view.recent_projection = RecentChatProjection()
     request = view.get_prompt()
     reference = {"调研成果": material}
     if memories:
@@ -90,7 +92,8 @@ async def prepare(store, run_id, now, idle):
         if guard():
             return None
         # The foreground model normally has just one request slot. Leave it free for the user.
-        client = LLMClient(replace(config, max_retries=0, send_guard=guard), provider_registry=agent.llm.provider_registry)
+        client = LLMClient(config.for_new_provider(max_retries=0, send_guard=guard),
+                           provider_registry=agent.llm.provider_registry)
         try:
             with usage_context(source="job", session=f"assistance:{item['job_id']}"):
                 reply = await client.chat_limited(request, max_tokens=512, reasoning_effort="low",

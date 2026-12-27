@@ -12,6 +12,10 @@
       "types": "./dist/node/appshot/index.d.ts",
       "node": "./dist/node/appshot/index.js"
     },
+    "./node/backend-lines": {
+      "types": "./dist/node/backend-lines.d.ts",
+      "node": "./dist/node/backend-lines.js"
+    },
     "./node/*": null,
     "./*": {
       "types": "./dist/*.d.ts",

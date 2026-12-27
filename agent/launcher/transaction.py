@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from .common import LauncherError, git, read_json, write_json
 from .installation import Installation
-from .local_changes import LocalChanges
+from .local_changes import LocalChanges, require_clear_rollback
 
 GENERATED = (".venv", "ui-tui/node_modules", "ui-tui/dist", "ui-core/node_modules", "ui-core/dist",
              "ui-gui/node_modules", "ui-gui/dist")
@@ -149,8 +150,17 @@ class Transaction:
                 if restore_local and self.local:
                     self.local.prepare_recovery()
                 if head == target:
-                    # --keep refuses to overwrite local edits created after the update began.
-                    git(self.install.root, "reset", "--keep", before)
+                    branch = git(self.install.root, "branch", "--show-current")
+                    require_clear_rollback(self.install.root, target, before)
+                    if (git(self.install.root, "rev-parse", "HEAD") != target
+                            or git(self.install.root, "branch", "--show-current") != branch):
+                        raise LauncherError("HEAD changed during recovery. Recovery paused to preserve your work.")
+                    # A new ignored file or staged edit can still arrive after
+                    # the check. Let Git refuse collisions and carry unrelated
+                    # index entries through the checkout, keeping the same branch.
+                    destination = ("--no-track", "-B", branch) if branch else ("--detach",)
+                    git(self.install.root, "-c", f"core.hooksPath={os.devnull}", "checkout",
+                        "--no-overwrite-ignore", *destination, before, "--")
             for name, details in self.state["generated"].items():
                 original, backup = self.install.root / name, self.directory / name
                 if backup.exists():

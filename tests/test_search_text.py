@@ -29,6 +29,48 @@ def test_search_text_basic(tmp_path):
     assert "a.py:1: def hello()" in r["output"]
 
 
+@pytest.mark.parametrize("separator", ["\f", "\u2028", "\u2029", "\r", "\x0b"])
+def test_search_text_uses_the_same_line_numbers_as_read_file(tmp_path, separator):
+    content = f"first\r\nprefix{separator}needle\r\nend\n"
+    (tmp_path / "sample.txt").write_bytes(content.encode())
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    result = run(registry.execute("search_text", {"pattern": "needle$"}))
+    assert not result["error"]
+    hit = result["output"].split("\n")[1]
+    assert hit == f"sample.txt:2: prefix{separator}needle"
+    page = run(registry.execute("read_file", {"path": "sample.txt", "offset": 1, "limit": 1}))
+    assert not page["error"] and page["output"].partition("\n")[2] == f"prefix{separator}needle\r\n"
+
+
+@pytest.mark.parametrize("encoding", ["gbk", "gb18030", "utf-8-sig", "utf-8"])
+def test_search_text_matches_chinese_without_splitting_terminal_newlines(tmp_path, encoding):
+    data = "编译成功\r\n\n编译失败\r\n".encode(encoding)
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(data)
+    (tmp_path / "binary.dat").write_bytes(b"\x00" + data)
+    (tmp_path / "empty").write_bytes(b"")
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    result = run(registry.execute("search_text", {"pattern": "^编译(成功|失败)$|^$"}))
+    assert not result["error"]
+    assert result["output"].split("\n")[1:] == [
+        "sample.txt:1: 编译成功", "sample.txt:2: ", "sample.txt:3: 编译失败",
+    ]
+    assert sample.read_bytes() == data
+
+
+def test_search_text_supports_gb18030_extensions_and_malformed_byte_boundaries(tmp_path):
+    (tmp_path / "extension.txt").write_bytes("𠀀号目标".encode("gb18030"))
+    (tmp_path / "partial.txt").write_bytes(b"\xff preserved\n")
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path))
+    result = run(registry.execute("search_text", {"pattern": "𠀀号目标|preserved"}))
+    assert not result["error"]
+    assert "extension.txt:1: 𠀀号目标" in result["output"]
+    assert "partial.txt:1: " in result["output"] and "preserved" in result["output"]
+
+
 def test_search_text_glob_filter(tmp_path):
     """glob restricts matched files."""
     (tmp_path / "a.py").write_text("hello\n", encoding="utf-8")

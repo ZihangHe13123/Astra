@@ -7,7 +7,6 @@ import subprocess
 import os
 import posixpath
 import re
-import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,7 +19,7 @@ from .protected_files import protected_kind
 from .shell_hardline import HardlineDenied, HardlineIncomplete, HostPaths
 from .shell_parse import charge
 from .shell_scripts import ScriptWorkspace
-from .tools.consequence import command_category
+from .tools.consequence import invocation_category
 from .unicode_guard import guarded_excerpt
 
 
@@ -366,7 +365,7 @@ class MountedPaths(HostPaths):
             for a in [*inv.assignments, *(args if name == "export" else ())]
         ):
             self.git_override = True
-        category = command_category([shlex.join([name, *args])])
+        category = invocation_category(inv)
         if category in {"send", "publish", "pay"}:
             self.network_action = category
         if name in {"curl", "wget"} and any(
@@ -428,6 +427,8 @@ class MountedPaths(HostPaths):
         repo = next(
             (p for p in (host, *host.parents) if p.is_relative_to(self.workspace) and (p / ".git").exists()), host
         )
+        if self.checks.get("readonly_git") and repo == self.workspace and action == "reset":
+            raise HardlineDenied("Docker mounts the project's .git read-only. git reset --hard needs a writable index.")
         self.checks["git_roots"][str(guest)] = str(self.root / repo.relative_to(self.workspace).as_posix())
         if not isinstance(self, NativePaths) and ((repo / ".git").is_file() or (repo / ".git").is_symlink()):
             raise HardlineIncomplete("Cannot bind Git metadata outside the mounted repository")

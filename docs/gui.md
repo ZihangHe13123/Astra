@@ -77,8 +77,9 @@ is `~/Library/Application Support/Astra-workspaces/personal` on macOS and
 `%LOCALAPPDATA%\Astra-workspaces\personal` on Windows. Its
 model is switched like any conversation's. It reads as a chat: your messages and Astra's in
 bubbles, a time heading after each pause, the tool calls of a step folded into one line that
-opens on a click, and job results as cards naming the job. It cannot be closed or deleted;
-`/new` in it starts afresh. WeChat keeps its own conversations. The design is in
+opens on a click, and job results as cards naming the job. Lyra keeps its fixed
+conversation for deliveries and declines `/reset`. Start a new project conversation
+for a fresh history. WeChat keeps its own conversations. The design is in
 `specs/personal-thread.md`.
 
 Choose **今日** next to Lyra to see requests, problems, work in progress and results.
@@ -87,13 +88,52 @@ Work items awaiting a comment appear separately. The host's time zone sets the d
 Unfinished work and pending reviews carry over. **昨天** and **更早** show past records.
 Opening Today leaves your draft and unread results alone and makes no model request.
 
+On desktop and a paired phone, long messages between sessions start folded. The heading shows who
+sent or received the message, its status and a short preview. Expand it to read in place. Short messages stay visible.
+For a live report to Lyra, expand it and select **查看这版交付**. When a live notice exceeds 4,000 characters,
+**已截断** indicates a preview and **查看完整交付** opens the original delivery, even after rework.
+Reopened conversations show the saved text. Use Today or **事项** to browse delivery versions.
+
 Select **查看交付** in Today or **事项** to read the worker's report separately from Lyra's
 review. **待 Lyra 核对** means a result has arrived and awaits review. Check the stated
 evidence for any file or test claims. For scheduled results, **回到原文** finds the message
 in the thread. When the message is unavailable, a summary can still be shown. **查看过程**
 opens a saved run on the computer.
 Work handed out before you regenerated a reply or chose another version stays listed. While
-it is open it says **在另一个回复版本里**: Lyra can go on with it only in that version.
+it is open it says **在另一个回复版本里**. Lyra can go on with it only in that version.
+
+Each returned report gets its own version. Select **第 1 版** to revisit its instructions,
+report and reason for return. An open report stays on that version until you choose another.
+**已有新版** opens the latest delivery. Extra instructions can lead to several runs for a single
+delivery. Open **执行记录** above the report for each run's known time, cost and denied operations.
+For Antigravity, Codex and Claude Code, the collapsed row shows current work, returned calls and the time since the last
+tool event. Expand it to see the latest 20 steps for this version. A return can include a failure.
+During a run, keep the detail open if a refresh fails. The desktop and paired phone retain the last update
+and unsent instructions while retrying. They clear the detail if the task is unavailable or the personal conversation changes.
+Codex reports command exit codes where available. Command arguments and output stay out of the timeline.
+Claude Code groups direct child operations by a local number. **已发起** only confirms the launch request.
+When a background agent returns more than once, only the final report is handed back.
+A refused request needs no response. Older records without call IDs still show the run details.
+A paired phone omits the workspace and shows refusals without command arguments.
+
+For new work in the original Lyra reply version, confirm **请 Lyra 复核** to request a review.
+This can start a billable model turn. If the turn ends without a decision, confirm
+**再次请 Lyra 复核** to ask again. Interrupted reviews do not restart automatically.
+Check the recipient and text before confirming **补充要求**.
+For a report awaiting review, **退回并补充要求** returns it for further work on the same task.
+If the worker stopped, let Lyra receive the reason before sending more instructions.
+When several replies arrive together, Lyra sees each correction once, in order. If you answered a question
+first, later progress updates do not ask her to answer it again. A new question can still be answered.
+Sending a correction alone does not confirm that the worker has read it or resumed work.
+You can continue in a reopened project conversation. After a folder rename, refresh before acting. Previous reports
+keep the workspace recorded at delivery.
+If the outcome is unclear, refresh first. Stale decisions are refused. Earlier tasks retain
+their reports without invented review records. Acceptance grants no permission to merge,
+push or publish. Before upgrading, let active work finish and quit old desktop, terminal and
+background processes using this mailbox. Before downgrading, use the newer app to resolve
+its tasks and read all pending mail, then quit every process sharing the mailbox. An older
+project session may fail to join with unfinished work. One unread versioned report can
+also block older messages in the same batch. Reopen the newer app to clear the backlog.
 
 Work in a project goes to a conversation there. Ask the thread ("in astra-master, find out
 why this test fails") and it opens a conversation in that project (a folder path, or a
@@ -130,6 +170,9 @@ where it stands, what waits for you, what came of it, and each conversation work
 a button to open it. A result nobody checked yet is marked so. The thread keeps the list; to
 add or change something, say it in the conversation. Work done elsewhere, in another program
 or by a person, can be kept there too, but Astra only knows about it what you tell it.
+What has ended is folded at the bottom, newest first, with the day it ended and what came of
+it. The list starts with the last 10; **加载更早的** goes further back. Asked about something
+older, the thread can look there too.
 
 A personal thread from before an update keeps the tools it started with. Send
 `/guidance refresh --now` in it once, while it is idle, to give it the new ones, such as work
@@ -143,6 +186,7 @@ items and checking results. Its messages stay.
   only for configuration remains a draft. Once a conversation starts, it has its
   own backend. Switching conversations keeps background work running; the dot
   in the sidebar shows activity or pending input.
+- Once a Work reply finishes, `/reset` saves the old conversation and opens a fresh one.
 - Historical conversations first open read-only. **继续此会话** opens a writer.
   If another TUI/GUI process owns the conversation, the backend refuses a second
   writer; close that writer before continuing. Opening model, permission or persona settings
@@ -161,13 +205,13 @@ items and checking results. Its messages stay.
   context (including the agent's current plan). Missing/expired snapshots and unconfirmed
   changes are labelled separately. Large text previews are bounded; use **系统打开** for
   the complete file.
-- **子代理** in that panel holds every subagent of the conversation by name, each on its
-  latest run (status, time, the tool it is calling, its result and full record) with earlier
-  runs folded; those of one group, which may write to each other, are shown together, and an
-  ended one is marked 已结束. Agent Teams of earlier conversations and runs without a name
-  follow. While any is at work the conversation shows a summary that opens this page (one row
-  in the conversation with Lyra) and goes once they finish; a dot on the tab means one is
-  still going.
+- **子代理** shows the Astra subagents of this conversation, their assignments, status, elapsed time,
+  turn counts and current tools. Select **查看结果** to read each returned report. Long reports can be
+  truncated here. The panel excludes turn-by-turn transcripts, tool arguments and raw output.
+  Group members appear together with earlier assignments folded, followed by legacy Agent Teams and
+  unnamed runs. The in-chat shortcut disappears when work finishes. Results remain under **执行详情**.
+- Tasks Lyra gives Antigravity, Codex or Claude Code appear in Today and **事项**. Open a delivery for the instructions,
+  report and run details. The outside agent's internal chat and its own delegations are absent from **子代理**.
 - **命令与功能** exposes all current TUI command roots with optional parameters.
   `/tool N` and `/gallery N` locate a recorded result. Commands such as `/memory`,
   `/skills`, `/tasks` and `/diagnostics` currently use compatibility forms and the

@@ -11,7 +11,11 @@ _BLOCK_PREFIX = re.compile(r"\s*(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)+")
 _RULE = re.compile(r"\s*(?:[-*_]\s*){3,}")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
-_URL = re.compile(r"(?:https?|file)://\S+")
+# A full-width sentence boundary always ends the URL. This also lets two
+# adjacent links be removed independently, keeping the words between them.
+_URL_STOPS = _CJK_HARD + _CJK_SOFT + "“”‘’（）《》【】"
+_URL = re.compile(rf"(?:https?|file)://[^\s{_URL_STOPS}]+", re.I)
+_URL_SUFFIX = re.compile(r"(?<=[a-zA-Z0-9_~/-])[㐀-鿿]")
 _CODE = re.compile(r"`([^`]*)`")
 _UNSAYABLE_CODE = re.compile(r"[/\\=(){}\[\]<>|$#]|[0-9a-f]{7,}|\w+\.\w{1,4}\b")
 _TAG = re.compile(r"</?[A-Za-z][^>]*>")
@@ -22,11 +26,28 @@ _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿️‍⃣]")
 _LEADING = re.compile(r"^[\s，。、；：！？,.;:!?…—\-~～]+")
 
 
+def _after_url(match: re.Match[str]) -> str:
+    scheme, _, address = match[0].partition("://")
+    if scheme.lower() == "file":
+        return ""
+    # Only a suffix on the last component is a candidate. Times and
+    # percentages in running text do not open another URL component.
+    end = len(address.rstrip(_ASCII_HARD + _ASCII_SOFT))
+    start = max(address.rfind(mark, 0, end) for mark in "/?#=&@") + 1
+    suffix = _URL_SUFFIX.search(address, start)
+    if not suffix:
+        return ""
+    # Do not read the last segment of a multi-part Chinese path aloud.
+    if start and suffix.start() == start and re.search(r"[㐀-鿿]", address[:start]):
+        return ""
+    return address[suffix.start():]
+
+
 def speakable(text: str) -> str:
     """Strip what a reader sees but a listener should not hear."""
     text = _IMAGE.sub("", text)
     text = _LINK.sub(r"\1", text)
-    text = _URL.sub("", text)
+    text = _URL.sub(_after_url, text)
     text = _CODE.sub(lambda match: "" if len(match[1]) > 24 or _UNSAYABLE_CODE.search(match[1]) else match[1], text)
     text = _TAG.sub("", text).replace("`", "")
     text = _EMPHASIS.sub("", text)

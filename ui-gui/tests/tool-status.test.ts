@@ -28,3 +28,13 @@ test('a response path operation protects the session until a receipt settles it'
  state=projectEvent(state,{type:'response_operation_result',request_id:'select'});
  assert.equal(hasOngoingWork(state),false);
 });
+
+test("an unconfirmed write is not described as successful or still running", () => {
+  let s = projectEvent(initialSession("a"), { type: "gui_ready" });
+  s = projectEvent(s, { type: "task_started", task: { id: "turn", status: "running" } });
+  s = projectEvent(s, { type: "tool_calls", calls: [{ id: "c", name: "write_file" }] });
+  s = projectEvent(s, { type: "task_status", task: { id: "turn", status: "completed" } });
+  assert.equal(toolStatus(s.tools[0]), "unconfirmed");
+  assert.match(toolEmptyOutput(s.tools[0]), /结果待核实/);
+  assert.equal(hasOngoingWork(s), false);
+});

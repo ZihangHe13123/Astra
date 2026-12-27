@@ -2,6 +2,7 @@ import json
 import re
 
 import httpx
+import pytest
 
 from agent.runtime.wiki.common import local_day
 from wiki_p2_support import call, msg, page, update, wiki_home as wiki_home
@@ -284,3 +285,100 @@ def test_tool_citation_excerpt_and_archive_index_have_different_targets(wiki_hom
     assert trace["ref"] == "tool:desktop:notes" and trace["excerpt"] == ("observed text " * 50)[:200]
     assert citations(h) == {(record.record_id, 1)}
     assert all(ref["date"] in h.command("show", "p1") for ref in (archived, trace))
+
+
+def _keep_source(cid, version):
+    change = update("p2", version, cid, f"Later finding v{version + 1}")
+    change["current"].append({"text": "Shared evidence", "cites": ["c1"]})
+    return change
+
+
+@pytest.mark.parametrize("operation", ["undo", "forget"])
+def test_surviving_page_keeps_its_old_citation_for_updates_only(wiki_home, operation):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Removed topic"), page(cid, "Kept topic")])
+    h.run()
+    storage = h.writer.storage
+    if operation == "undo":
+        h.session("second")
+        on_merge(h, lambda cid: [_keep_source(cid, 1)])
+        h.run(manual=True)
+        assert storage.undo(1, h.now) == ["p2"]  # Only the later version survives.
+    else:
+        h.command("forget", "p1")
+    before = active(h)
+    assert set(before) == {"p2"}
+    version = before["p2"].metadata["page"]["version"]
+    h.session("third")
+
+    def revise(request, packet):
+        text = packet["messages"][-1]["content"]
+        if text.startswith("Session:"):
+            return h.answer(request, packet)
+        cid = re.search(r"(?m)^(c\d+) \|", text)[1]
+        change = (_keep_source(cid, version) if f"p2 version {version}:" in text
+                  else page(cid, "Kept topic"))
+        return {"operations": [change]}
+
+    h.handler = revise
+    h.run(manual=True)
+    after = active(h)
+    assert set(after) == {"p2"}
+    kept = after["p2"]
+    assert kept.supersedes_id == before["p2"].record_id
+    assert kept.metadata["page"]["version"] == version + 1
+    assert citations(h) == {(kept.record_id, 1), (kept.record_id, 3 if operation == "forget" else 5)}
+    original = h.rows("SELECT * FROM wiki_digests WHERE id=1")
+    snapshot = h.new_writer().storage.snapshot(original)
+    assert snapshot.heads == after and "c1" in snapshot.wiki.claims
+    assert not snapshot.new
+    assert storage.undo(kept.metadata["pass_id"], h.now) == []
+    assert storage.snapshot([]).heads == before
+
+
+@pytest.mark.parametrize("source", ["archive:1", "turn-archive:1"])
+def test_forgotten_memory_source_cannot_be_kept_as_page_evidence(wiki_home, source):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Removed topic"), page(cid, "Kept topic")])
+    h.run()
+    h.command("forget", "p1")
+    memory = h.memory.add_record(kind="observation", content="Original evidence", source_message_id=source)
+    assert h.memory.forget_record(memory.record_id)
+    assert not h.writer.storage.snapshot([]).heads
+    h.session("second")
+    on_merge(h, lambda cid: [page(cid, "Kept topic")])
+    h.run(manual=True)
+    assert set(active(h)) == {"p2"}
+    assert h.writer.storage.history(1)[0]["operations"][0]["cause"] == "duplicate_title"
+
+
+def test_same_title_is_allowed_in_distinct_project_scopes(wiki_home):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Shared title"), page(cid, "Shared title", project="project")])
+    h.run()
+    assert {record.metadata["scope"] for record in active(h).values()} == {"global", "project"}
+
+
+def test_forgetting_one_page_does_not_make_its_old_claim_available_to_new_pages(wiki_home):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Removed topic"), page(cid, "Kept topic")])
+    h.run()
+    h.command("forget", "p1")
+    before = active(h)
+    h.session("later")
+    on_merge(h, lambda cid: [
+        page(cid, "Kept topic"), page("c1", "Copied evidence"), page(cid, "Kept topic", project="project"),
+    ])
+    h.run(manual=True)
+    same, copied, independent = h.writer.storage.history(1)[0]["operations"]
+    assert same["cause"] == "duplicate_title" and copied["skipped"] == "invalid_cite"
+    assert {r.record_id for r in active(h).values()} == {before["p2"].record_id, independent["after"]}
+    assert active(h)[independent["page"]].metadata["workspace_key"] == "/synthetic/project"

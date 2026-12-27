@@ -638,3 +638,25 @@ def test_no_project_plan_without_real_owner_or_with_running_task(home, archive):
     script = Script(try_omitting_the_task)
     assert run_plan(home, script, now=now)["assistance"] == "invalid_project"
     assert not home.jobs.jobs()
+
+
+@pytest.mark.parametrize("overnight", [False, True])
+def test_promoted_suggestion_ages_from_promotion_not_original_run(home, provider, overnight):
+    from agent.runtime.jobs.calendar import set_quiet_hours
+
+    identity = make_offer(home, provider)
+    now = time.time()
+    if overnight:
+        local = datetime.fromtimestamp(now, local_zone())
+        set_quiet_hours(home.jobs.home, {"start": local.strftime("%H:%M"),
+                                       "end": (local + timedelta(hours=13)).strftime("%H:%M")})
+    with home.jobs.transaction() as db:
+        db.execute("UPDATE runs SET created_at=?,finished_at=? WHERE id=?", (now - DAY, now - DAY + 1, identity))
+    msg = home.record_message("personal", "校招今天就要截止了", at=now + 1)
+    script = Script({"help": dict(action="promote", goal="安排校招投递", step="确定投递顺序并草拟问题",
+                                  evidence=[1, msg])})
+    assert run_plan(home, script, now=now + 2)["assistance"] == "promoted"
+    delivery = now + 3 + (13 * 3600 if overnight else 0)
+    messages, desktop = deliver(home, delivery)
+    assert [message["run_id"] for message in messages] == [identity]
+    assert len(desktop) == 1 and deliver(home, delivery + 1) == ([], [])

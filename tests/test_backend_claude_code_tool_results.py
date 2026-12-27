@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from agent.runtime.session_store import SessionStore
-from test_backend_claude_code_compaction import MODELS, RECORDING_CLAUDE, SUMMARY, TURN_SUMMARY
+from test_backend_claude_code_compaction import MODELS, RECORDING_CLAUDE, SUMMARY
 from test_backend_served_model import send
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 
@@ -35,7 +35,7 @@ class Conversation:
         self.work.mkdir()
         self.log = tmp_path / "requests.jsonl"
         self.cli = tmp_path / "claude"
-        self.cli.write_text(RECORDING_CLAUDE % (str(self.log), SUMMARY, TURN_SUMMARY, str(self.work)), encoding="utf-8")
+        self.cli.write_text(RECORDING_CLAUDE % (str(self.log), SUMMARY, str(self.work)), encoding="utf-8")
         self.cli.chmod(self.cli.stat().st_mode | stat.S_IXUSR)
         self.models = tmp_path / "claude-models.yaml"
         self.models.write_text(MODELS, encoding="utf-8")

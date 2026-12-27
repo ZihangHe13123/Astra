@@ -2815,3 +2815,193 @@ def test_late_cutoff_uses_poll_arrival_only_without_creation_time(stamp):
         assert late == (["before"] if stamp is None else []) and "after" not in channel._seen
 
     asyncio.run(scenario())
+
+
+def test_qq_port_in_use_keeps_wechat_online_and_retry_does_not_restart_it(ilink, tmp_path, caplog):
+    import logging
+    import socket
+
+    from agent.channels.config import ChannelsConfig, OneBotConfig
+    from agent.channels.manager import ChannelManager
+    from agent.channels.onebot import OneBotAdapter
+    from agent.cli.backend import _start_channel_manager
+    from agent.cli.weixin_commands import WeixinCommands
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+
+        async def handler(message, _reply):
+            return "received " + message.text
+
+        wx = adapter(ilink, store, handler)
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            qq = OneBotAdapter(OneBotConfig(port=occupied.getsockname()[1], allow_users=("123",)), handler)
+            manager = ChannelManager(ChannelsConfig(), handler, adapters=[qq, wx])
+            commands = WeixinCommands(lambda: manager, lambda _: None)
+            try:
+                with caplog.at_level(logging.WARNING, logger="agent.channels.manager"):
+                    await _start_channel_manager(manager)
+                assert wx._task is not None
+                await until(lambda: wx.running, "WeChat independently online")
+                assert manager.statuses() == [
+                    {"name": "qq", "running": False, "error": "port_in_use"},
+                    {"name": "weixin", "running": True},
+                ]
+                assert "port already in use" in caplog.text and "name=qq" in caplog.text
+                status = commands.status_event()
+                assert status["state"] == "online" and not status.get("error")
+                ilink.inbound.put(ilink.text_message("hello"))
+                await until(lambda: ilink.replies_to(OWNER) == ["received hello"], "the live receiver answers")
+                previous = wx._task
+                occupied.close()
+                await manager.start()
+                assert manager.statuses() == [
+                    {"name": "qq", "running": True}, {"name": "weixin", "running": True},
+                ]
+                assert wx._task is previous
+            finally:
+                await manager.stop()
+            assert not qq.running and wx._task is None
+
+    asyncio.run(scenario())
+
+
+def test_wechat_start_failure_reports_only_its_reason_and_keeps_qq(ilink, tmp_path, monkeypatch, caplog):
+    from agent.channels.config import ChannelsConfig, OneBotConfig
+    from agent.channels.manager import ChannelManager
+    from agent.channels.onebot import OneBotAdapter
+    from agent.cli.backend import _start_channel_manager
+    from agent.cli.weixin_commands import WeixinCommands
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+
+        async def handler(message, _reply):
+            return "ok"
+
+        qq = OneBotAdapter(OneBotConfig(port=0, allow_users=("123",)), handler)
+        wx = adapter(ilink, store, handler)
+        start = wx.start
+
+        async def fail():
+            await start()
+            raise RuntimeError("secret-fixture")
+
+        monkeypatch.setattr(wx, "start", fail)
+        manager = ChannelManager(ChannelsConfig(), handler, adapters=[qq, wx])
+        events = []
+        commands = WeixinCommands(lambda: manager, events.append)
+        try:
+            await _start_channel_manager(manager)
+            assert qq.running and wx._task is None
+            assert manager.statuses()[1] == {"name": "weixin", "running": False, "error": "RuntimeError"}
+            commands.send_status()
+            assert events[-1]["state"] == "stopped" and "RuntimeError" in events[-1]["error"]
+            assert "secret-fixture" not in caplog.text + str(events) + str(manager.statuses())
+            listener = qq._server
+            monkeypatch.setattr(wx, "start", start)
+            await manager.start()
+            await until(lambda: wx.running, "WeChat available after retry")
+            commands.tick()
+            assert events[-1]["state"] == "online" and not events[-1].get("error")
+            assert qq._server is listener
+        finally:
+            await manager.stop()
+        assert not qq.running and wx._task is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("intro", "ending"), [
+    ('她说：“先把代码保存好。”', "下一步再打开文件。"),
+    ('She said, “Save the code first.” ', "Then open the file."),
+])
+def test_wechat_quoted_sentences_paths_and_url_queries_are_intact(intro, ending):
+    path = "~/src/package/__init__.py"
+    url = "https://example.test/docs?name=__code__&file=~/a;b!c"
+    text = intro + ending + " " + url + " " + path
+    parts = chat_bubbles(text, 1800, long_paragraph=1, sentences_up_to=5)
+    assert parts[0] == intro.rstrip()
+    assert all(any(literal in part for part in parts) for literal in (url, path))
+    assert all(not part.startswith(("”", "’", '"')) for part in parts)
+
+
+@pytest.mark.parametrize("fence", ["```python", "~~~python"])
+def test_wechat_fenced_code_keeps_indentation_and_blank_lines_through_delivery(ilink, tmp_path, fence):
+    code = '    def __init__(self):\n        self.path = "__init__.py"\n\n        # **keep**\n        return 1'
+    answer = f"## 例子\n{fence}\n{code}\n{fence[:3]}\n__完成__。"
+    assert chat_bubbles(answer, 1800) == ["例子", code, "完成。"]
+    assert WeixinAdapter._reply_pieces(answer, WeixinConfig(enabled=True), bubbles=False) == [
+        "例子\n" + code + "\n完成。"]
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+
+        async def handler(message, reply):
+            return answer
+
+        channel = adapter(ilink, store, handler)
+        await channel.start()
+        try:
+            ilink.inbound.put(ilink.text_message("给我一个例子"))
+            await until(lambda: ("typing", 2) in ilink.timeline, "typing stopped")
+        finally:
+            await channel.stop()
+        assert ilink.replies_to(OWNER) == ["例子", code, "完成。"]
+
+    asyncio.run(scenario())
+
+
+def test_wechat_preserves_underscores_and_indentation_even_when_capped():
+    from agent.channels.weixin import plain_text
+
+    assert plain_text("__bold__ and __init__.py, `__name__`, **done**") == "bold and __init__.py, `__name__`, done"
+    lines = [f"    print({i})" for i in range(6)]
+    text = "```\n" + "\n".join(lines) + "\n```"
+    pieces = chat_bubbles(text, 30)
+    assert "\n".join(pieces) == "\n".join(lines)
+    assert all(len(piece) <= 30 for piece in pieces)
+
+
+@pytest.mark.parametrize("phrase", [
+    "src/**/a.py 和 src/**/b.py", "src/**/apps/**/*.ts", "src/** 和 docs/**", "**/a.py 或 **/b.py",
+    r"C:\demo\**\a.py 和 C:\demo\**\b.py",
+    "https://example.test/x?raw=__keep__。", "~/docs/report.md。",
+])
+def test_wechat_preserves_path_patterns_beside_real_emphasis(phrase):
+    from agent.channels.weixin import plain_text
+
+    source = f"**请看** {phrase}请**跟进**并检查 __结果__。"
+    assert plain_text(source) == f"请看 {phrase}请跟进并检查 结果。"
+
+
+def test_wechat_distinguishes_bold_paths_from_globstars():
+    from agent.channels.weixin import plain_text
+
+    for path in ("/usr/local/bin", "/tmp/测试 目录", "/tmp/users/*.png"):
+        assert plain_text(f"**{path}** 这里") == f"{path} 这里"
+
+
+@pytest.mark.parametrize("token", [
+    "https://example.test/document?x=1&y=2", "~/some/project/agent/__init__.py",
+    "/tmp/报告/final/summary.md", r"C:\workspace\project\data\report.md",
+])
+def test_wechat_does_not_break_a_fitting_link_or_path_at_the_transport_limit(token):
+    from agent.channels.weixin import split_reply
+
+    limit = len(token) + 3
+    text = "这份结果放在 " + token + " 请查收"
+    for parts in [split_reply(text, limit), chat_bubbles(text, limit)]:
+        assert all(0 < len(p) <= limit for p in parts)
+        assert "".join(parts) == text
+        assert any(token in p for p in parts)
+    parts = split_reply("这份结果放在：" + token + "。请查收", limit)
+    assert any(token in p for p in parts)
+    oversized = "https://example.test/" + "x" * (limit * 3)
+    parts = split_reply(oversized, limit)
+    assert "".join(parts) == oversized and all(0 < len(p) <= limit for p in parts)

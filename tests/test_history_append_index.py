@@ -303,6 +303,30 @@ def test_even_receipted_irregular_index_uses_full_replay(session, rebuilds, monk
     oracle(store, page, tmp_path, monkeypatch)
 
 
+def test_previous_image_labels_are_rebuilt_even_if_the_files_have_not_changed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_GUI_HISTORY_CACHE", str(tmp_path / "cache"))
+    store = SessionStore(tmp_path / "report.json")
+    source = "https://example.invalid/photos/chart.png?key=old-url-parameter"
+    store.save({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Keep the chart"},
+        {"type": "image_url", "image_url": {"url": source}},
+    ]}]})
+    original = receipts.sources(store)
+    old = index._cache_path(store, version=6)
+    with monkeypatch.context() as patch:
+        patch.setattr(index, "_cache_path", lambda _: old)
+        patch.setattr(index, "message_display_text", lambda _: "Keep the chart\n[Image: chart.png?key=old-url-parameter]")
+        assert "old-url-parameter" in index.history_page(store)["messages"][0]["content"]
+
+    for _ in range(2):
+        page = index.history_page(store)
+        assert page["messages"][0]["content"] == "Keep the chart\n[Image: chart.png]"
+    assert receipts.sources(store) == original
+    current = index._cache_path(store)
+    index.discard_history_index(store)
+    assert not old.exists() and not current.exists()
+
+
 def test_version_upgrade_and_rename_dispose_only_old_name(session, tmp_path, monkeypatch):
     ctx, store = session, session._session_store
     v3 = index._cache_path(store, version=3)
@@ -576,3 +600,24 @@ def test_journal_removed_between_stat_and_open_replays_surviving_snapshot(sessio
     monkeypatch.setattr(index.io, "FileIO", remove_before_open)
     page = queries.history("sample")
     assert [m["content"] for m in page["messages"]] == ["initial question"]
+
+
+@pytest.mark.parametrize("copied", [False, True])
+def test_matching_receipt_cannot_override_pending_publication(session, rebuilds, copied):
+    store = session._session_store
+    previous = index._signature(store)
+    session.add_user("unpublished")
+    session.save()
+    [segment] = receipts.matching_chain(store, previous, index._signature(store))
+    # Even a receipt whose bytes and signature match must yield to the commit boundary.
+    info = store.jsonl_path.stat()
+    header = store._header()
+    header["_pending_journal_append"] = [info.st_dev, info.st_ino + int(copied), segment.start, os.getpid(), 1]
+    store._publish_header(header)
+    receipts._publish(store, segment._replace(after=index._signature(store)))
+    assert receipts.matching_chain(store, previous, index._signature(store))
+    for _ in range(2):
+        page = queries.history("sample")
+        assert [m["content"] for m in page["messages"]] == ["initial question", "initial answer"]
+        assert bool(page.get("warning")) == copied
+    assert len(rebuilds) == (2 if copied else 1)

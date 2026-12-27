@@ -6,16 +6,52 @@ import csv
 import io
 import json
 import shlex
+import stat
+import sys
 from pathlib import Path
 import os
 import uuid
 from contextlib import suppress
 
-from .base import OutputCallback, Sandbox
+from .base import OutputCallback, Sandbox, execution_timeout
 from .capabilities import SandboxCapabilities, WorkspaceMount
 from .local import SHELL_ENVIRONMENTS
 from .docker_endpoint import bind_endpoint, docker_env, local_endpoint
 from ..runtime.process_env import hidden_process_creationflags
+
+
+_WORKSPACE_PROBE = """\
+import os, sys, tempfile
+with os.scandir(".") as entries:
+    next(entries, None)
+if sys.argv[1] == "ro":
+    if not os.statvfs(".").f_flag & os.ST_RDONLY:
+        raise OSError("Expected a read-only workspace mount")
+else:
+    with tempfile.TemporaryFile(dir=".") as sample:
+        sample.write(b"astra")
+        sample.seek(0)
+        if sample.read() != b"astra":
+            raise OSError("Workspace readback failed")
+"""
+
+
+def git_mount(workspace: WorkspaceMount) -> tuple[WorkspaceMount, tuple[int, int]] | None:
+    """Overlay existing Git metadata without following links or creating host files."""
+    if not workspace.writable:
+        return None
+    metadata = Path(workspace.host) / ".git"
+    try:
+        info = metadata.lstat()
+    except FileNotFoundError:
+        return None
+    # Linked worktrees contain a pointer file. Mount that file, never its
+    # referenced admin directory or a symlink/junction outside the workspace.
+    if (not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("Docker requires .git to be a regular file or directory")
+    bind = WorkspaceMount(str(metadata), workspace.guest + "/.git", writable=False)
+    return bind, (info.st_dev, info.st_ino)
 
 
 class DockerSandbox(Sandbox):
@@ -34,10 +70,17 @@ class DockerSandbox(Sandbox):
         self.workdir = os.path.abspath(workdir)
         self.memory_limit = memory_limit
         self.workspace_read_only = workspace_read_only
+        # A native Linux bind preserves numeric ownership. With all capabilities
+        # dropped, container root cannot open a user's private project files.
+        # Never promote an image's configured user to root on a root host.
+        self._bind_user = ""
+        if sys.platform == "linux" and (uid := os.geteuid()):
+            self._bind_user = f"{uid}:{os.getegid()}"
         self.network = network
         self.docker_cmd = docker_cmd
         self._owner = uuid.uuid4().hex
         self._container_id = ""
+        self._container_git_id: tuple[int, int] | None = None
         self._container_endpoint = ""
         self._start_lock = asyncio.Lock()
         self.reuse_container = reuse_container
@@ -102,14 +145,19 @@ class DockerSandbox(Sandbox):
     def _container_options(self) -> list[str]:
         mount = self.capabilities.mount
         assert mount is not None
-        mount_spec = io.StringIO()
-        fields = ["type=bind", "source=" + mount.host, "target=" + mount.guest]
-        if not mount.writable:
-            fields.append("readonly")
-        csv.writer(mount_spec).writerow(fields)
+        protected = git_mount(mount)
+        bindings = []
+        for bind in [mount, protected[0]] if protected else [mount]:
+            mount_spec = io.StringIO()
+            fields = ["type=bind", "source=" + bind.host, "target=" + bind.guest]
+            if not bind.writable:
+                fields.append("readonly")
+            csv.writer(mount_spec).writerow(fields)
+            bindings.extend(("--mount", mount_spec.getvalue().rstrip("\r\n")))
         return [
             "--workdir", mount.guest,
-            "--mount", mount_spec.getvalue().rstrip("\r\n"),
+            *bindings,
+            *(["--user", self._bind_user] if self._bind_user else []),
             "--memory", self.memory_limit,
             "--network", "none" if not self.network else "bridge",
             "--security-opt", "no-new-privileges:true",
@@ -197,7 +245,7 @@ class DockerSandbox(Sandbox):
             stdout_task = asyncio.create_task(self._collect_stream(proc.stdout, "stdout", on_output))
             stderr_task = asyncio.create_task(self._collect_stream(proc.stderr, "stderr", on_output))
             try:
-                await asyncio.wait_for(proc.wait(), timeout=self.timeout)
+                await asyncio.wait_for(proc.wait(), timeout=execution_timeout(self.timeout))
                 stdout, stderr = await asyncio.gather(stdout_task, stderr_task)
             except asyncio.TimeoutError:
                 if proc.returncode is None:
@@ -210,7 +258,7 @@ class DockerSandbox(Sandbox):
                 collected = await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
                 stdout, stderr = (item if isinstance(item, bytes) else b"" for item in collected)
                 error = stderr.decode("utf-8", errors="replace").strip()
-                notice = f"[Timeout] Docker execution exceeded {self.timeout}s"
+                notice = f"[Timeout] Docker execution exceeded {execution_timeout(self.timeout)}s"
                 return {
                     "output": stdout.decode("utf-8", errors="replace").strip(),
                     "error": f"{error}\n{notice}" if error else notice,
@@ -234,7 +282,7 @@ class DockerSandbox(Sandbox):
             if proc and proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-            return {"output": "", "error": f"[Timeout] Docker execution exceeded {self.timeout}s", "exit_code": -1}
+            return {"output": "", "error": f"[Timeout] Docker execution exceeded {execution_timeout(self.timeout)}s", "exit_code": -1}
         except asyncio.CancelledError:
             if proc and proc.returncode is None:
                 proc.kill()
@@ -249,30 +297,40 @@ class DockerSandbox(Sandbox):
     def _verified_container_id(self, item):
         mount = self.capabilities.mount
         assert mount is not None
+        expected = {mount.guest: mount}
+        protected = git_mount(mount)
+        if protected:
+            expected[protected[0].guest] = protected[0]
+        git_id = protected[1] if protected else None
+        if self._container_id and self._container_git_id != git_id:
+            raise RuntimeError("Docker .git mount changed since container startup")
         binds = [m for m in item["Mounts"] if m["Type"] == "bind"]
-        if len(binds) != 1:
+        if len(binds) != len(expected):
             raise RuntimeError("Unexpected Docker bind mounts")
-        bind = binds[0]
-        source = bind["Source"].replace(os.sep, "/")
-        if source.startswith("/host_mnt/"):
-            source = source[len("/host_mnt") :]
-        elif source.startswith("/run/desktop/mnt/host/"):
-            source = source[len("/run/desktop/mnt/host") :]
-        if os.name == "nt" and len(source) > 2 and source[0] == "/" and source[2] == "/":
-            source = source[1] + ":" + source[2:]
+        for bind in binds:
+            target = expected.pop(bind["Destination"], None)
+            source = bind["Source"].replace(os.sep, "/")
+            if source.startswith("/host_mnt/"):
+                source = source[len("/host_mnt") :]
+            elif source.startswith("/run/desktop/mnt/host/"):
+                source = source[len("/run/desktop/mnt/host") :]
+            if os.name == "nt" and len(source) > 2 and source[0] == "/" and source[2] == "/":
+                source = source[1] + ":" + source[2:]
+            if (target is None or os.path.normcase(source) != os.path.normcase(target.host)
+                    or bind["RW"] != target.writable):
+                raise RuntimeError("Docker workspace bind differs from approval")
         if (
             self._container_id
             and self._container_id != item["Id"]
             or item["Config"]["Labels"].get("org.astra.mount-owner") != self._owner
             or item["Config"]["WorkingDir"] != mount.guest
             or item["Config"]["Image"] != self.image
-            or bind["Destination"] != mount.guest
-            or os.path.normcase(source) != os.path.normcase(mount.host)
-            or bind["RW"] != mount.writable
+            or self._bind_user and item["Config"].get("User") != self._bind_user
             or item["HostConfig"]["NetworkMode"] != ("bridge" if self.network else "none")
             or not item["State"]["Running"]
         ):
-            raise RuntimeError("Docker owner, workspace, image or network differs from approval")
+            raise RuntimeError("Docker owner, user, workspace, image or network differs from approval")
+        self._container_git_id = git_id
         return item["Id"]
 
     async def _ensure_container(self):
@@ -325,6 +383,11 @@ class DockerSandbox(Sandbox):
 
     async def execute_python(self, code: str) -> dict:
         return await self.execute_python_stream(code)
+
+    async def probe_workspace(self) -> dict:
+        """Check the selected bind under the same user and limits as a real invocation."""
+        mode = "ro" if self.workspace_read_only else "rw"
+        return await self.execute_shell(shlex.join(["python3", "-I", "-c", _WORKSPACE_PROBE, mode]))
 
     async def execute_python_stream(
         self,

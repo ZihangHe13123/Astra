@@ -31,8 +31,9 @@ class WorkerGuidance:
                 "runtime_context_projection": self.projection.state if self.projection is not None else {},
                 "tool_manifest": self._schemas}
 
-    def decorate_result(self, message: dict, output: str, saved_output: str, arguments: object) -> tuple[dict, str, str]:
-        hints = self.project.discover_tool_call(arguments)
+    def decorate_result(self, message: dict, output: str, saved_output: str,
+                        tool_name: str, arguments: dict) -> tuple[dict, str, str]:
+        hints = self.project.discover_tool_call(arguments, tool_name=tool_name)
         if hints:
             suffix = "\n\n" + hints
             message["content"] += suffix

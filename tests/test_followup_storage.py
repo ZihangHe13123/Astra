@@ -29,6 +29,10 @@ def store_at(home):
     return FollowupStore(home)
 
 
+def window_modes(active=None):
+    return {f"{name}_mode": SimpleNamespace(active=name == active) for name in ("minimal", "local", "bar")}
+
+
 def item_values(now, message=1):
     return dict(kind="event", what="复诊", event_at=now + DAY, all_day=False,
                 evidence=[dict(message_id=message, at=now, place="weixin", text="周五复诊")],
@@ -169,6 +173,36 @@ def test_only_personal_human_input_including_steering_is_recorded(tmp_path, sess
     assert [(r["place"], r["text"]) for r in store_at(home).messages(0)] == [("personal", t) for t in expected]
 
 
+@pytest.mark.parametrize("mode", ["minimal", "local", "bar"])
+def test_isolated_personal_records_only_input_after_exit(tmp_path, monkeypatch, mode):
+    from agent.cli import backend
+    from agent.cli.followup_ingress import PersonalMessages
+
+    home = tmp_path / "state"
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    recorder = PersonalMessages(home)
+    ns = dict(vars(backend), channel_host=True, personal_thread=True, **window_modes(mode),
+              personal_messages=Mock(wraps=recorder), latest_human_messages={}, tools=Mock(), auto_denials=AutoDenials())
+    backend_functions(ns, ["_window_turn_place", "remember_human_message"])
+    isolated = SimpleNamespace(session_path=str(tmp_path / mode / "personal.json"), branch_id="main")
+    personal = SimpleNamespace(session_path=str(tmp_path / "personal.json"), branch_id="main")
+    scope = (isolated.session_path, isolated.branch_id)
+
+    async def turns():
+        ns["auto_denials"].reject(scope, "denied")
+        ns["remember_human_message"](isolated, "A", original_input=True)
+        assert list(ns["latest_human_messages"][scope]) == ["A"]
+        ns["tools"].clear_private_reads.assert_called_once_with(scope)
+        assert not ns["auto_denials"].gate(scope, "denied")
+        ns[f"{mode}_mode"].active = False
+        ns["remember_human_message"](personal, "B", original_input=True)
+        await recorder.drain()
+
+    asyncio.run(turns())
+    assert [(r["place"], r["text"]) for r in store_at(home).messages(0)] == [("personal", "B")]
+    ns["personal_messages"].accept.assert_called_once_with("personal", "B")
+
+
 def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(tmp_path, monkeypatch):
     from agent.cli import backend
     from agent.cli.followup_ingress import PersonalMessages
@@ -180,10 +214,10 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
     context.add_assistant_raw = context.messages.append
     recorder = PersonalMessages(home)
     ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(), channel_host=True, personal_thread=True,
-              personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
+              **window_modes(), personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
                   weixin=lambda: SimpleNamespace(owner=lambda: "me"))}, launching={"messages": 0},
               _launch_message_now=AsyncMock(return_value=True), _window=lambda: SimpleNamespace(context=context))
-    backend_functions(ns, ["remember_human_message", "remember_weixin_message", "_launch_message"])
+    backend_functions(ns, ["_window_turn_place", "remember_human_message", "remember_weixin_message", "_launch_message"])
 
     async def turns():
         token = active_channel.set("weixin")

@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import urllib.parse
 import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -18,7 +17,6 @@ from .gemini_wire import (
     generate_content_url,
     normalize_discovery_models,
 )
-from .harness import default_llm_timeout
 from .llm import (
     LLMConfig,
     LLMIdleTimeout,
@@ -34,6 +32,7 @@ from .network import active_proxy_for_url
 from .provider_errors import transport_error_diagnostics
 from .token_estimator import estimate_messages_tokens
 from .tool_preparation import with_tool_preparation
+from .usage import report_usage
 
 logger = logging.getLogger(__name__)
 
@@ -173,20 +172,8 @@ def _classify_http_error(status: int, body: bytes) -> GeminiRequestError:
     )
 
 
-def _timeout_value(raw: str, fallback: float) -> float:
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return fallback
-
-
 def _httpx_timeout_value(value: float) -> float | None:
     return value if value > 0 else None
-
-
-def _timeout_env(name: str, fallback: float) -> float:
-    raw = os.getenv(name)
-    return fallback if raw is None else _timeout_value(raw, fallback)
 
 
 async def fetch_models(
@@ -247,26 +234,11 @@ async def fetch_models(
 class GeminiProvider:
     """Native Google AI Studio / Gemini v1beta streaming provider."""
 
+    reports_usage = True
+
     def __init__(self, config: LLMConfig, *, transport=None):
         self.config = config
-        timeout_env = os.getenv("LLM_TIMEOUT")
-        self.config.timeout = default_llm_timeout(config.base_url, timeout_env, self.config.timeout)
-        self.config.connect_timeout = _timeout_env("LLM_CONNECT_TIMEOUT", self.config.connect_timeout)
-        self.config.idle_timeout = _timeout_env("LLM_IDLE_TIMEOUT", self.config.idle_timeout)
-        overall_env = os.getenv("LLM_OVERALL_TIMEOUT")
-        if overall_env is not None:
-            self.config.overall_timeout = _timeout_value(overall_env, self.config.overall_timeout or 0)
-            self.config.stream_overall_timeout = self.config.overall_timeout
-        elif timeout_env is not None:
-            self.config.overall_timeout = self.config.timeout
-            self.config.stream_overall_timeout = self.config.overall_timeout
-        elif self.config.overall_timeout is None:
-            hostname = (urllib.parse.urlparse(config.base_url).hostname or "").lower()
-            self.config.overall_timeout = (
-                0.0 if hostname in {"localhost", "127.0.0.1", "::1"} else self.config.timeout
-            )
-            if self.config.stream_overall_timeout is None:
-                self.config.stream_overall_timeout = 0.0
+        self.config.apply_http_timeouts()
         self.transport = transport
         self._estimate_calibration = 1.0
         self.served_model = ""
@@ -422,6 +394,7 @@ class GeminiProvider:
                 yield {"type": "_tool_preparation_reset"}
                 budget.begin_attempt()
                 response: httpx.Response | None = None
+                accumulator = None
                 visible = False
                 timing = _StreamReadTiming()
                 try:
@@ -556,6 +529,8 @@ class GeminiProvider:
                             yield event
 
                     result = accumulator.finalize()
+                    report_usage(self.config.provider, self.config.model, result.get("usage"))
+                    accumulator = None
                     if budget.attempts > 1:
                         logger.info("gemini stream recovered request=%s attempts=%s", request_key, budget.attempts)
                     yield result
@@ -594,6 +569,9 @@ class GeminiProvider:
                             ) from exc
                         raise
                 finally:
+                    if accumulator is not None:
+                        # No terminal answer, but this attempt may have reported usage.
+                        report_usage(self.config.provider, self.config.model, accumulator.usage)
                     if response is not None:
                         await _close_transport(response, request_key=request_key, component="response", response=response)
                 yield {"type": "_tool_preparation_reset"}

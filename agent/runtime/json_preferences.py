@@ -60,11 +60,11 @@ def preference_lock(path: Path):
         lock.release()
 
 
-def read_preferences(path: Path, *, keep_unreadable: bool = True) -> dict:
+def read_preferences(path: Path, *, keep_unreadable: bool = True, allow_utf8_bom: bool = False) -> dict:
     """Read with the same validation for a preflight and the actual write."""
     value: object
     try:
-        text = path.read_bytes().decode("utf-8")
+        text = path.read_bytes().decode("utf-8-sig" if allow_utf8_bom else "utf-8")
     except FileNotFoundError:
         value = {}
     except (OSError, ValueError):
@@ -85,7 +85,7 @@ def read_preferences(path: Path, *, keep_unreadable: bool = True) -> dict:
 
 
 def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unreadable: bool = True,
-                       check: Callable[[dict], None] | None = None) -> Path:
+                       check: Callable[[dict], None] | None = None, allow_utf8_bom: bool = False) -> Path:
     """Apply ``change`` to the JSON object in ``path`` under a cross-process lock, and write it back atomically.
 
     A missing file starts as {}. One that is there but does not hold a JSON object (empty, or a syntax error
@@ -96,7 +96,7 @@ def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unrea
     path = path.expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     with preference_lock(path):
-        data = read_preferences(path, keep_unreadable=keep_unreadable)
+        data = read_preferences(path, keep_unreadable=keep_unreadable, allow_utf8_bom=allow_utf8_bom)
         temporary = ""
         try:
             if check is not None:

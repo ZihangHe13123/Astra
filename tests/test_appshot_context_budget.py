@@ -14,6 +14,7 @@ from agent.cli.models import ModelProfile, model_profiles
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.llm import LLMConfig
 from agent.runtime.react import ReActAgent
+from agent.runtime.token_estimator import estimate_value_tokens
 from agent.runtime.tools.registry import ToolRegistry
 from test_llm import png_url
 
@@ -272,9 +273,12 @@ def test_appshot_history_survives_timeout_then_model_switch_and_plain_followup(t
 
 
 @pytest.mark.parametrize("shrinks", [True, False])
+@pytest.mark.usefixtures("portable_appshot_media")
 def test_historical_appshot_budget_compacts_once_before_plain_followup(tmp_path, monkeypatch, shrinks):
+    import base64
     from unittest.mock import AsyncMock
     from agent.cli import appshot_admission
+    from agent.runtime.appshot_media import AppshotMediaStore
 
     class LLM:
         config = LLMConfig(model="deepseek-flash", base_url="https://api.deepseek.com",
@@ -283,7 +287,9 @@ def test_historical_appshot_budget_compacts_once_before_plain_followup(tmp_path,
     agent = ReActAgent("fixture", LLM(), ToolRegistry(), system_prompt="system",
                       vision_cache_root=tmp_path / "cache", timing_log_enabled=False,
                       query_profile_enabled=False)
-    agent.context.messages = [{"role": "user", "content": [{"type": "appshot_image"}]},
+    agent.context.set_session(str(tmp_path.resolve() / "session.json"))
+    ref = AppshotMediaStore(agent.context.session_path).put(base64.b64decode(png_url().split(",")[1]), 32, 32)
+    agent.context.messages = [{"role": "user", "content": [{"type": "appshot_image", "appshot_image": ref}]},
                               {"role": "user", "content": "continue"}]
     original = [{"role": "user", "content": "long history"}]
     compacted = [{"role": "user", "content": "continue"}]
@@ -305,7 +311,12 @@ def test_historical_appshot_budget_compacts_once_before_plain_followup(tmp_path,
     else:
         with pytest.raises(AppshotValidationError, match="context_budget_exceeded"):
             asyncio.run(call)
-    agent.context.compress_if_needed.assert_awaited_once_with(force=True)
+    agent.context.compress_if_needed.assert_awaited_once()
+    options = agent.context.compress_if_needed.await_args.kwargs
+    assert options["force"] is True
+    assert options["measure_tokens"]() == (
+        agent.context.estimate_compaction_tokens(tool_tokens=0) + estimate_value_tokens(schemas)
+    )
     assert seen_tools == [schemas, schemas]
     # Old indices are invalid after compaction, and the active request is rebuilt.
     assert "current_user_index" not in agent._prepare_prompt_for_llm.call_args.kwargs
@@ -395,7 +406,9 @@ def test_plain_continue_with_old_appshot_recovers_through_reply_stream(tmp_path,
         {"role": "assistant", "content": "oversized-old-history"},
     ]
     forced = []
-    async def compact(force=False):
+    async def compact(force=False, *, measure_tokens, tokens_before, fallback_fits):
+        assert measure_tokens() == tokens_before == 1000  # This request offers no tools.
+        assert not fallback_fits(agent.context)  # Unchanged history still exceeds the bound.
         forced.append(force)
         agent.context.messages = [m for m in agent.context.messages if m.get('content') != 'oversized-old-history']
     agent.context.compress_if_needed = compact

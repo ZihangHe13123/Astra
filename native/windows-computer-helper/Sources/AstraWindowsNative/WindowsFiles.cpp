@@ -338,7 +338,7 @@ extern "C" int32_t as_private_media_rename(void *pointer, const uint16_t *input)
         return 0;
     } catch (...) { return failure(); }
 }
-extern "C" int32_t as_private_media_delete(void *pointer) {
+static int32_t deleteMedia(void *pointer, bool preflightOnly) {
     try {
         require(pointer);
         auto &directory = *static_cast<Directory *>(pointer);
@@ -380,6 +380,7 @@ extern "C" int32_t as_private_media_delete(void *pointer) {
         // Preflight the entire set before marking even one for deletion.
         for (size_t i = 0; i < files.size(); ++i) require(same(proofs[i], inspect(directory, files[i].value)));
         directory.validate();
+        if (preflightOnly) return 0;
         for (auto &file : files) removeHeld(file.value);
         files.clear();
         directory.validate();
@@ -388,6 +389,13 @@ extern "C" int32_t as_private_media_delete(void *pointer) {
         removeHeld(directory.handle());
         return 0;
     } catch (...) { return failure(); }
+}
+
+extern "C" int32_t as_private_media_preflight_delete(void *pointer) {
+    return deleteMedia(pointer, true);
+}
+extern "C" int32_t as_private_media_delete(void *pointer) {
+    return deleteMedia(pointer, false);
 }
 
 extern "C" int32_t as_private_publish(void *pointer, const char *temporary, const char *name,

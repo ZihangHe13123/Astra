@@ -13,11 +13,11 @@ import pytest
 from test_mail163_service import ClientFactory, ScriptedClient, message
 
 from agent.cli.jobs_commands import execute_jobs_command
-from agent.mail163.models import FolderSnapshot, MailConfig
+from agent.mail163.models import FETCH_REFUSED, FolderSnapshot, MailConfig
 from agent.mail163.service import MailService
 from agent.runtime.jobs.delivery import JobDelivery
 from agent.runtime.jobs.scheduler import tick
-from agent.runtime.jobs.store import INACTIVE_SECONDS, JobStore, note_interaction
+from agent.runtime.jobs.store import ACTIVE_MARKER, INACTIVE_SECONDS, JobStore, note_interaction
 from agent.runtime.jobs.triggers import MAX_EVENTS, TriggerWatcher
 from agent.runtime.tools.jobs import register_jobs_tool
 from agent.runtime.tools.mail import register_mail_tool
@@ -196,6 +196,101 @@ def queued_events(store: JobStore, job_id: str) -> list[dict]:
     with store.transaction() as db:
         rows = db.execute("SELECT payload FROM trigger_events WHERE job_id=? ORDER BY id", (job_id,)).fetchall()
     return [json.loads(row["payload"]) for row in rows]
+
+
+@pytest.mark.parametrize("kind", ["file", "mail"])
+def test_removing_a_trigger_discards_only_unclaimed_events_for_that_job(tmp_path, kind):
+    store = JobStore(tmp_path / "home")
+    removed, kept = [reminder(store, tmp_path, {"type": kind})["id"] for _ in range(2)]
+    first, second = [{"type": kind, "name": str(i)} for i in (1, 2)]
+    assert store.fire(removed, [first, second], "2") == 2
+    assert store.fire(kept, [second], "2") == 1
+    run = store.claim_due()
+    assert run and run["job_id"] == removed
+    assert store.finish(run["id"], "completed", output="done", quiet=True)
+    store.deliver_pending()
+    store.set_state(kept, "paused")
+    _, error = execute_jobs_command(["remove", removed], home=store.home, workdir=tmp_path)
+    assert not error
+    store = JobStore(store.home)
+    assert store.fire(removed, [second], "3") == 0
+    assert queued_events(store, removed) == [first]
+    assert store.run(run["id"])["state"] == "completed"
+    assert queued_events(store, kept) == [second]
+    store.set_state(kept, "removed")
+    assert not (store.root / ACTIVE_MARKER).exists()
+
+
+def test_scheduler_clears_waiting_events_left_by_an_older_removal(tmp_path):
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+    store.fire(job, [{"type": "mail", "uid": 7}], "7")
+    with store.transaction() as db:
+        db.execute("UPDATE jobs SET state='removed' WHERE id=?", (job,))
+    assert (store.root / ACTIVE_MARKER).exists()
+    assert tick(JobStore(store.home))["executed"] == []
+    assert not queued_events(store, job) and not store.history(job)
+    assert not (store.root / ACTIVE_MARKER).exists()
+
+
+def test_paused_queue_survives_removal_of_the_last_runnable_job_without_waking_the_host(tmp_path):
+    store = JobStore(tmp_path / "home")
+    paused, removed = [reminder(store, tmp_path, {"type": "mail"})["id"] for _ in range(2)]
+    marker = store.root / ACTIVE_MARKER
+    for job in (paused, removed):
+        store.fire(job, [{"type": "mail", "uid": 7}], "7")
+    store.set_state(paused, "paused")
+    assert marker.exists()
+    store.set_state(removed, "removed")
+    assert not marker.exists()
+    reopened = JobStore(store.home)
+    assert reopened.claim_due() is None and not marker.exists()
+    reopened.set_state(paused, "enabled")
+    assert marker.exists()
+    run = reopened.claim_due()
+    assert run and run["job_id"] == paused and run["spec"]["event"]["uid"] == 7
+    assert reopened.finish(run["id"], "completed", output="delivered", quiet=True)
+    reopened.deliver_pending()
+    assert reopened.claim_due() is None and not reopened.history(removed)
+
+
+def test_removal_between_event_commit_and_marker_touch_keeps_the_host_asleep(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "file"})["id"]
+    marker = store.root / ACTIVE_MARKER
+    other = JobStore(store.home)
+    touch = Path.touch
+
+    def remove_before_touch(path, *args, **kwargs):
+        if path == marker and other.job(job)["state"] == "enabled":
+            other.set_state(job, "removed")
+        return touch(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "touch", remove_before_touch)
+    store.fire(job, [{"type": "file", "name": "test.md"}], "1")
+    assert other.job(job)["state"] == "removed"
+    assert queued_events(other, job) == [] and not marker.exists()
+
+
+def test_removal_does_not_clear_a_concurrently_resumed_queue_marker(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "home")
+    first, other = [reminder(store, tmp_path, {"type": "mail"})["id"] for _ in range(2)]
+    store.fire(other, [{"type": "mail", "uid": 42}], "42")
+    store.set_state(other, "paused")
+    marker = store.root / ACTIVE_MARKER
+    second = JobStore(store.home)
+    unlink = Path.unlink
+
+    def resume_before_unlink(path, *args, **kwargs):
+        if path == marker and second.job(other)["state"] == "paused":
+            second.set_state(other, "enabled")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", resume_before_unlink)
+    store.set_state(first, "removed")
+    assert second.job(other)["state"] == "enabled" and marker.exists()
+    run = store.claim_due()
+    assert run and run["job_id"] == other and run["spec"]["event"]["uid"] == 42
 
 
 def test_a_file_is_new_by_its_name_appearing_not_by_its_time(tmp_path):
@@ -513,6 +608,181 @@ def test_an_incomplete_fetch_never_publishes_a_cursor_past_a_missing_message(tmp
     assert [event["uid"] for event in queued_events(store, job["id"])] == [2]
 
 
+@pytest.mark.parametrize("mode", [
+    "missing_header", "missing_body", "empty_header", "empty_body", "nil_structure", "missing_both",
+])
+@pytest.mark.parametrize("limit", [1, 100])
+def test_retry_partial_imap_downloads_without_losing_or_repeating_later_mail(tmp_path, mode, limit):
+    from test_mail163_imap import MalformedMessageImap
+
+    from agent.mail163.imap_client import Imap163Client
+
+    server = MalformedMessageImap(mode)
+    server.search_data = [b""]
+    config = replace(mail_config(tmp_path), sync_limit=limit)
+
+    def service():
+        return MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: server))
+
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "mail", "from": "example.com"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=service).look()
+
+    assert look() == 0
+    server.search_data = [b"40 41"]
+    look()
+    cached = service().read("INBOX", 40, refresh=False)["item"]
+    assert cached["warnings"] and not cached["body_text"]
+    needs_headers = mode in {"missing_header", "empty_header", "missing_both"}
+    if not needs_headers:
+        assert cached["sender"] == "broken@example.com" and cached["subject"] == "Broken message"
+    for _ in range(3):
+        look()
+    assert [event["uid"] for event in queued_events(store, job)] == ([41] if needs_headers else [40, 41])
+    # A new watch starts at the current mailbox position, including unreadable old mail.
+    other = reminder(store, tmp_path, {"type": "mail"})["id"]
+    assert look() == 0
+    server.mode = "healthy"
+    assert service().search("Broken message", folder="INBOX", refresh=True)["items"][0]["uid"] == 40
+    server.commands.clear()
+    assert look() == int(needs_headers)
+    assert look() == 0
+    assert not queued_events(store, other)
+    assert sorted(event["uid"] for event in queued_events(store, job)) == [40, 41]
+    assert store.trigger_cursor(job).partition("@")[0] == "77:41"
+    item = service().read("INBOX", 40, refresh=True)["item"]
+    assert item["sender"] == "broken@example.com" and item["body_text"] == "good" and not item["warnings"]
+    assert not any(cmd[:3] == ("uid", "FETCH", "40") for cmd in server.commands)
+
+
+@pytest.mark.parametrize("layout", ["pdf", "mixed", "alternative"])
+@pytest.mark.parametrize("missing", [True, False], ids=["zero-bytes", "blank-line"])
+def test_header_retry_considers_parts_beyond_the_preferred_text(tmp_path, layout, missing):
+    from test_mail163_imap import MalformedMessageImap
+
+    from agent.mail163.imap_client import Imap163Client
+
+    empty = b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" 0 0)'
+    pdf = b'("APPLICATION" "PDF" ("NAME" "sample.pdf") NIL NIL "BASE64" 44)'
+    server = MalformedMessageImap("empty_message" if missing else "no_fields")
+    server.bodies["1"] = b""
+    server.structure = {
+        "pdf": pdf,
+        "mixed": b"(" + empty + b" " + pdf + b' "MIXED")',
+        "alternative": b"(" + empty + b' ("TEXT" "HTML" NIL NIL NIL "7BIT" 10 1) "ALTERNATIVE")',
+    }[layout]
+    config = mail_config(tmp_path)
+    store = JobStore(tmp_path / "home")
+    jobs = [reminder(store, tmp_path, {"type": "mail", key: value})["id"]
+            for key, value in (("from", "broken@"), ("subject", "Broken message"))]
+
+    def look():
+        service = MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: server))
+        return TriggerWatcher(JobStore(store.home), mail_service=lambda: service).look()
+
+    server.search_data = [b""]
+    assert look() == 0
+    server.search_data = [b"40"]
+    assert look() == 0
+    server.mode = "healthy"  # Headers are now available. The plain-text part stays empty.
+    assert look() == (2 if missing else 0)
+    assert look() == 0
+    for job in jobs:
+        assert [event["uid"] for event in queued_events(store, job)] == ([40] if missing else [])
+
+
+def test_bad_imap_command_fails_the_sync_without_advancing_the_watch(tmp_path):
+    from test_mail163_imap import MalformedMessageImap
+
+    from agent.mail163.imap_client import Imap163Client
+
+    class BadCommand(MalformedMessageImap):
+        def uid(self, command, *args):
+            status, data = super().uid(command, *args)
+            return ("BAD", data) if status == "NO" else (status, data)
+
+    server = BadCommand("rejected_body")
+    config = mail_config(tmp_path)
+
+    def service():
+        return MailService(config, client_factory=lambda config: Imap163Client(config, connection_factory=lambda *_: server))
+
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "mail", "from": "example.com"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=service).look()
+
+    server.search_data = [b""]
+    assert look() == 0
+    cursor = store.trigger_cursor(job)
+    success = service().folder_state("INBOX").last_success
+    server.search_data = [b"40 41"]
+    assert look() == 0 and store.trigger_cursor(job) == cursor
+    state = service().folder_state("INBOX")
+    assert state.last_error_code == "protocol_error" and state.last_success == success
+    server.mode = "healthy"
+    assert look() == 2 and look() == 0
+    assert [event["uid"] for event in queued_events(store, job)] == [40, 41]
+
+
+def test_repaired_header_gaps_share_the_limit_with_other_mailboxes_and_expire_on_renumber(tmp_path, monkeypatch):
+    from agent.runtime.jobs import triggers
+
+    monkeypatch.setattr(triggers, "MAIL_PAGE", 2)
+    store, main, work = JobStore(tmp_path / "home"), Mailbox(tmp_path), Mailbox(tmp_path, "work")
+    main._publish()
+    work._publish()
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+
+    def look():
+        return TriggerWatcher(store, mail_service=lambda: [main.service(), work.service()]).look()
+
+    assert look() == 0
+    for uid in range(1, 10):
+        main.deliver(uid, "x@example.org", str(uid))
+        main.messages[uid] = replace(main.messages[uid], fetch_error="headers", sender="", subject="")
+    main.deliver(10, "x@example.org", "good")
+    assert [look(), look()] == [1, 0]
+    for uid in range(1, 9):
+        main.deliver(uid, "x@example.org", str(uid), received_at=100 + uid)
+    for uid in range(1, 5):
+        work.deliver(uid, "y@example.org", str(uid), received_at=100 + uid)
+    assert [look(), look(), look(), look()] == [5, 5, 2, 0]
+    assert sorted((e["account"], e["uid"]) for e in queued_events(store, job)) == (
+        [("main", uid) for uid in [*range(1, 9), 10]] + [("work", uid) for uid in range(1, 5)])
+    main.renumber(8)
+    main.deliver(9, "x@example.org", "different generation")
+    assert look() == 0
+
+
+def test_single_message_sync_alternates_repair_with_new_arrivals_across_restarts(tmp_path):
+    store, box = JobStore(tmp_path / "home"), Mailbox(tmp_path)
+    config = replace(box.service().config, sync_limit=1)
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=lambda: MailService(
+            config, client_factory=ClientFactory(box.client))).look()
+
+    box._publish()
+    assert look() == 0
+    box.deliver(1, "x@example.org", "temporarily missing")
+    box.messages[1] = replace(box.messages[1], fetch_error="headers", subject="", sender="")
+    box._publish()
+    assert look() == 0
+    box.deliver(1, "x@example.org", "repaired")
+    for uid in range(2, 6):
+        box.deliver(uid, "x@example.org", f"new {uid}")
+        look()
+    assert 1 in {event["uid"] for event in queued_events(store, job)}
+    look()
+    assert sorted(event["uid"] for event in queued_events(store, job)) == list(range(1, 6))
+    assert all(len(uids) <= 1 for _, uids in box.client.fetch_calls)
+
+
 def test_a_mailbox_whose_cache_cannot_be_opened_does_not_stop_the_others_triggers(tmp_path, monkeypatch):
     import agent.mail163.config as mail_config_module
     import agent.mail163.service as mail_service_module
@@ -587,3 +857,307 @@ def test_newer_mail_left_out_of_a_full_look_is_taken_by_the_next(tmp_path):
     assert "newer at work" not in [event["subject"] for event in queued_events(store, job["id"])]
     assert watcher.look() == 1 and queued_events(store, job["id"])[-1]["subject"] == "newer at work"
     assert watcher.look() == 0
+
+
+def test_due_reminder_is_delivered_while_a_mailbox_sync_is_stuck(tmp_path, monkeypatch):
+    import threading
+
+    from agent.runtime.jobs.host import JobsHost
+
+    monkeypatch.setenv("ASTRA_JOBS_TRIGGER_SECONDS", "0.1")
+    host = JobsHost(tmp_path / "home", desktop=None, weixin=None, tick_seconds=0.025)
+    box = Mailbox(tmp_path)
+    box.deliver(1, "fixture", "existing")
+    watched = reminder(host.store, tmp_path, {"type": "mail", "from": "fixture"})
+    entered, release = threading.Event(), threading.Event()
+    service = box.service()
+    sync = service.sync
+    workers = []
+
+    def held(folders):
+        workers.append(threading.current_thread())
+        entered.set()
+        if not release.wait(8):
+            raise TimeoutError
+        return sync(folders)
+
+    monkeypatch.setattr(service, "sync", held)
+    monkeypatch.setattr(host.triggers, "_mail_service", lambda: service)
+
+    async def scenario():
+        host.start()
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            due = host.store.add(name="scheduled", prompt="drink water", original_request="remind me",
+                                 kind="reminder", workdir=tmp_path, next_at=time.time())
+            deadline = time.monotonic() + 3
+            while not host.store.inbox() and time.monotonic() < deadline:
+                await asyncio.sleep(0.025)
+            assert [item["output"] for item in host.store.inbox()] == ["drink water"]
+            assert len(host.store.history(due["id"])) == 1
+            assert host.store.trigger_cursor(watched["id"]) is None
+        finally:
+            try:
+                await asyncio.wait_for(host.close(), timeout=1)
+            finally:
+                release.set()
+                for worker in workers:
+                    await asyncio.to_thread(worker.join, 3)
+        assert len(workers) == 1 and not workers[0].is_alive()
+        assert host.store.trigger_cursor(watched["id"]) is None
+
+    asyncio.run(scenario())
+
+
+def test_jobs_serve_ticks_before_a_slow_trigger_finishes_and_stops_polling(tmp_path, monkeypatch):
+    import threading
+
+    from agent.runtime.jobs import scheduler
+
+    entered, release = threading.Event(), threading.Event()
+    workers = []
+
+    def held(self):
+        workers.append(threading.current_thread())
+        entered.set()
+        release.wait(4)
+        return 0
+
+    def first_tick(store):
+        assert entered.wait(2)
+        assert workers[0] is not threading.current_thread()
+        assert not release.is_set()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TriggerWatcher, "look", held)
+    monkeypatch.setattr(scheduler, "tick", first_tick)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            execute_jobs_command(["serve"], home=tmp_path, allow_execution=True)
+    finally:
+        release.set()
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join(2)
+    assert len(workers) == 1 and not workers[0].is_alive()
+
+
+def test_trigger_polling_recovers_after_an_error_and_wakes_the_scheduler(tmp_path, monkeypatch):
+    import threading
+
+    watcher = TriggerWatcher(JobStore(tmp_path))
+    started = threading.Event()
+    scans = []
+
+    def intermittent():
+        scans.append(threading.current_thread())
+        if len(scans) == 1:
+            raise OSError("temporarily unavailable")
+        started.set()
+        return 1
+
+    monkeypatch.setattr(watcher, "look", intermittent)
+    watcher.start(0.1)
+    watcher.start(0.1)
+    try:
+        watcher.wait(3)
+        assert started.is_set()
+    finally:
+        watcher.close()
+        for worker in set(scans):
+            worker.join(2)
+    assert len(set(scans)) == 1 and not scans[0].is_alive()
+
+
+@pytest.mark.parametrize("kind", ["mail", "file"])
+def test_resuming_watch_rebaselines_without_losing_queued_or_future_events(tmp_path, kind):
+    store, box = JobStore(tmp_path / "home"), Mailbox(tmp_path)
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    job = reminder(store, folder, {"type": kind})["id"]
+
+    def deliver(index):
+        if kind == "mail":
+            box.deliver(index, "sender@example.org", str(index))
+        else:
+            (folder / str(index)).touch()
+
+    deliver(1)
+    watcher = TriggerWatcher(store, mail_service=box.service)
+    assert watcher.look() == 0
+    deliver(2)
+    assert watcher.look() == 1
+    store.set_state(job, "paused")
+    deliver(3)
+    assert watcher.look() == 0
+    store = JobStore(store.home)
+    store.set_state(job, "enabled")
+    assert store.trigger_cursor(job) is None
+    watcher = TriggerWatcher(store, mail_service=box.service)
+    assert watcher.look() == 0 and store.trigger_cursor(job) is not None
+    deliver(4)
+    store.set_state(job, "enabled")  # An idempotent resume must not reset the cursor.
+    assert watcher.look() == 1
+    assert watcher.look() == 0
+    assert len(tick(store)["executed"]) == 2
+    key = "subject" if kind == "mail" else "name"
+    assert [event[key] for event in queued_events(store, job)] == ["2", "4"]
+
+
+def test_watcher_read_started_before_pause_cannot_restore_an_old_cursor(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "home")
+    folder = tmp_path / "downloads"
+    folder.mkdir()
+    job = reminder(store, folder, {"type": "file"}, now=900)["id"]
+    watcher = TriggerWatcher(store)
+    assert watcher.look(now=950) == 0
+    read = store.trigger_cursor
+
+    def crossing_pause(job_id):
+        cursor = read(job_id)
+        other = JobStore(store.home)
+        other.set_state(job_id, "paused", now=1001)
+        (folder / "during-pause").touch()
+        other.set_state(job_id, "enabled", now=1002)
+        return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "trigger_cursor", crossing_pause)
+        assert watcher.look(now=1000) == 0
+    assert read(job) is None and queued_events(store, job) == []
+    assert watcher.look(now=1010) == 0
+    (folder / "new").touch()
+    assert watcher.look(now=1020) == 1
+    assert [event["name"] for event in queued_events(store, job)] == ["new"]
+
+
+@pytest.mark.parametrize("stage", ["headers", "body"])
+@pytest.mark.parametrize("limit", [1, 10])
+@pytest.mark.parametrize("read_first", [True, False], ids=["recent", "watch"])
+def test_refused_uid_does_not_block_the_next_uid_and_is_repaired_exactly_once(tmp_path, stage, limit, read_first):
+    from test_mail163_imap import MalformedMessageImap
+
+    from agent.mail163.imap_client import Imap163Client
+
+    class Refused(MalformedMessageImap):
+        def uid(self, command, *args):
+            if self.mode == "rejected_headers" and args[0] == "40" and "HEADER.FIELDS" in str(args[-1]):
+                return b"NO", [b"private fixture"]
+            return super().uid(command, *args)
+
+    peer = Refused("rejected_" + stage)
+    config = replace(mail_config(tmp_path), sync_limit=limit)
+
+    def service():
+        return MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "mail", "from": "example.com"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=service).look()
+
+    peer.search_data = [b""]
+    assert look() == 0
+    cursor = store.trigger_cursor(job)
+    if read_first:
+        peer.search_data = [b"40"]
+        assert look() == 0 and store.trigger_cursor(job) == cursor
+    peer.search_data = [b"40 41"]
+    if read_first:
+        assert service().recent()["items"][0]["uid"] == 41
+        # Only the refused UID remains to be fetched. This is still a failed
+        # sync even though the cache has a new, verified message.
+        refused = service().sync()
+        assert refused.status == "failed" and refused.folders[0].error_code == "protocol_error"
+    assert sum(look() for _ in range(4)) == 1
+    assert [event["uid"] for event in queued_events(store, job)] == [41]
+    cached = service().read("INBOX", 40, refresh=False)["item"]
+    assert cached["warnings"] and "private fixture" not in str(cached)
+    if stage == "body":
+        assert (cached["subject"], cached["sender"]) == ("Broken message", "broken@example.com")
+    peer.mode = "healthy"
+    assert look() == 1 and look() == 0
+    assert [event["uid"] for event in queued_events(store, job)] == [41, 40]
+    assert service().read("INBOX", 40, refresh=False)["item"]["body_text"] == "good"
+
+
+@pytest.mark.parametrize("stage", ["headers", "body"])
+def test_a_persistently_refused_fetch_does_not_stall_later_pages_of_verified_mail(tmp_path, stage):
+    store, box = JobStore(tmp_path / "home"), Mailbox(tmp_path)
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=box.service).look()
+
+    box._publish()
+    assert look() == 0
+    good = list(range(2, MAX_EVENTS + 5))
+    box.deliver(1, "sender@example.org", "refused")
+    box.messages[1] = replace(box.messages[1], fetch_error=stage, warnings=(FETCH_REFUSED,))
+    for uid in good:
+        box.deliver(uid, "sender@example.org", str(uid))
+    assert [look(), look(), look()] == [MAX_EVENTS, len(good) - MAX_EVENTS, 0]
+    assert [event["uid"] for event in queued_events(store, job)] == good
+    assert box.service().folder_state("INBOX").last_error_code == "protocol_error"
+    box.deliver(1, "sender@example.org", "repaired")
+    assert look() == 1 and look() == 0
+    assert [event["uid"] for event in queued_events(store, job)] == [*good, 1]
+
+
+@pytest.mark.parametrize("previous", ["none", "renumber", "resume"])
+def test_a_failed_retry_cannot_establish_a_watch_baseline_from_cached_mail(tmp_path, previous):
+    store, box = JobStore(tmp_path / "home"), Mailbox(tmp_path)
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=box.service).look()
+
+    if previous != "none":
+        box._publish()
+        assert look() == 0
+        if previous == "renumber":
+            box.renumber(box.validity + 1)
+        else:
+            store.set_state(job, "paused")
+            store.set_state(job, "enabled")
+    cursor = store.trigger_cursor(job)
+    box.deliver(1, "sender@example.org", "refused")
+    box.messages[1] = replace(box.messages[1], fetch_error="body", warnings=(FETCH_REFUSED,))
+    box.deliver(2, "sender@example.org", "old")
+    assert box.service().recent()["items"]
+    assert look() == 0 and store.trigger_cursor(job) == cursor
+    box.deliver(1, "sender@example.org", "repaired")
+    assert look() == 0 and store.trigger_cursor(job) != cursor
+    box.deliver(3, "sender@example.org", "new")
+    assert look() == 1 and look() == 0
+    assert [event["uid"] for event in queued_events(store, job)] == [3]
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_invalid_mime_word_keeps_its_message_and_next_uid_without_repeating_notices(tmp_path, limit):
+    from test_mail163_imap import MalformedMessageImap
+    from agent.mail163.imap_client import Imap163Client
+
+    peer = MalformedMessageImap("bad_encoded_word")
+    config = replace(mail_config(tmp_path), sync_limit=limit)
+    store = JobStore(tmp_path / "home")
+    job = reminder(store, tmp_path, {"type": "mail"})["id"]
+
+    def service():
+        return MailService(config, client_factory=lambda c: Imap163Client(c, connection_factory=lambda *_: peer))
+
+    def look():
+        return TriggerWatcher(JobStore(store.home), mail_service=service).look()
+
+    peer.search_data = [b""]
+    assert look() == 0
+    peer.search_data = [b"40 41"]
+    assert sum(look() for _ in range(3)) == 2
+    assert [event["uid"] for event in queued_events(store, job)] == [40, 41]
+    cached = service().read("INBOX", 40, refresh=False)["item"]
+    assert cached["subject"] == "Invoice =?utf-8?B?A?= pending"
+    assert cached["warnings"] and cached["body_text"] == "good"
+    assert service().read("INBOX", 41, refresh=False)["item"]["subject"] == "Status ✓"
+    assert len(tick(JobStore(store.home))["executed"]) == 2
+    assert not look() and not tick(JobStore(store.home))["executed"]

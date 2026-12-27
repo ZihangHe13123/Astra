@@ -162,3 +162,20 @@ test("turn_changes from another session is ignored until the current session rep
     assert.equal(occurrences(h.latestFrame(), "✎ 本轮"), 1, h.latestFrame());
   } finally { h.app.unmount(); }
 });
+
+test("reports on a regenerated branch are shown, while a late main report is ignored", async () => {
+  const h = await setup();
+  try {
+    h.child.event(SESSION_INFO);
+    h.child.event({ type: "history", session_id: SESSION_INFO.name, branch_id: "fork",
+      storage_scope: "opaque-storage", mode: "work", messages: [] });
+    await settle();
+    h.child.event(turnChanges({ session_id: "opaque-storage", files: [file("branch.txt")] }));
+    h.child.event(turnChanges({ files: [file("late-main.txt")] }));
+    await settle();
+    h.child.event({ type: "done" });
+    await settle();
+    assert.match(h.display(), /branch\.txt/);
+    assert.doesNotMatch(h.display(), /late-main\.txt/);
+  } finally { h.app.unmount(); }
+});

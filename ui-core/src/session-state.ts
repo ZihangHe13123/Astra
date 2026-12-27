@@ -8,7 +8,7 @@ import { approvalTierFromStatus } from "./approval-tier.js";
 import { delegateActive, reduceDelegateEvent, type DelegateView } from "./delegates.js";
 import { reduceToolPreparation, type ToolPreparation } from "./tool-preparation.js";
 import type { TurnChangesEventData } from "./turn-changes.js";
-import { earlierTaskEvent, taskStartOf, terminalTaskStatus, unscopedDoneDuringTask, type TaskStart } from "./backend-protocol.js";
+import { approvalEnded, earlierTaskEvent, sessionStorageScope, taskStartOf, terminalTaskStatus, unscopedDoneDuringTask, withApprovalOwner, type TaskStart } from "./backend-protocol.js";
 
 /** Saved tool results as rows, for an opened conversation and for one that is only read. */
 export function restoredTools(results: UIEvent[] | undefined, revision: number): UIEvent[] {
@@ -25,6 +25,8 @@ export type Message = {
   run_id?: string;
   /** A routine compaction receipt can be shown with tool activity. Warnings stay visible. */
   completedCompaction?: boolean;
+  /** Keep the original transcript for copying and terminal clients. A peer name can itself contain punctuation. */
+  peer?: { who: string; status: string; bodyStart: number; truncated?: boolean; delivery?: { task_id: string; delivery_id: string } };
   stream_id?: string; source_ref?: { index: number; digest: string };
   submissionState?: "pending" | "accepted" | "rejected" | "unknown"; submissionError?: string;
 };
@@ -41,6 +43,7 @@ export type SessionState = {
   preparation?: ToolPreparation;
   responseVersions?: ResponseVersions; responseOperation?: ResponseOperation; regeneration?: ResponseRegeneration;
   branchId?: string;
+  storageScope?: string;
   /** The current task's start in the event journal, for telling an earlier task's late replay apart. */
   taskStart?: TaskStart;
   /** Earlier calls cannot receive a new turn's progress or results, even if the provider reuses an id. */
@@ -62,26 +65,47 @@ export function plainText(text: string): string {
   return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "");
 }
 /** A provider id identifies a call within a batch, not across the conversation. */
-function latestTool(state: SessionState, callId?: string): number {
+function latestTool(state: SessionState, callId?: string, opening?: string): number {
   if (!callId) return -1;
-  for (let i = state.tools.length - 1; i >= (state.turnToolStart ?? 0); i--) {
-    if (state.tools[i].call_id === callId && !state.tools[i].historical) return i;
+  const first = opening ? 0 : state.turnToolStart ?? 0;
+  for (let i = state.tools.length - 1; i >= first; i--) {
+    const tool = state.tools[i];
+    if (tool.call_id === callId && !tool.historical && (!opening || tool.opening_event_id === opening)) return i;
   }
   return -1;
+}
+
+/** Tool results are volatile. A terminal task proves that its foreground calls are no
+ * longer running, not that they succeeded. Workers and processes have their own receipts. */
+function closeForegroundCalls(state: SessionState, taskId: string, before?: number) {
+  // A replayed start or end can arrive after the next attempt's calls, even under the same task id.
+  const unresolved = (tool: UIEvent) => tool.status === "running"
+    && (tool.owner_task === taskId || tool.inferred_owner && before !== undefined && tool.opening_cursor < before)
+    && (before === undefined || tool.opening_cursor === undefined || tool.opening_cursor < before);
+  if (state.tools.some(unresolved)) {
+    state.tools = state.tools.map(tool => unresolved(tool) ? { ...tool, status: "unconfirmed", closed_cursor: before, progress: undefined } : tool);
+  }
 }
 const PEER_STATES: Record<string, string> = {
   submitted: "新任务", working: "进行中", "input-required": "有问题要问", completed: "交回结果", accepted: "核对过了",
   failed: "没做成", rejected: "没有接", canceled: "撤回",
 };
 /** Where a task between two sessions stands: "completed" is only what the session that did it says. */
-function peerState(event: UIEvent): string {
-  return event.note === "stopped" ? "没做完，停下了" : PEER_STATES[event.state] ?? event.state;
+export function peerState(state: string, note?: string): string {
+  return note === "stopped" ? "没做完，停下了" : PEER_STATES[state] ?? state;
 }
 
 export function projectEvent(previous: SessionState, event: UIEvent): SessionState {
   const state: SessionState = { ...previous, revision: previous.revision + 1 };
+  if ((event.type === "delegate_status" || event.type === "turn_changes") && state.session) {
+    const scope = sessionStorageScope(state.session, state.branchId, state.storageScope);
+    if (event.session_id ? event.session_id !== scope : (state.branchId ?? "main") !== "main") return state;
+  }
   // An earlier task's late replay leaves the current task, its turn and its preview alone.
-  const earlierTask = earlierTaskEvent(previous.taskStart, event);
+  // A later status also establishes order when its task_started frame was lost.
+  const earlierTask = earlierTaskEvent(previous.taskStart, event)
+    || (event.type === "task_started" || event.type === "task_status" || event.type === "tool_calls")
+      && event.replayed && previous.info.task_status?.cursor > event.cursor;
   if (unscopedDoneDuringTask(event, previous.info.task_status?.task)) return state;
   if (!earlierTask) {
     state.preparation = reduceToolPreparation(previous.preparation, event);
@@ -89,10 +113,11 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
   // Configuration and diagnostics do not turn a blank page into a conversation.
   if (["gui_user", "task_started", "chunk", "reasoning", "tool_calls"].includes(event.type)
       || event.type === "history" && event.messages?.length) state.isDraft = false;
-  const append = (role: string, content: string, id?: string) => {
+  const append = (role: string, content: string, id?: string, peer?: Message["peer"]) => {
     if (!content) return;
     state.serial++;
     state.messages = [...state.messages, { id: id || `${state.id}:${state.serial}`, role, content,
+      ...(peer ? { peer } : {}),
       timestamp: typeof event.timestamp === "number" ? event.timestamp : Date.now() / 1000,
       ...(event.type === "approval_shadow_status" ? { localOnly: true } : {}),
       ...(event.type === "context_compaction" && event.status === "completed" && !compactionOverTarget(event as ContextCompactionEvent) ? { completedCompaction: true } : {}),
@@ -208,7 +233,17 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.session = event.session_id || state.session; state.stream = ""; break;
     case "task_started":
       if (earlierTask) break;
+      // The foreground is single-writer. A later start (including /resume under the same id)
+      // is a boundary even if the previous attempt's final event has not been replayed yet.
+      if (event.task?.id && event.cursor > (state.taskStart?.cursor ?? 0)) {
+        closeForegroundCalls(state, state.taskStart?.id ?? event.task.id, event.cursor);
+      }
       if (!event.replayed) state.turnToolStart = state.tools.length;
+      else if (event.task?.id) {
+        // A legacy batch received before its start was provisionally attributed to the previous task.
+        state.tools = state.tools.map(tool => tool.inferred_owner && tool.status === "running" && tool.opening_cursor > event.cursor
+          ? { ...tool, owner_task: event.task.id } : tool);
+      }
       state.busy = true; state.stream = ""; state.info = { ...state.info, task_status: event }; state.taskStart = taskStartOf(event); break;
     case "task_status":
       if (!earlierTask) {
@@ -222,7 +257,8 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       // A finished task cannot be waiting for its own approvals or questions, even if their resolution
       // never arrived. A timed question it left pending stays answerable until the backend expires it.
       if (terminalTaskStatus(event.task?.status) && event.task?.id) {
-        state.approvals = state.approvals.filter(a => a.owner_task !== event.task.id);
+        closeForegroundCalls(state, event.task.id, event.cursor);
+        state.approvals = state.approvals.filter(a => !approvalEnded(a, event.task.id, event.cursor));
         state.questions = state.questions.filter(q => q.task_id !== event.task.id || q.state === "pending");
       }
       break;
@@ -245,11 +281,15 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     }
     case "tool_calls":
-      state.stream = "";
+      if (!earlierTask && !event.unconfirmed) { state.stream = ""; state.busy = true; }
       // Consecutive batches can share a placement when the model emits no text between them.
       state.tools = [...state.tools, ...(event.calls || []).map((c: UIEvent, i: number) => ({ ...c, type: "tool_calls",
-        row_id: `${state.revision}:${i}`, batch_id: `live:${state.revision}`, call_id: c.id, status: "running", after_message: place(), started_at: Date.now() / 1000 }))];
-      state.busy = true; break;
+        owner_task: event.owner_task ?? state.info.task_status?.task?.id,
+        inferred_owner: event.owner_task === undefined, closed_cursor: event.closed_cursor,
+        opening_cursor: event.cursor, opening_event_id: event.event_id,
+        row_id: `${state.revision}:${i}`, batch_id: `live:${state.revision}`, call_id: c.id, status: event.unconfirmed ? "unconfirmed" : "running",
+        after_message: place(), started_at: Date.now() / 1000 }))];
+      break;
     case "tool_progress": {
       const index = latestTool(state, event.call_id);
       if (index < 0 || state.tools[index].status !== "running") break;
@@ -258,24 +298,23 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     }
     case "tool_result": {
-      const index = latestTool(state, event.call_id);
-      if (index >= 0 && state.tools[index].status !== "running") break; // duplicate receipt
+      let index = event.unbound ? -1 : latestTool(state, event.call_id, event.opening_event_id);
+      // A legacy receipt beyond the terminal cursor may be from a later, missed opening.
+      if (!event.opening_event_id && event.cursor > state.tools[index]?.closed_cursor) index = -1;
+      if (index >= 0 && !["running", "unconfirmed"].includes(state.tools[index].status)) break; // duplicate receipt
       const result_index = state.tools.reduce((max, t) => Math.max(max, Number(t.result_index) || 0), 0) + 1;
       const result = { ...event, result_index, status: event.error ? "failed" : "completed" };
       state.tools = state.tools.slice();
       if (index >= 0) state.tools[index] = { ...state.tools[index], ...result };
       else state.tools.push({ ...result, row_id: `${state.revision}:0`, after_message: place() });
-      state.stream = "";
+      if (index < 0 || index >= (state.turnToolStart ?? 0)) state.stream = "";
       if (!event.call_id) append(event.error ? "error" : "tool", plainText(event.error || event.output || ""));
       break;
     }
     case "tool_approval_request": {
-      // A call of the running turn belongs to its task. A background worker's call is not in the
-      // conversation's tool list and may outlive the turn, so it is ended only by its own resolution.
-      const task = state.info.task_status?.task;
-      const owned = ["pending", "running", "cancelling"].includes(task?.status) && event.call_id
-        && state.tools[latestTool(state, event.call_id)]?.status === "running";
-      state.approvals = [...state.approvals.filter(a => a.request_id !== event.request_id), owned ? { ...event, owner_task: task.id } : event];
+      const currentCall = state.tools[latestTool(state, event.call_id)]?.status === "running";
+      state.approvals = [...state.approvals.filter(a => a.request_id !== event.request_id),
+        withApprovalOwner(event, state.info.task_status?.task, currentCall)];
       break;
     }
     case "approval_resolved":
@@ -302,7 +341,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       append("error", event.reason); notice(); break;
     case "process_status": state.processes = { ...state.processes, [event.process_id]: event }; break;
     case "delegate_status":
-      if (!event.session_id || !state.session || event.session_id === state.session) state.delegates = reduceDelegateEvent(state.delegates, event as Partial<DelegateView>);
+      state.delegates = reduceDelegateEvent(state.delegates, event as Partial<DelegateView>);
       break;
     case "agent_team": {
       state.teams = Object.fromEntries(reduceAgentTeamEvent(Object.values(state.teams),
@@ -323,6 +362,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     }
     case "steering": break; // The submitted user message is already present.
     case "approval_storage_unavailable":
+    case "attachment_notice":
     case "gui_notice": append("system", event.message); break;
     case "approval_shadow_status":
       if (event.error) append("error", event.error);
@@ -336,8 +376,16 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     }
     // Another Astra session on this computer: shown as a notice, never as the user's words.
-    case "peer_message":
-      append("system", `${event.direction === "in" ? "来自" : "发给"} ${event.peer}（${peerState(event)}）：${event.text}`); break;
+    case "peer_message": {
+      const who = `${event.direction === "in" ? "来自" : "发给"} ${event.peer}`;
+      const status = peerState(event.state, event.note);
+      const prefix = `${who}（${status}）：`;
+      const delivery = event.direction === "in" && event.state === "completed" && event.task_id && event.delivery_id
+        ? { task_id: event.task_id, delivery_id: event.delivery_id } : undefined;
+      append("system", prefix + event.text, undefined, { who, status, bodyStart: prefix.length,
+        ...(event.truncated ? { truncated: true } : {}), ...(delivery ? { delivery } : {}) });
+      break;
+    }
     // Background work ended after the reply: the turn Astra starts for it, or why it waits for the user.
     case "learning_review":
     case "background_wakeup": append("system", event.message); break;
@@ -373,10 +421,19 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     default: state.info = { ...state.info, [event.type]: event }; break;
   }
-  if (state.info.working_memory && (previous.session !== state.session || previous.mode !== state.mode
-      || (previous.branchId ?? "main") !== (state.branchId ?? "main") || event.type === "backend_hello")) {
+  if (previous.session !== state.session || previous.mode !== state.mode
+      || (previous.branchId ?? "main") !== (state.branchId ?? "main")) {
+    const { working_memory: _plan, turn_changes: _changes, ...info } = state.info;
+    state.info = info;
+    state.storageScope = undefined;
+    state.turnChanges = [];
+    if (event.type !== "history") state.delegates = {};
+  } else if (event.type === "backend_hello" && state.info.working_memory) {
     const { working_memory: _plan, ...info } = state.info;
     state.info = info;
+  }
+  if ((event.type === "session_info" || event.type === "history") && event.storage_scope) {
+    state.storageScope = event.storage_scope;
   }
   return state;
 }

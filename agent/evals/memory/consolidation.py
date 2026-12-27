@@ -4,13 +4,14 @@ Worlds with a ``consolidation`` block are seeded with some records left out,
 so the archive is ahead of memory. A pass reads the whole archive with the
 configured model, and its proposals are scored against the expected changes:
 hit (text matches every keyword group), revised (the expected memory was
-revised rather than duplicated), and extra (proposals matching nothing
-expected). Worlds without expectations measure restraint.
+revised rather than duplicated), and extra (proposals left over after
+one-to-one matching). Worlds without expectations measure restraint.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,23 +36,60 @@ def _matches(proposal: dict[str, Any], expect: ConsolidationExpect, record_ids: 
     return all(any(normalize(word) in text for word in group) for group in expect.must)
 
 
+def _assign(costs: list[dict[int, int]]) -> dict[int, int]:
+    """Maximize distinct hits and, among those assignments, in-place revisions."""
+    assigned: dict[int, int] = {}
+    owner: dict[int, int] = {}
+    # Each cheapest augmenting path adds one hit. Moving a proposal away
+    # from its old expectation refunds the previous cost of that match.
+    while True:
+        queue = deque(i for i in range(len(costs)) if i not in assigned)
+        distance = {i: 0 for i in queue}
+        parent: dict[int, tuple[int, int]] = {}
+        best: tuple[int, int, int] | None = None
+        while queue:
+            i = queue.popleft()
+            for j, cost in costs[i].items():
+                total = distance[i] + cost
+                previous = owner.get(j)
+                if previous is None:
+                    if best is None or total < best[0]:
+                        best = (total, i, j)
+                else:
+                    total -= costs[previous][j]
+                    if previous not in distance or total < distance[previous]:
+                        distance[previous] = total
+                        parent[previous] = (i, j)
+                        queue.append(previous)
+        if best is None:
+            return assigned
+        _, i, j = best
+        while True:
+            assigned[i], owner[j] = j, i
+            if i not in parent:
+                break
+            i, j = parent[i]
+
+
 def score_world(proposals: list[dict[str, Any]], expects: tuple[ConsolidationExpect, ...],
                 record_ids: dict[str, str]) -> dict[str, Any]:
-    results, used = [], set()
+    costs = []
     for expect in expects:
-        found = next((index for index, item in enumerate(proposals) if _matches(item, expect, record_ids)), None)
-        revised = None
-        if expect.revises:
-            target = record_ids.get(expect.revises, "")
-            revision_actions = ("revise", "standing") if expect.standing else ("revise",)
-            revised = (found is not None and proposals[found].get("memory_id") == target
-                       and proposals[found]["action"] in revision_actions)
-        if found is not None:
-            used.add(found)
+        target = record_ids.get(expect.revises) if expect.revises else None
+        actions = ("revise", "standing") if expect.standing else ("revise",)
+        costs.append({
+            j: 0 if target and item.get("memory_id") == target and item.get("action") in actions else 1
+            for j, item in enumerate(proposals) if _matches(item, expect, record_ids)
+        })
+    assigned = _assign(costs)
+    results = []
+    for i, expect in enumerate(expects):
+        found = assigned.get(i)
+        revised = (found is not None and costs[i][found] == 0) if expect.revises else None
         results.append({"must": [list(group) for group in expect.must], "revises": expect.revises,
                         "hit": found is not None, "revised": revised,
                         **({"standing": expect.standing} if expect.standing else {})})
-    return {"expected": results, "extra": len(proposals) - len(used)}
+    return {"expected": results, "extra": len(proposals) - len(assigned)}
 
 
 def host_offset_at(moment: datetime) -> timedelta:

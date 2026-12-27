@@ -1548,6 +1548,7 @@ final class SystemActionPerformer: ActionProviding {
     private let webContentProbe: ((AXUIElement) -> Bool)?
     private let axTextWriteMemory: AXTextWriteEffectMemory?
     private let keyboardOnlyTextProcess: ((pid_t) -> Bool)?
+    private let keyboardLayout: KeyboardLayout.Reader
 
     init(
         state: @escaping () throws -> ActionTargetState,
@@ -1570,8 +1571,10 @@ final class SystemActionPerformer: ActionProviding {
         textCompositionProbe: @escaping (ActionElement) -> AXTextComposition = AXTextComposition.observe,
         webContentProbe: ((AXUIElement) -> Bool)? = nil,
         axTextWriteMemory: AXTextWriteEffectMemory? = nil,
-        keyboardOnlyTextProcess: ((pid_t) -> Bool)? = nil
+        keyboardOnlyTextProcess: ((pid_t) -> Bool)? = nil,
+        keyboardLayout: @escaping KeyboardLayout.Reader = KeyboardLayout.current
     ) {
+        self.keyboardLayout = keyboardLayout
         self.webContentProbe = webContentProbe
         self.axTextWriteMemory = axTextWriteMemory
         self.keyboardOnlyTextProcess = keyboardOnlyTextProcess
@@ -2074,11 +2077,28 @@ final class SystemActionPerformer: ActionProviding {
             // 「测试」与「abc」都送进了 Safari 网页输入框（AX value 可见、发送按钮由灰变黑）。
             // 真实按键码反而会被输入法截走候选，故形态仍由 role 白名单决定（在白名单 ⇒ unicode）。
             // 另见 `ActionTests` 的 unsafeInputMethodSkipsAXWriteAndPostsUnicodeText。
-            try postUnicode(text, preferPhysicalKeys: !current.supportsAXSelectedTextWrite)
+            let physical = !current.supportsAXSelectedTextWrite && layoutAllowsTextMutation
+            let layout = physical ? keyboardLayout() : nil
+            if physical {
+                _ = try revalidateKeyboardTarget(action.verifiedElement, observeOnly: true)
+                try validateMutation()
+            }
+            try postUnicode(text, layout: layout)
             return ActionPerformance(inputStarted: true)
         case .keypress:
+            let modifiers = action.source.modifiers
+            guard let key = action.source.key, key.lowercased() != "v" || !modifiers.contains("command"),
+                  let code = KeyboardLayout.shortcut(key, command: modifiers.contains("command"),
+                                                     shift: modifiers.contains("shift"), read: keyboardLayout)
+            else { throw ActionPerformFailure(error: .invalidAction, inputStarted: false) }
             _ = try revalidateKeyboardTarget(action.verifiedElement)
-            try postKey(action.source.key ?? "", modifiers: action.source.modifiers)
+            // Focusing a document can switch its preferred keyboard layout.
+            guard KeyboardLayout.shortcut(key, command: modifiers.contains("command"),
+                                          shift: modifiers.contains("shift"), read: keyboardLayout) == code else {
+                throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
+            }
+            try validateMutation()
+            try postKey(code, modifiers: modifiers)
             return ActionPerformance(inputStarted: true)
         case .scroll:
             guard let point = action.screenPoint else { throw ActionPerformFailure(error: .invalidAction, inputStarted: false) }
@@ -2132,12 +2152,12 @@ final class SystemActionPerformer: ActionProviding {
         }
     }
 
-    private func postUnicode(_ text: String, preferPhysicalKeys: Bool) throws {
+    private func postUnicode(_ text: String, layout: KeyboardLayout?) throws {
         guard text.unicodeScalars.count <= maximumNativeTextCharacters else {
             throw ActionPerformFailure(error: .invalidAction, inputStarted: false)
         }
         try requireSyntheticInputAccess()
-        if !preferPhysicalKeys {
+        guard let layout else {
             let units = Array(text.utf16)
             try postBalanced(
                 down: .unicodeKeyDown(units),
@@ -2150,7 +2170,7 @@ final class SystemActionPerformer: ActionProviding {
         for character in text {
             let units = Array(String(character).utf16)
             let events: (SyntheticInputEvent, SyntheticInputEvent)
-            if let (keyCode, flags) = physicalKey(for: character) {
+            if let (keyCode, flags) = layout.typing(character) {
                 events = (
                     .virtualKeyDown(keyCode, flags),
                     .virtualKeyUp(keyCode, flags)
@@ -2174,37 +2194,7 @@ final class SystemActionPerformer: ActionProviding {
         }
     }
 
-    private func physicalKey(for character: Character) -> (CGKeyCode, CGEventFlags)? {
-        let value = String(character)
-        guard value.utf8.count == 1, let byte = value.utf8.first else { return nil }
-        if byte >= Character("a").asciiValue!, byte <= Character("z").asciiValue!,
-           let keyCode = keyCodes[value]
-        {
-            return (keyCode, [])
-        }
-        if byte >= Character("A").asciiValue!, byte <= Character("Z").asciiValue!,
-           let keyCode = keyCodes[value.lowercased()]
-        {
-            return (keyCode, .maskShift)
-        }
-        if (byte >= Character("0").asciiValue! && byte <= Character("9").asciiValue!) || value == " " {
-            return keyCodes[value == " " ? "space" : value].map { ($0, []) }
-        }
-        if let keyCode = keyCodes[value] { return (keyCode, []) }
-        let shifted: [String: String] = [
-            "!": "1", "@": "2", "#": "3", "$": "4", "%": "5",
-            "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
-            "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\",
-            ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/",
-        ]
-        return shifted[value].flatMap { keyCodes[$0] }.map { ($0, .maskShift) }
-    }
-
-    private func postKey(_ key: String, modifiers: [String]) throws {
-        guard key.lowercased() != "v" || !modifiers.contains("command") else {
-            throw ActionPerformFailure(error: .invalidAction, inputStarted: false)
-        }
-        guard let keyCode = keyCodes[key.lowercased()] else { throw ActionPerformFailure(error: .invalidAction, inputStarted: false) }
+    private func postKey(_ keyCode: CGKeyCode, modifiers: [String]) throws {
         let flags = modifiers.reduce(CGEventFlags()) { result, name in
             switch name {
             case "command": return result.union(.maskCommand)
@@ -2287,16 +2277,6 @@ final class SystemActionPerformer: ActionProviding {
             throw ActionExecutionError.helperFailed
         }
     }
-
-    private let keyCodes: [String: CGKeyCode] = [
-        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
-        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
-        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
-        "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
-        "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "delete": 51, "escape": 53,
-        "left": 123, "right": 124, "down": 125, "up": 126,
-    ]
 }
 
 func secureActionIdentity(role: BoundedAXStringResult, subrole: BoundedAXStringResult) -> Bool {

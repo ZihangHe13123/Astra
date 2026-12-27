@@ -204,6 +204,17 @@ def mcp_tool_names(
     return names
 
 
+def _stdio_log_name(server: str) -> str:
+    """One portable component, stable across restarts and case-insensitive filesystems."""
+    if re.fullmatch(r"[a-z0-9_-]{1,64}", server):
+        return f"mcp-{server}.log"
+    label = _SAFE_NAME.sub("_", server).strip("_")[:40] or "server"
+    digest = hashlib.sha256(server.encode("utf-8", "surrogatepass")).hexdigest()[:20]
+    # The dot separates this namespace from unchanged names, even if a
+    # literal server name happens to contain the same sanitized prefix.
+    return f"mcp-{label}.{digest}.log"
+
+
 def _quoted(name: str, limit: int = 80) -> str:
     """A server's own name for something, safe to show: quoted, escaped and bounded."""
     if len(name) > limit:
@@ -692,12 +703,17 @@ class MCPManager:
             # into the TUI frontend as [backend] noise.
             log_dir = Path(os.getenv("AGENT_LOG_DIR", ".logs"))
             log_dir.mkdir(parents=True, exist_ok=True)
-            errlog_path = log_dir / f"mcp-{name}.log"
-            errlog_file = errlog_path.open("a", encoding="utf-8")
-            started_at = __import__("datetime").datetime.now().isoformat()
-            errlog_file.write(f"\n--- MCP server '{name}' started at {started_at} ---\n")
-            errlog_file.flush()
+            errlog_path = log_dir / _stdio_log_name(name)
+            if errlog_path.is_symlink() or (errlog_path.exists() and not errlog_path.is_file()):
+                raise OSError("MCP log must be a regular file")
+            errlog_file = open(
+                errlog_path, "a", encoding="utf-8",
+                opener=lambda path, flags: os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600),
+            )
             stack.callback(errlog_file.close)
+            started_at = __import__("datetime").datetime.now().isoformat()
+            errlog_file.write(f"\n--- MCP server {_quoted(name)} started at {started_at} ---\n")
+            errlog_file.flush()
             streams = await stack.enter_async_context(stdio_client(params, errlog=errlog_file))
         elif transport in {"http", "streamable-http"}:
             from mcp.client.streamable_http import streamablehttp_client

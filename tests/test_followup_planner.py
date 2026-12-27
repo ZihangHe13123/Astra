@@ -618,3 +618,33 @@ def test_one_message_can_support_distinct_commitments_and_repeat_safely(store):
     assert response["rejected"] == {"duplicate": 1}
     assert [(r["what"], r["event_at"]) for r in store.list_items(NOW)["open"]] == [
         ("面试", NOW+2*3600), ("交论文", NOW+7*3600), ("面试", NOW+8*3600)]
+
+
+@pytest.mark.parametrize(("event_at", "explicit", "expected", "adjustments"), [
+    ("2026-12-13 10:00", "", "2026-12-12 10:00", {}),
+    ("2026-12-09 10:00", "", "2026-12-08 10:00", {}),
+    ("2026-12-13 12:30", "", "2026-12-12 12:30", {}),
+    ("2026-12-13 23:30", "", "2026-12-13 08:00", {"quiet_shift": 1}),
+    ("2026-12-04 10:00", "", "2026-12-04 08:02", {"late_plan": 1}),
+    ("2026-12-13 10:00", "2026-12-13 09:30", "2026-12-13 09:30", {}),
+])
+def test_rescheduling_inherits_the_lead_time_unless_a_new_plan_is_given(store, event_at, explicit, expected, adjustments):
+    ident, new = _planned_event(store)
+    change = {"id": ident, "evidence": [new], "event_at": event_at}
+    if explicit:
+        change["plan"] = {"how": "push", "at": explicit}
+    outcome = run_plan(store, Script({"update": [change]}))
+    assert outcome["updated"] == 1 and outcome["rejected"] == adjustments
+    saved = store_at(store.jobs.home).item(ident)
+    assert (saved["event_at"], saved["plan_at"], saved["plan_how"]) == (ts(event_at), ts(expected), "push")
+
+
+def test_rescheduling_an_all_day_event_keeps_its_same_day_local_reminder(store):
+    ident, new = _planned_event(store)
+    with store.jobs.transaction() as db:
+        store.update_item(db, ident, {"event_at": ts("2026-12-11 00:00"), "all_day": True,
+                                      "plan_at": ts("2026-12-11 09:30")}, NOW - 100)
+    outcome = run_plan(store, Script({"update": [{"id": ident, "evidence": [new], "event_at": "2026-12-14"}]}))
+    assert outcome["updated"] == 1
+    saved = store_at(store.jobs.home).item(ident)
+    assert saved["all_day"] and saved["plan_at"] == ts("2026-12-14 09:30")

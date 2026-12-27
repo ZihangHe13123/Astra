@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import os
 import sys
 from dataclasses import dataclass
 from typing import ClassVar
@@ -456,7 +457,8 @@ def test_host_python_approval_previews_real_code_without_changing_execution_or_h
     assert len(requests) == 1
     request = requests[0]
     assert request["scope"] == (
-        "host-execution:python:" + hashlib.sha256(code.encode("utf-8")).hexdigest()
+        f"host-execution:python:{hashlib.sha256(os.fsencode(tmp_path.resolve())).hexdigest()}:"
+        + hashlib.sha256(code.encode("utf-8")).hexdigest()
     )
     preview = request["arguments"]["code"]
     assert preview.startswith("[代码已截断：省略 ")
@@ -662,6 +664,7 @@ def test_host_shell_session_prefix_does_not_reuse_for_separator_commands(
     assert "session_scope" not in requests[1]
     assert requests[1]["scope"] == (
         f"host-execution:shell:{environment}:"
+        + hashlib.sha256(os.fsencode(tmp_path.resolve())).hexdigest() + ":"
         + hashlib.sha256(compound.encode("utf-8")).hexdigest()
     )
     assert requests[1]["compound_command_count"] == 2
@@ -721,6 +724,7 @@ def test_host_shell_session_prefix_does_not_reuse_for_command_substitution(
     assert "session_scope" not in requests[1]
     assert requests[1]["scope"] == (
         f"host-execution:shell:{environment}:"
+        + hashlib.sha256(os.fsencode(tmp_path.resolve())).hexdigest() + ":"
         + hashlib.sha256(substituted.encode("utf-8")).hexdigest()
     )
     assert requests[1]["approval_title"] == "在受保护主机上运行 shell 命令"
@@ -776,6 +780,7 @@ def test_delegated_worker_does_not_auto_allow_separator_commands(
     assert "session_scope" not in requests[0]
     assert requests[0]["scope"] == (
         f"host-execution:shell:{environment}:"
+        + hashlib.sha256(os.fsencode(tmp_path.resolve())).hexdigest() + ":"
         + hashlib.sha256(compound.encode("utf-8")).hexdigest()
     )
     assert requests[0]["compound_command_count"] == 2
@@ -829,6 +834,7 @@ def test_delegated_worker_does_not_auto_allow_command_substitution(
     assert "session_scope" not in requests[0]
     assert requests[0]["scope"] == (
         f"host-execution:shell:{environment}:"
+        + hashlib.sha256(os.fsencode(tmp_path.resolve())).hexdigest() + ":"
         + hashlib.sha256(command.encode("utf-8")).hexdigest()
     )
     assert requests[0]["approval_title"] == "在受保护主机上运行 shell 命令"

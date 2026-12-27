@@ -1350,6 +1350,7 @@ class LocalComputerRuntime:
         expected_target_binding: ComputerSnapshotTargetBinding | None = None,
         resume_publication_id: str | None = None,
         subtree_ref: str = "",
+        fallback_snapshot: ComputerSnapshot | None = None,
     ):
         self._helper_started = True
         return await (await self._ensure_manager()).snapshot(
@@ -1357,7 +1358,8 @@ class LocalComputerRuntime:
             text_detail=text_detail,
             expected_target_binding=expected_target_binding,
             resume_publication_id=resume_publication_id,
-            **({"subtree_ref": subtree_ref} if subtree_ref else {}),
+            subtree_ref=subtree_ref,
+            fallback_snapshot=fallback_snapshot,
         )
 
     async def plan_actions(
@@ -3947,7 +3949,7 @@ def register_computer_tools(
                 scope,
                 text_detail=detail_mode,
                 expected_target_binding=expected_target_binding,
-                **({"subtree_ref": subtree_ref} if subtree_ref and "subtree_v1" in observation_capabilities(previous_ax_tree) else {}),
+                subtree_ref=subtree_ref if subtree_ref and "subtree_v1" in observation_capabilities(previous_ax_tree) else "",
             )
             if (
                 expected_target_binding is not None
@@ -4680,7 +4682,9 @@ def register_computer_tools(
                     # can register background panel refs only after returning focus.
                     try:
                         async with asyncio.timeout_at(observation_deadline):
-                            refreshed = await manager.snapshot("target_window", expected_target_binding=before_binding)
+                            refreshed = await manager.snapshot(
+                                "target_window", expected_target_binding=before_binding, fallback_snapshot=fresh,
+                            )
                             updated = await snapshot_result(
                                 refreshed, scope="target_window", action_result=result.result, actions=prepared.actions,
                                 action_observation=action_observation, choice_verification=goals,
@@ -4994,6 +4998,13 @@ def register_computer_tools(
         finally:
             resume_publication_owner = None
             catalog_target_operation_lock.release()
+
+    async def cleanup_resume(args: dict[str, Any]) -> None:
+        # Cancellation can skip the completion finalizer, even after the handler
+        # returned. A published result has already relinquished this ownership.
+        call_id = args["__permission_call_id"]
+        if resume_publication_owner == call_id:
+            await finalize_resume_publication(args, {}, call_id)
 
     async def computer_begin_takeover(snapshot_id: str, plan_ref: str):
         blocked = preflight()
@@ -6225,7 +6236,8 @@ def register_computer_tools(
     registry.register(ToolDef(
         "computer_resume", "Revalidate the handed-off target and return a fresh observation. After a targetless handoff, call it without refs to end user control unbound.", RESUME_SCHEMA, computer_resume,
         risk="write", approval="on_risk", replay="safe", result_persistence="request_local",
-        postcondition=verify_resume, completion_finalizer=finalize_resume_publication, **common,
+        postcondition=verify_resume, completion_finalizer=finalize_resume_publication,
+        permission_finalizer=cleanup_resume, **common,
     ))
     registry.register(ToolDef("computer_close", "Close Computer Use and erase session-local captures and grants.", EMPTY_SCHEMA, computer_close, risk="write", approval="never", replay="safe", **common))
     return manager

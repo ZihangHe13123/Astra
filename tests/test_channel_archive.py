@@ -353,3 +353,44 @@ def test_backfill_preview_sees_committed_wal_without_touching_its_files(tmp_path
         assert before == {path.name: path.read_bytes() for path in target.parent.iterdir()}
     finally:
         recall.close()
+
+
+@pytest.mark.parametrize(("stamps", "prior", "expected"), [
+    ([0, 120], [], [0, 120]),
+    ([0, 120], [0], [0, 120]),
+    ([0, 120], [120], [0, 120]),
+    ([0, 120], [119], [0, 119]),
+    ([0, 300, 1800], [220, 500], [220, 500, 1800]),
+    ([0, 0], [], [0]),
+    ([0, 301], [], [0, 301]),
+])
+def test_backfill_counts_each_repeated_message_once_even_after_partial_import(tmp_path, stamps, prior, expected):
+    source = tmp_path / "journals"
+    source.mkdir()
+    target = tmp_path / "archive.db"
+    session = "channel_weixin_private_sample"
+    journal = source / f"{session}.jsonl"
+    start = 1700000100.25
+    rows = []
+    for offset in stamps:
+        rows.extend([_message("user", "收到", start + offset),
+                     _message("assistant", "好", start + offset + 1)])
+    _journal(journal, rows)
+    original = journal.read_bytes()
+    if prior:
+        with closing(SessionRecall(target)) as recall:
+            recall.init_db()
+            sid = recall.get_or_create_session(session)
+            for offset in prior:
+                recall.log_message(sid, "user", "收 到", timestamp=start + offset)
+
+    preview, = _run_backfill(tmp_path, source, target)
+    _, applied = _run_backfill(tmp_path, source, target, apply=True)
+    _, repeated = _run_backfill(tmp_path, source, target, apply=True)
+    assert journal.read_bytes() == original and preview == applied
+    assert applied["user"] == len(expected) - len(prior) and applied["assistant"] == len(set(stamps))
+    assert repeated["user"] == repeated["assistant"] == 0
+    with closing(sqlite3.connect(target)) as db:
+        times = db.execute("SELECT timestamp FROM messages WHERE role='user' ORDER BY timestamp").fetchall()
+        assert [stamp - start for stamp, in times] == expected
+        assert db.execute("SELECT message_count FROM sessions").fetchall() == [(len(expected) + len(set(stamps)),)]

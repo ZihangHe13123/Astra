@@ -175,3 +175,39 @@ def test_context_model_repr_redacts_raw_locator_values():
     for rendered in (repr(candidate), repr(entry)):
         assert "session-secret-locator" not in rendered
         assert "4821" not in rendered
+
+
+@pytest.mark.parametrize("kind", ["directory", "worktree"])
+def test_cached_parent_yields_to_new_checkout_and_its_memory_scope(tmp_path, kind):
+    from agent.runtime.memory import MemoryStore
+
+    outer = tmp_path / "outer"
+    nested = outer / "library"
+    child = nested / "src"
+    child.mkdir(parents=True)
+    (outer / ".git/objects").mkdir(parents=True)
+    (outer / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    parent = resolve_workspace(outer)
+    memory = MemoryStore(tmp_path / "memory.db")
+    memory.remember(kind="preference", summary="outer-only", scope="project", workspace_key=parent.key)
+    for cwd in (child, nested):
+        assert resolve_workspace(cwd) == parent
+        assert "outer-only" in memory.format_core_prompt(resolve_workspace(cwd).key)
+
+    metadata = nested / ".git" if kind == "directory" else tmp_path / "metadata"
+    metadata.mkdir()
+    (metadata / "HEAD").write_text("ref: refs/heads/topic\n")
+    if kind == "worktree":
+        (metadata / "commondir").write_text("../common\n")
+        (nested / ".git").write_text(f"gitdir: {metadata}\n", encoding="utf-8")
+    else:
+        (metadata / "objects").mkdir()
+    hot = [resolve_workspace(cwd) for cwd in (child, nested)]
+    workspace.clear_workspace_cache()
+    assert hot == [resolve_workspace(cwd) for cwd in (child, nested)]
+    for identity in hot:
+        assert identity.root == str(nested.resolve())
+        assert "outer-only" not in memory.format_core_prompt(identity.key)
+    (nested / ".git").rename(nested / "retired")
+    assert resolve_workspace(child) == resolve_workspace(nested) == parent
+    assert "outer-only" in memory.format_core_prompt(resolve_workspace(child).key)

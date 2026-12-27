@@ -133,7 +133,7 @@ def _vector_read(
         backend = embedder.ready_embedder()
         if backend is None:
             return SourceResult("cold")
-        if embedder.uses_external_endpoint(backend):
+        if not embedder.endpoint_allowed(backend):
             return SourceResult("error", error_category="external_endpoint")
         try:
             encoded = encode_search_query(backend, query, deadline)

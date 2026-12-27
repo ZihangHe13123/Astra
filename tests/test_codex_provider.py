@@ -158,6 +158,57 @@ def test_max_uses_highest_advertised_effort_supported_by_endpoint():
     assert provider._body([], None, None, "account")["reasoning"]["effort"] == "max"
 
 
+@pytest.mark.parametrize("arguments", ["", " \t\n"])
+def test_blank_string_for_an_advertised_no_arg_tool_replays_as_an_empty_object(arguments):
+    from agent.runtime.tools.registry import ToolDef, ToolRegistry
+
+    signed_in()
+    registry = ToolRegistry()
+    schema = {"type": "object", "properties": {}}
+    registry.register(ToolDef("clock", "time", schema, lambda: "10:00"))
+    tool = {"type": "function", "function": {"name": "clock", "parameters": schema}}
+    thought = {"type": "reasoning", "encrypted_content": "opaque", "summary": []}
+    call = {"type": "function_call", "call_id": "c", "name": "clock", "arguments": arguments}
+    provider = CodexProvider(config(), transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, content=sse(*completed_items([thought, call])))))
+    reply = asyncio.run(provider.chat([], tools=[tool]))
+    [raw] = reply["tool_calls"]
+    normalized = registry.normalize_empty_call(raw)
+    assert normalized["arguments"] == "{}"
+    message = {"role": "assistant", **reply, "tool_calls": [normalized]}
+    _, replay = input_items([message], account="test-account", model="test-codex")
+    assert replay == [thought, {**call, "arguments": "{}"}]
+
+
+@pytest.mark.parametrize("case", ["no_schema", "required", "min_properties", "unknown", "missing", "null", "partial", "conflict"])
+def test_codex_blank_arguments_do_not_override_batch_or_stream_guards(case):
+    signed_in()
+    schema = {"type": "object", "properties": {}}
+    tool = {"type": "function", "function": {"name": "clock", "parameters": schema}}
+    call = {"type": "function_call", "call_id": "c", "name": "clock", "arguments": ""}
+    if case == "required":
+        schema["required"] = ["target"]
+    elif case == "min_properties":
+        schema["minProperties"] = 1
+    elif case == "no_schema":
+        del tool["function"]["parameters"]
+    elif case == "unknown":
+        call["name"] = "other"
+    elif case == "missing":
+        del call["arguments"]
+    elif case == "null":
+        call["arguments"] = None
+    elif case == "partial":
+        call["arguments"] = " {"
+    events = [terminal([call])]
+    if case == "conflict":
+        events.insert(0, {"type": "response.function_call_arguments.delta", "output_index": 0, "delta": "{"})
+    provider = CodexProvider(config(max_retries=0), transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, content=sse(*events))))
+    with pytest.raises(LLMResponseError, match="invalid_tool_arguments"):
+        asyncio.run(provider.chat([], tools=[tool]))
+
+
 def test_xhigh_runs_as_is_or_at_the_highest_level_below_it():
     def effort(levels):
         provider = CodexProvider(config(reasoning_effort="xhigh", reasoning_levels=levels))
@@ -522,3 +573,168 @@ def test_subscription_limit_never_falls_back_to_api():
     assert "usage limit" in failure.value.public_message
     assert "SENSITIVE" not in str(failure.value)
     assert seen == [codex_auth.BASE_URL + "/responses"]
+
+
+def test_incomplete_unicode_in_codex_text_does_not_shift_replayed_phases():
+    signed_in()
+    broken = "first \ud83d"
+    visible = r"first \ud83d"
+    events = [
+        {"type": "response.output_text.delta", "delta": broken},
+        terminal([message(broken, "commentary"), message("second")]),
+    ]
+
+    def handler(request):
+        return httpx.Response(200, content=sse(*events), headers={"content-type": "text/event-stream"})
+
+    async def run():
+        model = CodexProvider(config(), transport=httpx.MockTransport(handler))
+        return [e async for e in model.chat_stream([{"role": "user", "content": "test"}])]
+
+    output = asyncio.run(run())
+    assert "".join(e["content"] for e in output if e["type"] == "chunk") == visible + "second"
+    assert output[-1]["content"] == visible + "second"
+    stored = {"role": "assistant", "content": output[-1]["content"], STATE_KEY: output[-1][STATE_KEY]}
+    _, replayed = input_items([stored], account="test-account", model="test-codex")
+    assert [(item["phase"], item["content"][0]["text"]) for item in replayed] == [
+        ("commentary", visible), ("final_answer", "second"),
+    ]
+    json.dumps(replayed, ensure_ascii=False).encode("utf-8")
+
+
+def test_codex_signature_keeps_invalid_filename_bytes_distinct_from_literal_escapes():
+    def call(path):
+        return {"type": "function_call", "call_id": "c", "name": "read_file",
+                "arguments": json.dumps({"path": path})}
+
+    filename = "a\udcd6.txt"
+    completed = completed_response(response([call(filename)]), account="a", model="m")
+    assert completed["tool_calls"][0]["arguments"] == call(filename)["arguments"]
+    assert signature(completed) != signature({"tool_calls": [call(r"a\udcd6.txt")]})
+
+
+def test_refresh_403_keeps_signed_in_state_and_allows_later_retry():
+    signed_in(expires_at=0)
+    saved = codex_auth.auth_path().read_bytes()
+    replies = [httpx.Response(403, text="private-refusal"),
+               httpx.Response(200, json={"access_token": token(), "refresh_token": "rotated"})]
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: replies.pop(0))) as client:
+            with pytest.raises(codex_auth.CodexAuthError, match="403") as error:
+                await codex_auth.credentials(client=client)
+            assert "private" not in str(error.value)
+            assert codex_auth.auth_status()["connected"]
+            assert codex_auth.auth_path().read_bytes() == saved
+            assert (await codex_auth.credentials(client=client))["refresh_token"] == "rotated"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "after_catalog_401"])
+def test_timed_out_catalog_does_not_abandon_an_issued_rotation(monkeypatch, expired):
+    signed_in(**({"expires_at": 0} if expired else {}))
+    provider_id, record = provider_connections.connection_record("codex")
+    profile = provider_connections.record_profile(provider_id, record)
+    endpoint = model_catalog.ProviderEndpoint(provider_id, profile.provider_label, profile, inferred=True)
+    import threading
+    released, issued = threading.Event(), threading.Event()
+    client_class = httpx.AsyncClient
+    posts = []
+    used = []
+
+    async def handler(request):
+        if request.method == "GET":
+            return httpx.Response(401)
+        assert str(request.url) == codex_auth.TOKEN_URL
+        posts.append(request.method)
+        issued.set()
+        assert await asyncio.to_thread(released.wait, 5)
+        assert not used[-1].is_closed
+        return httpx.Response(200, json={"access_token": token(), "refresh_token": "rotated"})
+
+    def create(**kwargs):
+        kwargs.pop("proxy", None)
+        client = client_class(transport=httpx.MockTransport(handler), **kwargs)
+        used.append(client)
+        return client
+
+    monkeypatch.setattr(codex_auth.httpx, "AsyncClient", create)
+
+    async def run():
+        listing = asyncio.create_task(model_catalog.discover_endpoint(endpoint, force=True, timeout=0.25))
+        assert await asyncio.to_thread(issued.wait, 3)
+        try:
+            # The short listing deadline must not close the issuer's in-flight HTTP request.
+            result = await asyncio.wait_for(listing, timeout=2)
+            assert result.error_codes[provider_id] == "timeout"
+        finally:
+            released.set()
+        data = await asyncio.wait_for(codex_auth.credentials(), timeout=3)
+        assert posts == ["POST"]
+        assert data["refresh_token"] == "rotated"
+        assert codex_auth._read() == data
+        assert all(c.is_closed for c in used)
+
+    asyncio.run(run())
+
+
+def test_cancelled_refresh_and_logout_remain_serialized():
+    signed_in(expires_at=0)
+    started, finish = asyncio.Event(), asyncio.Event()
+    issued = []
+
+    async def handler(request):
+        issued.append(request.method)
+        started.set()
+        await finish.wait()
+        return httpx.Response(200, json={"access_token": token(), "refresh_token": "rotated"})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            task = asyncio.create_task(codex_auth.credentials(client=client))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            waiting = asyncio.create_task(codex_auth.credentials(client=client))
+            await asyncio.sleep(0)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+            logout = asyncio.create_task(codex_auth.logout())
+            await asyncio.sleep(0.08)
+            try:
+                assert not logout.done()
+            finally:
+                finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(logout, timeout=3)
+            assert issued == ["POST"]
+            assert not codex_auth.auth_path().exists()
+
+    asyncio.run(run())
+
+
+def test_issued_rotation_finishes_even_when_a_short_lived_catalog_loop_exits(monkeypatch):
+    signed_in(expires_at=0)
+    provider_id, record = provider_connections.connection_record("codex")
+    profile = provider_connections.record_profile(provider_id, record)
+    endpoint = model_catalog.ProviderEndpoint(provider_id, profile.provider_label, profile, inferred=True)
+    client_class = httpx.AsyncClient
+    trace = []
+
+    async def answer(request):
+        trace.append(request.method)
+        await asyncio.sleep(0.45)
+        trace.append("issued")
+        return httpx.Response(200, json={"access_token": token(), "refresh_token": "rotated"})
+
+    def create(**kwargs):
+        kwargs.pop("proxy", None)
+        return client_class(transport=httpx.MockTransport(answer), **kwargs)
+
+    monkeypatch.setattr(codex_auth.httpx, "AsyncClient", create)
+    result = asyncio.run(model_catalog.discover_endpoint(endpoint, force=True, timeout=0.25))
+    assert result.error_codes[provider_id] == "timeout"
+    assert trace == ["POST", "issued"]
+    assert codex_auth._read()["refresh_token"] == "rotated"

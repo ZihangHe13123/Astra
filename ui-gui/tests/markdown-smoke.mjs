@@ -16,8 +16,12 @@ const workspace = join(folder, 'workspace'); mkdirSync(workspace);
 const sessionDir = join(folder, 'sessions'); mkdirSync(sessionDir);
 const output = join(root, 'output/playwright/markdown'); mkdirSync(output, { recursive: true });
 const graph = 'flowchart TD\n  A[输入] --> B[计算]\n  B --> C[结果]';
+const reports = ['周报.md', '周报 备份.md', '周报 归档.md', '周报#1&附件.md'].map(name => join(workspace, name));
+for (const report of reports) writeFileSync(report, 'LOCAL_REPORT');
 const source = [
   'RICH_MARKDOWN_COMPLETE',
+  '**注意：**这一步。**“高优先级”**的事项。**说明……**接着写。',
+  '[编号](周报%231%26附件.md) [周报](周报.md) [备份](周报%20备份.md) [归档](' + encodeURI(reports[2].replaceAll('\\', '/')) + ')',
   '行内美元：$E=mc^2$；括号：\\(a^2+b^2=c^2\\)。',
   '$$\n\\frac{a+b}{c}=\\sum_{i=1}^{n} i\n$$',
   '\\[\n\\int_0^1 x^2\\,dx=\\frac{1}{3}\n\\]',
@@ -255,6 +259,7 @@ try {
   await waitIdle();
   await expect(streaming.locator('.katex')).toHaveCount(4);
   await expect(streaming.locator('.katex-display')).toHaveCount(2);
+  await expect(streaming.locator('strong').filter({ hasText: /^(?:注意：|“高优先级”|说明……)$/ })).toHaveText(['注意：', '“高优先级”', '说明……']);
   await expect(streaming.locator('code.hljs span').first()).toBeVisible();
   await expect(streaming.locator('.mermaid-block img[alt="Mermaid 图表"]')).toHaveCount(2);
   await expect(streaming.getByRole('img', { name: /Mermaid/ }).first()).toBeVisible();
@@ -263,6 +268,12 @@ try {
     const rect = image.getBoundingClientRect(); return rect.width <= 360 && rect.height <= 600;
   }), 'a simple three-node diagram must retain a readable intrinsic size instead of being enlarged to the full chat width');
   passed('all four math delimiters, highlighted code, and completed accessible diagrams render in live chat');
+
+  for (const [i, label] of ['周报', '备份', '归档', '编号'].entries()) {
+    await streaming.getByRole('link', { name: label, exact: true }).click();
+    await expect.poll(() => app.evaluate(() => globalThis.__fileActions.opened.at(-1))).toBe(realpathSync(reports[i]));
+  }
+  passed('Markdown links open the intended workspace files with Chinese names, spaces and absolute paths');
 
   await streaming.getByRole('button', { name: '复制消息', exact: true }).click();
   await expect.poll(clipboardText).toBe(completed);

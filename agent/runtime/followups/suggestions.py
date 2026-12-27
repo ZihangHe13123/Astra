@@ -10,6 +10,7 @@ from datetime import datetime, time as day_time, timedelta
 from pathlib import Path
 
 from agent.cli import followup_preferences as prefs
+from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.jobs.store import JobStore
 from . import goals, suggestion_archive
 from .assistance import _limited, authorized, ending, silence
@@ -208,9 +209,10 @@ def promote(db, match, ref, batch, now):
     db.execute("UPDATE assistance SET state='prepared',through=?,evidence=?,reason='promoted' WHERE run_id=?",
                (batch["through"], json.dumps(ref), run_id))
     db.execute("UPDATE assistance_suggestions SET promoted_at=? WHERE run_id=?", (now, run_id))
+    release = quiet_until(quiet_hours(batch["jobs"].home), now)
     for target in ("thread", "desktop"):
-        db.execute("""INSERT INTO pushes(run_id,target,state,next_try,updated_at)
-                      VALUES (?,?,'pending',?,?)""", (run_id, target, now, now))
+        db.execute("""INSERT INTO pushes(run_id,target,state,next_try,updated_at,quiet_end)
+                      VALUES (?,?,'pending',?,?,?)""", (run_id, target, now, now, release))
     goals.save(db, ref, item["goal"], item["step"], batch["epoch"], now, item=item["id"])
     _event(db, now, "promoted")
     return "promoted"

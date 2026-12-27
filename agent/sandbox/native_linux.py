@@ -18,6 +18,7 @@ import time
 import weakref
 from contextlib import suppress
 
+from .base import execution_timeout
 from . import native_bwrap, wsl
 from ..runtime.process_env import hidden_process_creationflags
 
@@ -512,7 +513,7 @@ async def run(
         process.stdin.write(data)
         await process.stdin.drain()
         try:
-            await asyncio.wait_for(process.wait(), timeout=executor.timeout)
+            await asyncio.wait_for(process.wait(), timeout=execution_timeout(executor.timeout))
         except TimeoutError:
             expired = True
             await stop()

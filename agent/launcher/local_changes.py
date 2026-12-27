@@ -91,6 +91,21 @@ def _overlaps(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def require_clear_checkout(root: Path, current: dict, incoming: dict) -> None:
+    """Check the actual checkout after parking any saved edits, in either direction."""
+    if _index(root) != current:
+        raise LauncherError("The Git index changed outside the updater. Preserve your staged work before continuing.")
+    # reset --keep can overwrite ignored files and unstage unrelated paths.
+    # An earlier clean preview cannot vouch for files created during the update.
+    for name in incoming.keys() - current.keys():
+        if os.path.lexists(_path(root, name)):
+            raise LauncherError(f"An incoming path changed during the update: {name!r}. Preserve this file before continuing.")
+
+
+def require_clear_rollback(root: Path, target: str, before: str) -> None:
+    require_clear_checkout(root, _tree(root, target), _tree(root, before))
+
+
 class LocalChanges:
     def __init__(self, install: Installation, before: str, target: str):
         self.install, self.before, self.target = install, before, target

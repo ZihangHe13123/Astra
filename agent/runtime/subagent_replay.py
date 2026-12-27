@@ -13,7 +13,7 @@ import copy
 import os
 
 from .context import AgentContext
-from .context_compressor import ContextCompressor, _is_synthetic_user_turn
+from .context_compressor import ContextCompressor, starts_compaction_turn
 from .prompt_budget import prompt_token_budget
 from .subagent_resume import recovery_tool_risk
 from .token_estimator import estimate_messages_tokens, estimate_value_tokens
@@ -95,8 +95,7 @@ def _protected_start(messages: list[dict]) -> int:
     """Protect the active request and the last four complete protocol steps."""
     latest_user = next((
         index for index in range(len(messages) - 1, -1, -1)
-        if messages[index].get("role") == "user"
-        and not _is_synthetic_user_turn(messages[index])
+        if starts_compaction_turn(messages[index])
     ), len(messages))
     steps = []
     for index, message in enumerate(messages):
@@ -262,7 +261,7 @@ async def bound_messages(
 def _latest_request(messages: list[dict]) -> dict | None:
     return next((
         message for message in reversed(messages)
-        if message.get("role") == "user" and not _is_synthetic_user_turn(message)
+        if starts_compaction_turn(message)
     ), None)
 
 
@@ -270,7 +269,7 @@ def _recent_steps_start(messages: list[dict]) -> int:
     """Where the last four complete protocol steps begin; the latest request when there are fewer."""
     latest = next((
         index for index in range(len(messages) - 1, -1, -1)
-        if messages[index].get("role") == "user" and not _is_synthetic_user_turn(messages[index])
+        if starts_compaction_turn(messages[index])
     ), len(messages))
     steps = []
     for index, message in enumerate(messages):

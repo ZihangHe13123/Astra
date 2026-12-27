@@ -17,6 +17,9 @@ Other computers as peers (phases 4–5) and more phone abilities (phase 6) remai
 - Messaging channels keep their own conversations: a channel's formats and sending
   limits do not shape the thread. A channel's approval request, which the same backend
   raises, also shows in the thread, labelled with its chat.
+- The personal thread keeps delivery records and rejects `/reset`. Open a new project
+  conversation for an empty history. WeChat has a separate session and accepts
+  `/new` or `/reset` to start over.
 
 ## Proactive messages
 
@@ -57,7 +60,10 @@ Other computers as peers (phases 4–5) and more phone abilities (phase 6) remai
   repeated on its own after a crash.
 - The thread keeps the matters it pursues for the user (`work_items`): what counts as
   done, progress, what waits on the user, and results. The state of linked tasks is read
-  from the mailbox, not copied. The window shows them read-only.
+  from the mailbox. The live list shows the ten most recently closed items and the
+  number of older ones. To page through older items the desktop uses the read-only
+  `closed_items` query and the agent uses `work_items` with `list` and a closed
+  `item_id` as a cursor.
 - A new conversation can get its own Git worktree and model. Worktrees are neither merged
   nor removed automatically.
 - Small things of a few steps stay in the thread; code changes, long work, or work the

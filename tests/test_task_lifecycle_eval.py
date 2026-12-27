@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.task_store import TaskStore
 
 
@@ -155,6 +156,7 @@ class TestInterruptedRecovery:
         r2 = store.start_run("req-crash-2", "will also crash", session_id="s1")
 
         # Simulate crash: runs are left in 'running' state (no finish_run call)
+        simulate_backend_exit(store.path)
         count = store.recover_interrupted()
         assert count >= 2
 

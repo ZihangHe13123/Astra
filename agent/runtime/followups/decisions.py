@@ -51,6 +51,11 @@ def _plan(value: dict, now: float, at: float, all_day: bool, tz: tzinfo, quiet: 
     if not isinstance(value, dict) or value.get("how") not in ("push", "attach"):
         raise Rejected("bad_plan")
     plan_at, _ = _instant(value.get("at"), tz, plan=True)
+    return _checked_plan(plan_at, value["how"], now, at, all_day, tz, quiet)
+
+
+def _checked_plan(plan_at: float, how: str, now: float, at: float, all_day: bool,
+                  tz: tzinfo, quiet: dict | None) -> tuple[dict, list[str]]:
     if not before_event(plan_at, at, all_day, tz):
         raise Rejected("bad_plan")
 
@@ -65,8 +70,8 @@ def _plan(value: dict, now: float, at: float, all_day: bool, tz: tzinfo, quiet: 
     if plan_at <= earliest:
         raise Rejected("bad_plan")
 
-    plan = {"plan_how": value["how"], "plan_at": plan_at}
-    end = quiet_until(quiet, plan_at) if value["how"] == "push" else None
+    plan = {"plan_how": how, "plan_at": plan_at}
+    end = quiet_until(quiet, plan_at) if how == "push" else None
     if end is not None:
         if before_event(end, at, all_day, tz):
             plan["plan_at"] = end
@@ -144,20 +149,27 @@ def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, 
     changed = (at, all_day) != (item["event_at"], bool(item["all_day"]))
     if changed:
         values.update(event_at=at, all_day=all_day)
-        previous_plan = {"at": datetime.fromtimestamp(item["plan_at"], tz).strftime("%Y-%m-%d %H:%M"),
-                         "how": item["plan_how"]}
-        proposed = op.get("plan", previous_plan)
+    if "plan" not in op:
+        if not changed:
+            return values, []
+        if all_day or item["all_day"]:
+            # Midnight denotes a date, not an appointment. Preserve the local
+            # reminder time when the date moves across a clock change.
+            days = datetime.fromtimestamp(at, tz).date() - datetime.fromtimestamp(item["event_at"], tz).date()
+            shifted = (datetime.fromtimestamp(item["plan_at"], tz) + days).timestamp()
+        else:
+            shifted = at - (item["event_at"] - item["plan_at"])
+        plan, adjustments = _checked_plan(shifted, item["plan_how"], now, at, all_day, tz, quiet)
     else:
-        if "plan" not in op:
-            return values, []
         proposed = op["plan"]
-        if not isinstance(proposed, dict):
-            raise Rejected("bad_plan")
-        plan_at, _ = _instant(proposed.get("at"), tz, plan=True)
-        # A repeated past plan must not be moved forward by the late-plan adjustment.
-        if plan_at // 60 == item["plan_at"] // 60 and proposed.get("how") == item["plan_how"]:
-            return values, []
-    plan, adjustments = _plan(proposed, now, at, all_day, tz, quiet)
+        if not changed:
+            if not isinstance(proposed, dict):
+                raise Rejected("bad_plan")
+            plan_at, _ = _instant(proposed.get("at"), tz, plan=True)
+            # A repeated past plan must not be moved forward by the late-plan adjustment.
+            if plan_at // 60 == item["plan_at"] // 60 and proposed.get("how") == item["plan_how"]:
+                return values, []
+        plan, adjustments = _plan(proposed, now, at, all_day, tz, quiet)
     return {**values, **plan, "evidence": evidence,
             "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustments
 

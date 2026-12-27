@@ -54,10 +54,25 @@ ReplySink = Callable[[str], Awaitable[None]]
 MessageHandler = Callable[[ChannelMessage, ReplySink | None], Awaitable[str]]
 
 
+@dataclass(frozen=True)
+class ProgressSink:
+    """Send progress and optionally journal the completed answer before router teardown.
+
+    Only the adapter dispatches the final message, after the handler returns.
+    """
+
+    send: ReplySink
+    save_reply: ReplySink | None = None
+
+    async def __call__(self, text: str) -> None:
+        await self.send(text)
+
+
 class ChannelAdapter(ABC):
     """Lifecycle owned by :class:`ChannelManager`."""
 
     name: str
+    startup_error = ""  # A safe reason code for a failed start, cleared on retry.
 
     def __init__(self, handler: MessageHandler):
         self.handler = handler

@@ -488,3 +488,11 @@ def test_unverified_reads_keep_the_store_refusal_from_main(agent, tmp_path):
     (tmp_path / "a.txt").write_text("fixture")
     result = asyncio.run(run(agent, "await tools.stat_file({path:'a.txt'}); return await store('key', 1)"))
     assert "Cannot verify stat_file" in result["error"] and "read_file" in result["error"]
+
+
+def test_javascript_template_lines_reach_the_tool_unchanged(agent):
+    observed = []
+    register(agent, "record", lambda text: observed.append(text) or "recorded")
+    result = asyncio.run(value(agent, "return await tools.record({text: `first\n    next\n\nlast`})"))
+    assert result == "recorded"
+    assert observed == ["first\n    next\n\nlast"]

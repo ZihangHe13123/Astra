@@ -694,6 +694,23 @@ def test_registered_guards_and_direct_boundary(native, monkeypatch, tier):
     assert not registry.approved_permission_scopes
 
 
+def test_native_persistent_bash_transports_long_input(native):
+    native.persistent_bash_timeout = 5
+    registry = registry_for(native)
+
+    async def scenario():
+        try:
+            payload = "n" * 10240
+            out = await registry.execute("bash", {"command": f"export LONG_VALUE='{payload}'; printf %s \"$LONG_VALUE\""})
+            assert not out["error"] and out["output"] == payload
+            out = await registry.execute("bash", {"command": 'test -t 0 && printf %s "${#LONG_VALUE}"'})
+            assert not out["error"] and out["output"] == "10240"
+        finally:
+            await native.close()
+
+    asyncio.run(scenario())
+
+
 def test_unsupported_elevation_entries_before_side_effects(native, monkeypatch):
     registry = registry_for(native)
     agent = SimpleNamespace(_sandbox=native, tools=registry)

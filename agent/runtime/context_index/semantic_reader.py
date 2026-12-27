@@ -94,7 +94,7 @@ class SemanticReader:
                 if encoded is None:
                     if reason == "timeout":
                         return SourceResult("timeout", error_category="source_timeout")
-                    if reason == "encode_error":
+                    if reason in {"encode_error", "external_endpoint"}:
                         return SourceResult("error", error_category=reason)
                     return SourceResult(reason)
             if config.fusion == "score":

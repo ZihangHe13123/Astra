@@ -30,6 +30,11 @@ test("a core file's room warns past nine tenths", () => {
   assert.equal(coreRoom({ ...file(0), usage: null }).label, "还没有内容");
 });
 
+test("a revision with an unchanged summary still shows the proposed replacement", () => {
+  const proposal = { action: "revise", summary: "包管理器", previous: "用 yarn", content: "用 pnpm" } as never;
+  assert.equal(proposalText(proposal), "包管理器（用 yarn → 用 pnpm）");
+});
+
 test("saved memories read as the person would name them", () => {
   assert.equal(kindLabel("user_fact"), "关于你");
   assert.equal(kindLabel("preference"), "偏好");

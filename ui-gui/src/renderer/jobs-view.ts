@@ -1,5 +1,6 @@
 /** What the jobs and activity pages show, from the backend's read-only `jobs` and `activity` queries. */
 import { PERSONAL_NAME } from "../bridge.js";
+import { maskSecrets } from "@astra/ui-core/secret-mask";
 
 export type JobRow = {
   id: string; name: string; kind: string; state: string; paused_reason: string; schedule: string;
@@ -37,9 +38,16 @@ export function jobModelOptions(job: JobRow, defaultModel = "", models: ModelEnt
 }
 export type ActivityEntry = {
   kind: "turn" | "job"; id: string; source: string; time: number; title: string; status: string;
-  session?: string; effects?: { name: string; risk: string; status: string; summary: string }[];
+  session?: string; mode?: string; branch_id?: string; effects?: { name: string; risk: string; status: string; summary: string }[];
   approvals?: { title: string; decision: string; grant_scope?: "always" | "session" }[]; job_id?: string; quiet?: boolean; summary?: string;
 };
+
+/** Use the chat's credential formats too, including for snapshots from an older host. */
+export function activityPreview(entry: ActivityEntry): ActivityEntry {
+  return { ...entry, title: maskSecrets(entry.title), summary: entry.summary && maskSecrets(entry.summary),
+    effects: entry.effects?.map(effect => ({ ...effect, name: maskSecrets(effect.name), summary: maskSecrets(effect.summary) })),
+    approvals: entry.approvals?.map(approval => ({ ...approval, title: maskSecrets(approval.title) })) };
+}
 
 const pad = (value: number) => String(value).padStart(2, "0");
 

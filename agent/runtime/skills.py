@@ -6,6 +6,8 @@ from agent.runtime.paths import state_path
 
 import os
 import re
+import stat
+import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,13 @@ def default_skills_path() -> Path:
     if override:
         return Path(override).expanduser()
     return state_path("skills")
+
+
+def read_skill_text(path: Path, relative: str) -> str:
+    # The frontmatter parser consumes normalized Markdown. Attachment contents are also the
+    # exact strings used for patches, learning digests, journal recovery and undo.
+    with path.open(encoding="utf-8", newline=None if relative == "SKILL.md" else "") as stream:
+        return stream.read()
 
 
 class SkillStore:
@@ -140,6 +149,12 @@ class SkillStore:
             raise ValueError("SKILL.md frontmatter requires name and description")
         return values
 
+    def _checked_frontmatter(self, content: str, name: str) -> dict[str, str]:
+        meta = self._frontmatter(content)
+        if self._validate_name(meta["name"]) != name:
+            raise ValueError("Frontmatter name must match the skill directory name")
+        return meta
+
     def _records(self) -> dict:
         try:
             return read_learning_state(self.root)["skills"]
@@ -159,11 +174,9 @@ class SkillStore:
         content = path.read_text(encoding="utf-8")
         if len(content) > _MAX_SKILL_FILE:
             raise SkillTooLarge(f"Skill file is too large (max {_MAX_SKILL_FILE} characters)")
-        meta = self._frontmatter(content)
+        meta = self._checked_frontmatter(content, path.parent.name)
         if meta.get("astra_learning_scope") and meta["astra_learning_scope"] != scope:
             raise PermissionError("Skill is not available in this workspace.")
-        if self._validate_name(meta["name"]) != path.parent.name:
-            raise ValueError("Frontmatter name must match the skill directory name")
         return content, meta
 
     def list(self, *, workspace: Path | None = None, safe_paths: bool = False,
@@ -271,7 +284,7 @@ class SkillStore:
         target = self._target(name, file_path)
         if not target.is_file():
             raise ValueError(f"Skill file not found: {name}/{file_path}")
-        content = target.read_text(encoding="utf-8")
+        content = read_skill_text(target, file_path)
         if len(content) > _MAX_SKILL_FILE:
             raise ValueError(f"Skill file is too large (max {_MAX_SKILL_FILE} characters)")
         return content
@@ -285,21 +298,20 @@ class SkillStore:
         text = str(content).replace("\r\n", "\n").strip() + "\n"
         if len(text) > _MAX_SKILL_FILE:
             raise ValueError("SKILL.md is too large")
-        meta = self._frontmatter(text)
-        if self._validate_name(meta["name"]) != name:
-            raise ValueError("Frontmatter name must match the skill directory name")
+        self._checked_frontmatter(text, name)
         self._atomic_write(target, text)
         return {"action": "created", "name": name, "file": "SKILL.md", "category": category or "general",
                 **size_notice(text)}
 
     def patch(self, name: str, old_string: str, new_string: str, file_path: str = "SKILL.md") -> dict[str, Any]:
+        file_path = Path(file_path.replace("\\", "/")).as_posix()
         target = self._target(name, file_path)
         if not target.is_file():
             raise ValueError(f"Skill file not found: {name}/{file_path}")
         old = str(old_string)
         if not old or old == new_string:
             raise ValueError("Patch requires distinct non-empty old_string and new_string")
-        content = target.read_text(encoding="utf-8")
+        content = read_skill_text(target, file_path)
         count = content.count(old)
         if count != 1:
             raise ValueError(f"old_string must match exactly once (found {count})")
@@ -307,23 +319,24 @@ class SkillStore:
         if len(updated) > _MAX_SKILL_FILE:
             raise ValueError("Updated skill file is too large")
         if file_path == "SKILL.md":
-            self._frontmatter(updated)
-        self._atomic_write(target, updated)
+            self._checked_frontmatter(updated, self._validate_name(name))
+        self._atomic_write(target, updated, script=file_path.startswith("scripts/"))
         return {"action": "patched", "name": self._validate_name(name), "file": file_path, "replacements": 1,
                 **(size_notice(updated) if file_path == "SKILL.md" else {})}
 
     def write_file(self, name: str, file_path: str, content: str) -> dict[str, Any]:
+        file_path = Path(file_path.replace("\\", "/")).as_posix()
         if file_path == "SKILL.md":
             raise ValueError("Use create or patch for SKILL.md")
         skill_dir = self._existing_skill_dir(name)
         if skill_dir is None:
             raise ValueError(f"Skill not found: {name}")
         target = self._target(name, file_path)
-        text = str(content).replace("\r\n", "\n")
+        text = str(content)
         if len(text) > _MAX_SKILL_FILE:
             raise ValueError("Supporting file is too large")
         existed = target.exists()
-        self._atomic_write(target, text)
+        self._atomic_write(target, text, script=file_path.startswith("scripts/"))
         return {"action": "updated" if existed else "created", "name": self._validate_name(name), "file": file_path}
 
     def raw_file(self, name: str, file_path: str, *, workspace: Path | None = None) -> str | None:
@@ -350,11 +363,36 @@ class SkillStore:
                 except OSError:
                     pass
             return
-        self._atomic_write(target, content)
+        relative = Path(file_path.replace("\\", "/")).as_posix()
+        self._atomic_write(target, content, script=relative.startswith("scripts/"))
 
     @staticmethod
-    def _atomic_write(path: Path, content: str) -> None:
+    def _atomic_write(path: Path, content: str, *, private: bool = False, script: bool = False) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(content, encoding="utf-8")
-        temporary.replace(path)
+        # Ordinary skill files follow the user's umask. The learning journal
+        # and its managed writes have always been private.
+        script_mode = None
+        if script and os.name == "posix":
+            try:
+                previous = path.lstat()
+            except FileNotFoundError:
+                pass  # A newly created script does not get execute permission.
+            else:
+                if not stat.S_ISREG(previous.st_mode):
+                    raise ValueError("A skill script must be a regular file")
+                # Keep only ordinary permissions. Never import special bits
+                # or expose a managed write to the group or other users.
+                script_mode = previous.st_mode & (0o700 if private else 0o777)
+        temporary = path.with_name(f".learning-{uuid.uuid4().hex}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(temporary, flags, 0o600 if private or script_mode is not None else 0o666)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+                stream.write(content)
+                stream.flush()
+                if script_mode is not None and os.name == "posix":
+                    os.fchmod(stream.fileno(), script_mode)
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)

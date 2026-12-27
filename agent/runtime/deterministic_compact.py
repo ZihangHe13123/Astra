@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
+from .context_compressor import starts_compaction_turn
 from .tool_execution import result_failed
 
 # Tool risks that are safe to collapse into a marker: no durable side effect.
@@ -28,14 +29,8 @@ class DropStats:
 
 def _latest_real_user(messages: list[dict]) -> int:
     for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if message.get("role") != "user":
-            continue
-        if message.get("provenance") in {"notification", "delegate", "synthetic"}:
-            continue
-        if str(message.get("content") or "").startswith("[SYSTEM-SUPPLIED"):
-            continue
-        return index
+        if starts_compaction_turn(messages[index]):
+            return index
     return -1
 
 

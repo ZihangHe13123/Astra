@@ -103,36 +103,44 @@ class JobDelivery:
         due = await asyncio.to_thread(self.store.due_pushes, now=now)
         if not due:
             return 0
-        quiet = quiet_until(await asyncio.to_thread(quiet_hours, self._home()), now)
+        window = await asyncio.to_thread(quiet_hours, self._home())
+        quiet = quiet_until(window, now)
         sent = 0
         for push in due:
             run_id, target = push["run_id"], push["target"]
+            # Timed reminders bypass quiet hours. Other pushes age from the
+            # first release, even if the host was asleep until that morning.
+            timed = (push["spec"]["kind"] == "reminder" and push["run_state"] == "completed"
+                     and not push["spec"].get("trigger"))
+            start = push["created_at"]
+            if not timed:
+                start = push.get("quiet_end") or start
+            expires_at = start + MAX_AGE
             if personal_result(push["spec"]):
                 from .personal import deliver
-                sent += await deliver(self, push, now, quiet)
+                sent += await deliver(self, push, now, quiet, expires_at)
                 continue
             if push["spec"].get("kind") == "followup":
                 from agent.cli.followup_preferences import followup_disabled
-                closed = await asyncio.to_thread(self.store.followup_closed, push["spec"]["followup_id"], run_id)
-                if closed or followup_disabled(push["spec"]):
+                blocker = await asyncio.to_thread(self.store.followup_blocker, push)
+                if blocker or followup_disabled(push["spec"]):
                     await asyncio.to_thread(self.store.mark_push, run_id, target, "failed",
-                                            detail="followup closed" if closed else "followups disabled", now=now)
+                                            detail=blocker or "followups disabled", attempted=False, now=now)
                     continue
             if target == THREAD_TARGET:
+                if push["spec"]["kind"] == "followup" and not await asyncio.to_thread(self.store.begin_reminder_push, push, now):
+                    continue
                 sent += await self._record_in_thread(push, now)
                 continue
-            # Measured from when the run started: a day-old result is no longer news.
-            if now - push["created_at"] > MAX_AGE:
+            if now > expires_at:
                 await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail="expired", now=now)
                 continue
-            # A reminder set for a time is sent then; one started by mail or a file waits like a check result.
-            timed = (push["spec"]["kind"] == "reminder" and push["run_state"] == "completed"
-                     and not push["spec"].get("trigger"))
             if quiet is not None and not timed:
-                await asyncio.to_thread(self.store.mark_push, run_id, target, "pending", next_try=quiet,
-                                        attempted=False, detail="quiet hours", now=now)
+                await asyncio.to_thread(self.store.defer_push, run_id, target, quiet, now)
                 continue
             title, body = push_message(push)
+            if push["spec"]["kind"] == "followup" and not await asyncio.to_thread(self.store.begin_reminder_push, push, now):
+                continue
             try:
                 if target == "desktop":
                     if self.desktop is None:

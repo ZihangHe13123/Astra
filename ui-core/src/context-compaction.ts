@@ -20,7 +20,6 @@ const EXCERPT_REASONS = new Map([
   ["failed", "读完整对话的请求失败"],
   ["tool_call", "模型没写摘要，去调了工具"],
   ["empty", "模型没写出摘要"],
-  ["turn", "只压缩了本轮开头"],
 ]);
 
 /** What the summary was written from: the conversation itself, or an excerpt that leaves parts of it out. */
@@ -34,7 +33,7 @@ function summarySource(summary: ContextCompactionEvent["summary"]): string {
   const { prompt_tokens: read, cached_tokens: cached } = summary;
   const share = validCount(read) && validCount(cached) && read > 0 && cached <= read
     ? `，${Math.round(100 * cached / read)}% 来自缓存` : "";
-  return `摘要读的是完整对话${summary.turn_excerpt === true ? "（本轮开头只读了摘录）" : ""}${share}。`;
+  return `摘要读的是完整对话${share}。`;
 }
 
 function completionNotice(event: ContextCompactionEvent): string {

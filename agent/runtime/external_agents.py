@@ -26,6 +26,7 @@ from functools import partial
 from pathlib import Path
 
 from agent.runtime.peer_link import PeerLink
+from agent.runtime.process_env import pid_alive
 from agent.runtime.process_identity import darwin_process_start_token, linux_process_start_token
 
 START_SECONDS = 15.0  # for the worker to appear in the mailbox
@@ -52,6 +53,8 @@ class Outcome:
     denials: tuple[str, ...] = ()
     seconds: float = 0.0
     cost: float = 0.0  # as the agent counts it; see ExternalAgent.own_cost
+    cost_known: bool = False
+    seconds_known: bool = False
     session_lost: bool = False  # the agent does not have the conversation it should go on with
 
 
@@ -117,11 +120,17 @@ def _cc_foreign_rules(folder: str) -> list[str]:
 
 
 def _cc_arguments(command: str, model: str, folder: str, *session: str) -> list[str]:
-    return [command, "-p", "--model", model, "--permission-mode", "auto",
-            "--settings", json.dumps({"claudeMdExcludes": _cc_foreign_rules(folder)}), *session, "--output-format", "json"]
+    return [sys.executable, "-I", "-B", str(CODE_ROOT / "agent" / "runtime" / "cc_run.py"),
+            command, "-p", "--model", model, "--permission-mode", "auto",
+            "--settings", json.dumps({"claudeMdExcludes": _cc_foreign_rules(folder)}), *session,
+            "--output-format", "stream-json", "--verbose"]
 
 
 def _cc_payload(stdout: str) -> dict | None:
+    # A filtered run ends with exactly one result. Older CLI output is a single object or a verbose array.
+    filtered = stdout.startswith(('{"type": "attempt",', '{"type": "step",'))
+    if filtered:
+        stdout = stdout.rstrip().rpartition("\n")[2]
     try:
         # Half of a character that was cut in two could not be saved in the mailbox.
         whole = json.dumps(json.loads(stdout), ensure_ascii=False).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
@@ -130,7 +139,9 @@ def _cc_payload(stdout: str) -> dict | None:
         return None
     if isinstance(payload, list):  # every message, when the user's settings make the CLI verbose
         payload = next((m for m in reversed(payload) if isinstance(m, dict) and m.get("type") == "result"), None)
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or (filtered and payload.get("type") != "result"):
+        return None
+    return payload
 
 
 def _cc_denial(denial: object) -> str:
@@ -140,6 +151,11 @@ def _cc_denial(denial: object) -> str:
     detail = next((str(given[key]) for key in ("command", "file_path", "url") if given.get(key)), "") if isinstance(given, dict) else ""
     name = str(denial.get("tool_name") or "unknown")
     return f"{name}({detail})" if detail else name
+
+
+def _measured(value: object) -> bool:
+    import math
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value and math.isfinite(value)
 
 
 def _number(value: object) -> float:
@@ -170,6 +186,7 @@ def _cc_read(stdout: str, stderr: str, code: int) -> Outcome:
     return Outcome(ok=ok, reply=reply, session=str(said.get("session_id") or ""), reason=reason,
                    denials=tuple(map(_cc_denial, denials if isinstance(denials, list) else [])),
                    seconds=_number(said.get("duration_ms")) / 1000, cost=_number(said.get("total_cost_usd")),
+                   cost_known=_measured(said.get("total_cost_usd")), seconds_known=_measured(said.get("duration_ms")),
                    session_lost=lost)
 
 
@@ -205,7 +222,24 @@ def _cc_own_cost(outcome: Outcome, earlier: list[Outcome]) -> float:
     return outcome.cost - before if outcome.cost >= before else outcome.cost
 
 
-# -- agents that speak the Agent Client Protocol ---------------------------------------------
+# -- one-turn CLI adapters ------------------------------------------------------------------
+
+
+def _codex_find() -> str:
+    named = os.environ.get("ASTRA_CODEX_COMMAND")
+    command = shutil.which(named or "codex")
+    if not command and not named:
+        for folder in (Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")):
+            if command := shutil.which(str(folder / "codex")):
+                break
+    if not command:
+        raise ExternalAgentError("Codex CLI not found. Install the Codex CLI and sign in with `codex login`.")
+    return os.path.abspath(command)
+
+
+def _codex_arguments(command: str, model: str, session: str, folder: str) -> list[str]:
+    return [sys.executable, "-I", "-B", str(CODE_ROOT / "agent" / "runtime" / "codex_run.py"),
+            f"--command={command}", f"--model={model}", f"--session={session}", f"--folder={folder}"]
 
 
 def _acp_arguments(agent: list[str], model: str, folder: str, *session: str, modes: tuple[str, ...]) -> list[str]:
@@ -215,7 +249,7 @@ def _acp_arguments(agent: list[str], model: str, folder: str, *session: str, mod
             *([] if model == "default" else [f"--model={model}"]), *(f"--mode={mode}" for mode in modes), "--", folder, *agent]
 
 
-def _acp_read(label: str, stdout: str, stderr: str, code: int) -> Outcome:
+def _adapter_read(label: str, stdout: str, stderr: str, code: int) -> Outcome:
     session, said = "", None
     for line in stdout.split("\n"):  # splitlines would also cut at characters a reply may hold
         try:
@@ -232,7 +266,8 @@ def _acp_read(label: str, stdout: str, stderr: str, code: int) -> Outcome:
     if reason and stderr.strip():
         reason += f" Its log ends: {stderr.strip()[-800:]}"
     return Outcome(ok=said["ok"], reply=said["result"], session=session, reason=reason, denials=tuple(said.get("denials") or ()),
-                   seconds=said.get("seconds") or 0.0, session_lost=bool(said.get("lost")))
+                   seconds=said.get("seconds") or 0.0, seconds_known=_measured(said.get("seconds")),
+                   session_lost=bool(said.get("lost")))
 
 
 def _antigravity_find() -> str:
@@ -261,7 +296,13 @@ AGENTS = {
         label="Antigravity", provider="Google", default_model="default", find=_antigravity_find, environment=dict,
         first=lambda command, model, session, folder: _antigravity(command, model, folder),
         resume=lambda command, model, session, folder: _antigravity(command, model, folder, f"--resume={session}"),
-        read=partial(_acp_read, "Antigravity"), has_session=lambda session, environment: True,
+        read=partial(_adapter_read, "Antigravity"), has_session=lambda session, environment: True,
+        heard=None, own_cost=None, names_sessions=True),
+    "codex": ExternalAgent(
+        label="Codex", provider="OpenAI", default_model="default", find=_codex_find,
+        environment=lambda: {"CODEX_HOME": os.environ["CODEX_HOME"]} if os.environ.get("CODEX_HOME") else {},
+        first=_codex_arguments, resume=_codex_arguments,
+        read=partial(_adapter_read, "Codex"), has_session=lambda session, environment: True,
         heard=None, own_cost=None, names_sessions=True),
 }
 
@@ -292,22 +333,33 @@ def allowed_environment(source: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name, value in source.items() if name in _ENVIRONMENT or name.startswith("LC_")}
 
 
-def process_mark(pid: int) -> str:
+def process_mark(pid: int, *, require_live: bool = False) -> str:
     """A process as the mailbox notes it: its pid and when it started, since pids are used again. Empty if unknown."""
-    token = darwin_process_start_token(pid) if sys.platform == "darwin" else linux_process_start_token(pid)
+    lookup = darwin_process_start_token if sys.platform == "darwin" else linux_process_start_token
+    token = lookup(pid, require_live=require_live)
     return f"{pid} {token}" if token else ""
+
+
+def _matches_running_process(mark: str) -> bool | None:
+    """An exited process can still have a PID until its parent collects it."""
+    number, _, start = mark.partition(" ")
+    if not (start and 0 < len(number) <= 10 and number.isascii() and number.isdecimal() and 0 < int(number) < 2**31):
+        return False
+    pid = int(number)
+    try:
+        current = process_mark(pid, require_live=True)
+    except ProcessLookupError:
+        return False
+    if current:
+        return current == mark
+    # If the start time cannot be inspected, avoid both a second writer and
+    # sending a signal to a process whose identity we cannot confirm.
+    return None if pid_alive(pid) else False
 
 
 def still_running(mark: str) -> bool:
     """Whether the process of a mark still runs. One that cannot be examined counts as running."""
-    pid = mark.partition(" ")[0]
-    if not pid.isdigit():
-        return False
-    try:
-        os.kill(int(pid), 0)
-    except (ProcessLookupError, PermissionError):  # gone, or the pid now belongs to another user's process
-        return False
-    return process_mark(int(pid)) in {mark, ""}
+    return _matches_running_process(mark) is not False
 
 
 def refuse_second_run(link: PeerLink, peer_id: str, workspace: str) -> None:
@@ -332,7 +384,7 @@ def _stop(process: subprocess.Popen) -> None:
 
 
 def start_external_agent(*, mailbox: str | Path, identity: str, name: str, agent: str, model: str, workspace: str | Path,
-                         records: str | Path, timeout: float = START_SECONDS) -> str:
+                         records: str | Path, timeout: float = START_SECONDS, read_only: bool = False) -> str:
     """Open an outside agent as a peer and return its ``peer_id`` once it is online; ``PeerLink.send`` then gives it work.
 
     ``identity`` is the session part of a peer_id, or a whole one; the same identity goes on with the same conversation.
@@ -340,6 +392,8 @@ def start_external_agent(*, mailbox: str | Path, identity: str, name: str, agent
     and does not depend on this process. Blocks for up to ``timeout``; raises ExternalAgentError with nothing left running.
     """
     kind, command = find_agent(agent)
+    if not isinstance(read_only, bool) or (read_only and agent != "codex"):
+        raise ExternalAgentError("Only Codex supports read_only for outside work.")
     if not identity.strip():
         raise ExternalAgentError("An outside agent needs an identity.")
     model = checked_model(model)
@@ -361,7 +415,8 @@ def start_external_agent(*, mailbox: str | Path, identity: str, name: str, agent
         written = os.fstat(log).st_size
         try:
             process = subprocess.Popen(
-                [sys.executable, "-m", WORKER_MODULE, *(f"--{option}={value}" for option, value in options.items())],
+                [sys.executable, "-m", WORKER_MODULE, *(f"--{option}={value}" for option, value in options.items()),
+                 *(["--read-only"] if read_only else [])],
                 # Pin imports to this checkout, whichever one is installed.
                 cwd=CODE_ROOT, env={**allowed_environment(os.environ), "PYTHONPATH": str(CODE_ROOT)},
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
@@ -402,7 +457,7 @@ def stop_marked(marks: list[str]) -> None:
     if os.name == "nt":
         return  # as below
     for mark in marks:
-        if mark and still_running(mark):
+        if mark and _matches_running_process(mark) is True:
             try:
                 os.kill(int(mark.split()[0]), signal.SIGKILL)
             except OSError:

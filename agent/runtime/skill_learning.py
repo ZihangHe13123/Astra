@@ -10,9 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import re
-import tempfile
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -27,7 +25,7 @@ from .skill_provenance import (
     AUTO_ORIGIN, can_route, learning_home, maintenance_scope_issue, read_learning_state, read_visibility,
     shared_sources, visibility_path,
 )
-from .skills import SkillStore, SkillTooLarge, size_notice
+from .skills import SkillStore, SkillTooLarge, read_skill_text, size_notice
 
 MAX_TREE_CHARS = 200_000
 
@@ -60,24 +58,53 @@ def _digest(files: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _file_version(files: dict[str, str]) -> dict:
+    return {"digest": _digest(files), "exact_attachments": True}
+
+
+def _old_text(text: str) -> str:
+    """Match the universal-newline reader used by legacy snapshots."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _matches_version(files: dict[str, str], meta: dict, *, digest: str = "") -> bool:
+    if (digest or _digest(files)) == meta.get("digest"):
+        return True
+    if "exact_attachments" in meta or not meta.get("digest"):
+        return False
+    changed = [path for path, text in files.items() if "\r" in text]
+    if not changed:
+        return False
+    old = {path: _old_text(text) for path, text in files.items()}
+    if _digest(old) == meta["digest"]:
+        return True
+    # A legacy save read the existing files with universal newlines, then
+    # recorded just the one edited attachment exactly as it was written.
+    return len(changed) > 1 and any(
+        _digest({**old, path: files[path]}) == meta["digest"] for path in changed
+    )
+
+
+def _keep_legacy_attachments(record: dict, name: str, current: dict[str, str], *, recovering: bool = False) -> None:
+    """An old transfer or unrelated edit never rewrote the attachment's line endings."""
+    if "exact_attachments" in record:
+        return
+    before, after = record["before"][name], record["after"][name]
+    for path, text in current.items():
+        if path == "SKILL.md" or "\r" not in text or before.get(path) != _old_text(text):
+            continue
+        if before[path] == after.get(path):
+            before[path] = after[path] = text
+        elif recovering:
+            # The process stopped after journaling but before replacing this file.
+            before[path] = text
+
+
 def _category(name: str, before: dict, after: dict) -> str:
     # Archives and undo can remove the index entry. Bind writes and recovery to
     # the recorded location, never to a different skill found by name later.
     meta = before["skills"].get(name) or after["skills"].get(name, {})
     return meta.get("category", "learned")
-
-
-def _write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".learning-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 class LearnedSkills:
@@ -132,7 +159,7 @@ class LearnedSkills:
                 self._path(name, relative, category=category)
                 if path.stat().st_size > MAX_TREE_CHARS * 4:
                     raise SkillTooLarge("Skill is too large for safe maintenance")
-                result[relative] = path.read_text(encoding="utf-8")
+                result[relative] = read_skill_text(path, relative)
                 size += len(result[relative])
                 if size > MAX_TREE_CHARS:
                     raise SkillTooLarge("Skill is too large for safe maintenance")
@@ -142,7 +169,8 @@ class LearnedSkills:
         return read_learning_state(self.root)
 
     def _json(self, path: Path, data: Any) -> None:
-        _write(self._state_path(path), json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        SkillStore._atomic_write(self._state_path(path), json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                                 private=True)
 
     @contextmanager
     def locked(self) -> Iterator[None]:
@@ -159,7 +187,8 @@ class LearnedSkills:
         current = self._snapshot(name, category=category)
         for relative, content in files.items():
             if current.get(relative) != content:
-                _write(self._path(name, relative, category=category), content)
+                SkillStore._atomic_write(self._path(name, relative, category=category), content, private=True,
+                                         script=relative.startswith("scripts/"))
         for relative in current.keys() - files.keys():
             self._path(name, relative, category=category).unlink()
         directory = self._path(name, category=category).parent
@@ -210,6 +239,7 @@ class LearnedSkills:
         for name, before in record["before"].items():
             after = record["after"][name]
             current = self._snapshot(name, category=categories[name])
+            _keep_legacy_attachments(record, name, current, recovering=True)
             for relative in before.keys() | after.keys() | current.keys():
                 if current.get(relative) not in (before.get(relative), after.get(relative)):
                     raise ValueError(f"Recovery conflict in {name}/{relative}; original versions are in {path}")
@@ -236,7 +266,7 @@ class LearnedSkills:
             raise ValueError("Skill files changed before commit; nothing was overwritten")
         if run_id and not re.fullmatch(r"sl_\d{8}T\d{6}_[0-9a-f]{8}", run_id):
             raise ValueError("Invalid learning run ID")
-        record = {"id": run_id or new_run_id(),
+        record = {"id": run_id or new_run_id(), "exact_attachments": True,
                   "time": _now(), "kind": kind, "status": "applying", "actions": actions,
                   "source": source or {}, "before": before, "after": after,
                   "state_before": original, "state_after": state}
@@ -322,7 +352,7 @@ class LearnedSkills:
                 else:
                     state["skills"][name] = {
                         **old, "category": category, "origin": AUTO_ORIGIN,
-                        "scope": scope, "shared": shared, "digest": digest,
+                        "scope": scope, "shared": shared, "digest": digest, "exact_attachments": True,
                         **({"platform": current["platform"]} if shared else {}),
                         "sources": [*old.get("sources", []), {"origin": "user_transfer"}],
                     }
@@ -356,7 +386,7 @@ class LearnedSkills:
         if (not meta.get("digest") or not isinstance(meta.get("sources"), list) or not meta["sources"]
                 or not all(isinstance(entry, dict) for entry in meta["sources"])):
             raise MaintenanceDenied("incomplete", f"{name} has incomplete provenance")
-        if "SKILL.md" not in files or _digest(files) != meta["digest"]:
+        if "SKILL.md" not in files or not _matches_version(files, meta):
             raise MaintenanceDenied("external", f"{name} was edited outside learning; preserving your changes")
         header = self.skills._frontmatter(files["SKILL.md"])
         if header.get("astra_learning_scope") and (
@@ -435,7 +465,7 @@ class LearnedSkills:
             else:
                 meta["scope"] = writer
                 sources = [*meta.get("sources", [])[-7:], entry]
-            state["skills"][name] = {**meta, "origin": AUTO_ORIGIN, "digest": _digest(files), "sources": sources}
+            state["skills"][name] = {**meta, "origin": AUTO_ORIGIN, **_file_version(files), "sources": sources}
             record = self.commit(kind="save", run_id=run_id, state=state, after={name: files},
                                  actions=[{"action": action, "name": name, "file": file_path}], source=source,
                                  expected={name: original}, expected_state=checked)
@@ -544,7 +574,7 @@ class LearnedSkills:
         old, new = record["state_before"], record["state_after"]
         prior, saved = old["skills"].get(name, {}), new["skills"].get(name, {})
         if (old != {**new, "skills": {**new["skills"], name: prior}}
-                or _digest(before) != prior.get("digest") or _digest(after) != saved.get("digest")):
+                or not _matches_version(before, prior) or not _matches_version(after, saved)):
             return False
         current = learning_scope(workspace)
         live = self._state()["skills"].get(name, {})
@@ -624,7 +654,9 @@ class LearnedSkills:
             conflicts = []
             for name, expected in after.items():
                 category = _category(name, record["state_before"], record["state_after"])
-                if self._snapshot(name, category=category) != expected or (
+                actual = self._snapshot(name, category=category)
+                _keep_legacy_attachments(record, name, actual)
+                if actual != expected or (
                     not expected and self.skills._existing_skill_dir(name) is not None
                 ):
                     conflicts.append(f"{name} (files)")

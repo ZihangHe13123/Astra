@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from hashlib import sha256
 from math import ceil
 import re
 
@@ -12,6 +11,7 @@ from agent.channels.approvals import hide_credentials
 from .instance_lock import InstanceLock
 from .prompt_budget import completion_safe_limit
 from .skill_curation import MAX_INPUT_CHARS, MAX_ITEMS, ReviewRejected, SkillCurator, public_document
+from .skill_health import flag_matches
 from .skill_learning import _digest
 from .skill_provenance import automatic_names, can_route, read_visibility
 from .token_estimator import estimate_messages_tokens, estimate_value_tokens
@@ -85,8 +85,7 @@ class Batch:
 def _protected(row, files):
     # Manual flags can be attached to any file. P4 flags share this ledger.
     return any(not flag.get("closed") and not flag.get("expired")
-               and (flag["file"] not in files or
-                    sha256(files[flag["file"]].encode()).hexdigest() == flag["digest"])
+               and (flag["file"] not in files or flag_matches(flag, files[flag["file"]]))
                for flag in row.get("flags", []))
 
 

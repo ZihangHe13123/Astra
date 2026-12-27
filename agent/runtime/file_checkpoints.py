@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .bounded_artifacts import positive_int_env
+from .workspace_artifacts import ignore_runtime_files
 
 
 def _sha(data: bytes) -> str:
@@ -153,7 +154,9 @@ class FileCheckpointStore:
 
         directory = self.root / pending.checkpoint_id
         with self._lock:
-            directory.mkdir(parents=True, exist_ok=False)
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ignore_runtime_files(self.root)
+            directory.mkdir(exist_ok=False)
             for index, captured in enumerate(changed):
                 if captured.existed:
                     (directory / f"{index}.before.bin").write_bytes(captured.before)

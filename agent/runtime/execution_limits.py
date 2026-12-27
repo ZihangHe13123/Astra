@@ -1,5 +1,12 @@
 """Loaded execution limits shared by schemas, validation and diagnostics."""
 
+from contextvars import ContextVar
+
+# A check stays on the ordinary foreground path so that its receipt, approval,
+# process ownership and cancellation remain tied to the goal. Its time limit
+# is not a tool argument and never changes a shared sandbox's configuration.
+goal_command_limit: ContextVar[tuple[str, int] | None] = ContextVar("goal_command_limit", default=None)
+
 COMMAND_FOREGROUND_MAX_MS = 90_000
 DELEGATE_FOREGROUND_MAX_MS = 120_000
 POLL_MAX_MS = 300_000

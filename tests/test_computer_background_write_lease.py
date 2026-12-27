@@ -34,6 +34,38 @@ def click(reg, snapshot_id):
     )
 
 
+@pytest.mark.parametrize("label", ["保存", "替换", "移除", "运行", "执行", "Save", "Replace", "Remove", "Run", "Execute"])
+def test_localized_effects_end_a_live_edit_grant_before_dispatch(registry, manager, backend, label):
+    cards = []
+
+    async def answer(card):
+        cards.append(card["choices"])
+        return "session" if "session" in card["choices"] else "deny"
+
+    cu.register(registry, manager)
+    registry.set_approval_handler(answer)
+    cu.focus(registry)
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    state = snapshot(click(registry, state))
+    snapshot(click(registry, state))
+    assert cards == [["once", "session", "deny"]]
+    backend.snapshot_ax_tree_override = {
+        "role": "AXWindow", "children": [{"role": "AXButton", "title": label, "element_ref": "control"}],
+    }
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    count = sum(name == "act" for name, _ in backend.calls)
+    denied = cu.run(registry.execute("computer_act", {
+        "snapshot_id": state, "interaction_mode": "background",
+        "actions": [{"type": "click", "element_ref": "control"}],
+    }))
+    assert denied["code"] == "approval_denied" and cards[-1] == ["once", "deny"]
+    assert sum(name == "act" for name, _ in backend.calls) == count
+    backend.snapshot_ax_tree_override = None
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    snapshot(click(registry, state))
+    assert cards == [["once", "session", "deny"], ["once", "deny"], ["once", "session", "deny"]]
+
+
 @pytest.mark.parametrize(
     "scenario",
     [

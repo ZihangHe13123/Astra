@@ -132,7 +132,7 @@
   },
   {
     "command": "/reset",
-    "description": "clear current conversation",
+    "description": "start a new Work conversation (Minimal clears its history)",
     "group": "CHAT",
     "id": "F06",
     "takes_args": false,
@@ -482,6 +482,9 @@
       {"command": "wiki revoke merge", "description": "revoke the page merge destination permission", "completion": "/memory wiki revoke merge", "submitValue": "/memory wiki revoke merge"},
       {"command": "wiki forget", "description": "forget a Wiki page · <page-id>", "completion": "/memory wiki forget ", "argsRequired": true},
       {"command": "wiki undo", "description": "undo one Wiki merge · <pass-id>", "completion": "/memory wiki undo ", "argsRequired": true},
+      {"command": "recent", "description": "show whether the personal conversation and WeChat see each other's recent chat", "completion": "/memory recent", "submitValue": "/memory recent"},
+      {"command": "recent on", "description": "give the personal conversation and WeChat each other's recent chat", "completion": "/memory recent on", "submitValue": "/memory recent on"},
+      {"command": "recent off", "description": "stop giving the two conversations each other's recent chat", "completion": "/memory recent off", "submitValue": "/memory recent off"},
       {
         "command": "consolidation",
         "description": "show the background memory review mode",
@@ -1351,6 +1354,24 @@
         "command": "antigravity model",
         "description": "the model Antigravity uses for new work, by the name agy models lists; default uses its own setting",
         "completion": "/agents antigravity model ",
+        "argsRequired": true
+      },
+      {
+        "command": "codex on",
+        "description": "send the task and code to OpenAI on your allowance, ignoring local allow and forbidden rules for these tasks",
+        "completion": "/agents codex on",
+        "submitValue": "/agents codex on"
+      },
+      {
+        "command": "codex off",
+        "description": "stop giving Codex new work, leaving current runs alone",
+        "completion": "/agents codex off",
+        "submitValue": "/agents codex off"
+      },
+      {
+        "command": "codex model",
+        "description": "the model Codex uses for new work, or default to use the CLI setting",
+        "completion": "/agents codex model ",
         "argsRequired": true
       }
     ]

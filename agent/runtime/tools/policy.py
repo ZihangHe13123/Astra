@@ -77,7 +77,7 @@ def policy_call_scope(name: str, args: dict[str, Any] | None) -> str:
         if isinstance(value, (str, int, float, bool)) or value is None:
             resources[key] = normalize_policy_resource(key, value)
     encoded = json.dumps(resources, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:20]
+    digest = hashlib.sha256(encoded.encode("utf-8", errors="backslashreplace")).hexdigest()[:20]
     return f"{name}:{digest}"
 
 

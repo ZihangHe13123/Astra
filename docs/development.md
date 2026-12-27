@@ -157,11 +157,12 @@ native command forwarding, real Git updates, process exclusion and recovery on
 all three platforms. A passing local macOS run does not establish Windows CMD,
 PowerShell or Linux acceptance; verify the target commit's completed jobs.
 
-The workflows run only in the public repository (`ZihangHe13123/Astra`), where
-standard GitHub-hosted runners are free; in the private development repository
-every job is skipped. A job that was skipped or blocked has not executed its
-tests: keep the local acceptance results and report the platforms that did not
-run as pending.
+Check the event and repository conditions of each job. In the private
+development repository, the [desktop workflow](../.github/workflows/desktop.yml)
+allows a manual **Run workflow** on macOS and Windows while automatic desktop
+runs are disabled. A skipped or blocked job provides no test result. Record
+local acceptance separately and list any untested platforms as pending.
+
 The Maintenance gate uses `--keep-going` to collect
 independent check failures in one run and still exits unsuccessfully if any
 check fails; local invocations stop at the first failure by default. Native

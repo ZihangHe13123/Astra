@@ -53,10 +53,10 @@ test("normalization preserves links, HTML ranges, escapes and common currency am
   for (const source of [String.raw`\$5 and \$10`, '[cost](https://example.test/$5/\\(x\\))', '<span title="$5">']) {
     assert.equal(normalizeMathMarkdown(source), source);
   }
-  for (const source of ['$5 and $10', '$5-$10', '$12.50 per month, $25 per year', 'USD $1,000.00 and $2,000.00', '$20 USD$', '$5 per month$']) {
+  for (const source of ['$5，$10 和 $15', '$5/天、$10/月', '$10 + $5', '$2.50 / $3', '$5 涨到 $10', '$5 and $10', '$5-$10', '$12.50 per month, $25 per year', 'USD $1,000.00 and $2,000.00', '$20 USD$', '$5 per month$']) {
     const html = render(source); assert.equal(mathCount(html), 0, source); assert.match(html, /\$/);
   }
-  for (const source of ['$100$', '$2+3$', '$2^2$4', '$x+1$']) assert.equal(mathCount(render(source)), 1, source);
+  for (const source of ['$100$', '$2+3$', '$2^2$4', '$2/3$4', '$x+1$']) assert.equal(mathCount(render(source)), 1, source);
   const source = String.raw`金额 \$5，公式 \(\text{cost } \$5\)。`;
   assert.equal(mathCount(render(source)), 1);
   assert.equal(normalizeMathMarkdown(normalizeMathMarkdown(source)), normalizeMathMarkdown(source));

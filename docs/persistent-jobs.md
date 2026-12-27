@@ -5,6 +5,16 @@
 can manage the same jobs with `/jobs`; this does not change the current chat or
 its model-request prefix. Skill interoperability is not part of this feature.
 
+**Before upgrading**
+
+The first time this version opens `ASTRA_HOME/jobs/jobs.sqlite3`, it upgrades the
+database to v18. Older versions refuse to open it. If you may need to roll back,
+quit Astra and its background host before upgrading and copy the entire
+`ASTRA_HOME/jobs/` directory to a safe location. To roll back, quit both again,
+keep the upgraded directory separately and restore the backup. It contains only
+the jobs and receipts recorded before the backup. Check pending reminders before
+resuming to avoid duplicate deliveries.
+
 Create a reminder without a model:
 
 ```sh
@@ -72,7 +82,8 @@ the desktop notification shows its start. `--targets` chooses
 (`desktop` by default for new jobs; `desktop,weixin` adds WeChat; empty for no push), and
 `astra jobs update ID --targets ...` changes it later. Every result stays in the inbox. Quiet
 results and records of missed slots are not pushed. A push that fails is tried again after 1, 5,
-15 and 30 minutes, then given up; one whose run started more than 12 hours ago is not sent.
+15 and 30 minutes. It expires 12 hours after the run started. When quiet hours delay a push,
+the 12 hours start at the end of that quiet period. Retries do not reset the clock.
 WeChat pauses between chunks. Once the recipient is known, a pending delivery cannot switch
 people. A new bot login for the same person can retry if the first chunk was definitely not sent;
 after a chunk is accepted or its outcome is uncertain, a changed login cannot repeat the delivery.
@@ -161,7 +172,9 @@ a run. One look starts at most five runs per job, oldest first (across mailboxes
 another's mail waiting); the rest wait for the next look,
 so none is lost. After the first look, a notification check fills each folder's oldest gap in batches
 of up to 100, even if a manual query has already cached the newest page. The notification cursor
-does not pass a gap or a failed fetch. Queued events keep the message's full ref, so a
+keeps track of failed downloads. When only the body is missing, verified headers can still
+trigger a notification. Missing headers are checked again while later readable mail can
+trigger once. Queued events keep the message's full ref, so a
 rebuilt folder or replaced account cannot redirect a worker to another message. Workers use
 only the stored sender and subject for older events without a verifiable ref. A
 reminder started this way delivers its text with the mail's sender and subject or the file's

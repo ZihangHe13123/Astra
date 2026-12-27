@@ -11,7 +11,7 @@ from typing import Any
 
 from .async_io import durable_io
 from .provider_errors import format_provider_error
-from .skill_learning import LearnedSkills, _digest, _now
+from .skill_learning import LearnedSkills, _digest, _file_version, _now
 from .learning_scope import learning_scope, scope_key
 from .skill_health import _references, document_dependencies, health_report, inspect_skills, skill_dependencies
 from .skill_provenance import automatic_names, can_route, read_visibility
@@ -272,7 +272,7 @@ class SkillCurator:
                     state["skills"].pop(name)
                     after[name] = {}
             after[target] = files
-            state["skills"][target] = {**state["skills"][target], "digest": _digest(files), "sources": sources}
+            state["skills"][target] = {**state["skills"][target], **_file_version(files), "sources": sources}
         if seen != set(batch["items"]):
             raise ValueError("Review omitted skills; no changes applied")
         merged = {name for item in actions if item["action"] == "merge" for name in item["names"][1:]}

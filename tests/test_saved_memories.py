@@ -46,8 +46,9 @@ def test_a_remembered_preference_is_saved_with_provenance_and_listed_with_its_da
     assert f"#{record.record_id[:8]} {saved_day} preference: Cite file:line in answers" in _index(store)
     assert changes == [{"event": "saved", "memory_id": record.record_id, "summary": "Cite file:line in answers",
                         "kind": "preference", "scope": "global"}]
-    again = _call(registry, action="remember", kind="preference", summary="cite FILE:line in answers")
-    assert "Already saved" in again["output"]
+    again = _call(registry, action="remember", kind="preference", summary="cite FILE:line in answers",
+                  content=record.content)
+    assert not again["error"] and "Already saved" in again["output"]
     assert len(store.record_store.list_records(status="active")) == 1 and len(changes) == 1
 
 

@@ -136,7 +136,7 @@ def _read_vectors(
         backend = embedder.ready_embedder()
         if backend is None:
             return _degraded("loading")
-        if embedder.uses_external_endpoint(backend):
+        if not embedder.endpoint_allowed(backend):
             return _degraded("unavailable")
         if identity != embedder.embedding_identity():
             return _degraded("model_mismatch")

@@ -109,6 +109,10 @@ _HIGH_IMPACT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in 
     r"发送|提交|上传|导出|分享|共享|删除|废纸篓|移到废纸篓|覆盖|另存为|保存副本|安装|卸载|移动|复制|重命名",
 ))
 
+# Match localized controls without treating every action in a window such as
+# “查找和替换” as a click on its Replace button.
+_LOCALIZED_CONTROL_EFFECT = re.compile(r"保存|替换|移除|运行|执行")
+
 _PERMISSION_GRANT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     r"授予.{0,8}(访问|权限)",
     r"授权",
@@ -699,11 +703,25 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
                 and hits[0].get("role") == "AXButton" and "AXPress" in hits[0].get("actions", ())
                 and str(hits[0].get("title") or hits[0].get("label") or "").strip().casefold() in {"取消", "cancel"}):
             reasons.difference_update({"unprofiled_bundle", "target_metadata_incomplete"})
+    effect_fields = other_fields
+    if (single_action and action_type == "click" and "save_new_copy_to" in reasons and not modifiers
+            and action.get("x") is None and action.get("y") is None and isinstance(action.get("element_ref"), str)
+            and len(elements) == 1 and elements[0].get("role") == "AXButton"):
+        # The path-bound save is already high impact. Count only additional
+        # effects here. The tool separately verifies the panel, button, fresh
+        # destination and matching one-time approval before it can reuse it.
+        button = {k: v for k, v in elements[0].items() if not (
+            k in {"label", "title"} and isinstance(v, str) and v.strip().casefold() in {"保存", "save"}
+        )}
+        semantics = _trusted_semantics(context, (button,))
+        effect_fields = _trusted_semantics(context, (button,), include_window_title=False)
     if _matches(_HIGH_IMPACT_PATTERNS, semantics):
-        if _matches(_HIGH_IMPACT_PATTERNS, title_text) and not _matches(_HIGH_IMPACT_PATTERNS, other_fields):
+        if _matches(_HIGH_IMPACT_PATTERNS, title_text) and not _matches(_HIGH_IMPACT_PATTERNS, effect_fields):
             reasons.add("keyword_window_title")
         else:
             reasons.add("keyword_element")
+    if _LOCALIZED_CONTROL_EFFECT.search(effect_fields):
+        reasons.add("keyword_element")
 
     if "prohibited" in reasons:
         risk = ComputerRisk.PROHIBITED

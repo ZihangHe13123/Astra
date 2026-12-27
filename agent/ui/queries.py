@@ -14,6 +14,7 @@ from agent.runtime.conversation_folder import listing_folder_lookup
 from agent.runtime.session_store import SessionStore
 from agent.ui.history_index import check_query_branch, history_page
 from agent.ui.delegates import delegate_history
+from agent.ui.json_lines import encode_frame
 
 
 @lru_cache(maxsize=1)
@@ -213,12 +214,17 @@ def query(request: dict, *, agent=None) -> object:
         from agent.runtime.paths import state_dir
         from agent.ui.activity import jobs_overview
         return jobs_overview(state_dir())
+    if method == "closed_items":
+        from agent.runtime.paths import state_dir
+        from agent.ui.today import closed_items
+        return closed_items(state_dir(), limit=params.get("limit"))
     if method in ("today", "today_task"):
         from agent.runtime.paths import state_dir
         from agent.ui.today import task_detail, today
         branch = params.get("branch", "main")
         if method == "today_task":
-            return task_detail(state_dir(), params.get("task_id", ""), delivery_id=params.get("delivery_id"), branch=branch)
+            return task_detail(state_dir(), params.get("task_id", ""), delivery_id=params.get("delivery_id"), branch=branch,
+                               progress=True)
         return today(state_dir(), period=params.get("period", "today"), before=params.get("before"), branch=branch)
     if method == "activity":
         from agent.runtime.paths import state_dir
@@ -257,7 +263,7 @@ def main() -> None:
             response = {"ok": False, "error": str(exc)}
         if serving:
             response["id"] = request.get("id") if isinstance(request, dict) else None
-        print(json.dumps(response, ensure_ascii=False), flush=True)
+        print(encode_frame(response), flush=True)
         if not serving:
             break
 

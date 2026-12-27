@@ -62,6 +62,10 @@ export class RemoteBridge implements DesktopBridge {
   /** Failed attempts to reach the Mac in a row, and whether the page was told it is unreachable. */
   private failures = 0;
   private offline = false;
+  private initialized = false;
+  private retryingSnapshot = false;
+  private initialRead?: Promise<Bootstrap>;
+  private pending?: { events: DesktopEvent[]; size: number; stale: boolean };
   private shared: Partial<Preferences> = {};
   private readyWaiters: (() => void)[] = [];
   private isReady = false;
@@ -110,10 +114,9 @@ export class RemoteBridge implements DesktopBridge {
       } catch (error) {
         if (error instanceof TokenExpiredError) this.token = undefined;
         // Two misses in a row (not a stream closed on purpose) say the Mac cannot be reached right now.
-        else if (!this.stream?.signal.aborted && !this.stopped && ++this.failures >= 2 && !this.offline) {
-          this.offline = true; this.deliver([{ link: "offline" }]);
-        }
+        else if (!this.stream?.signal.aborted && !this.stopped && ++this.failures >= 2) this.setOffline(true);
       }
+      this.isReady = false;
       if (this.stopped) return;
       if (this.hidden) { await new Promise<void>(resolve => { this.shown = resolve; }); this.shown = undefined; continue; }
       await this.env.sleep(delay);
@@ -122,7 +125,17 @@ export class RemoteBridge implements DesktopBridge {
   }
 
   /** Stops following the desktop (the page is going away). */
-  dispose() { this.stopped = true; this.stream?.abort(); this.shown?.(); }
+  dispose() {
+    this.stopped = true; this.stream?.abort(); this.shown?.();
+    this.pending = undefined;
+    for (const resolve of this.readyWaiters.splice(0)) resolve();
+  }
+
+  private setOffline(offline: boolean) {
+    if (this.offline === offline) return;
+    this.offline = offline;
+    this.deliver([{ link: offline ? "offline" : "online" }]);
+  }
 
   private deliver(events: DesktopEvent[]) { for (const handler of this.handlers) handler(events); }
 
@@ -131,7 +144,7 @@ export class RemoteBridge implements DesktopBridge {
     if ("reload" in message) { this.env.reload(); return; }
     if ("ready" in message) {
       this.failures = 0;
-      if (this.offline) { this.offline = false; this.deliver([{ link: "online" }]); }
+      if (!this.retryingSnapshot) this.setOffline(false);
       this.position ??= { seq: message.seq, instance: message.instance };
       this.isReady = true;
       for (const resolve of this.readyWaiters.splice(0)) resolve();
@@ -140,6 +153,17 @@ export class RemoteBridge implements DesktopBridge {
     if (id !== undefined && this.position) this.position.seq = id;
     if ("event" in message && message.event?.type === "voice_audio") {
       this.env.voice?.(message.event as { id?: string; at?: number; stop?: boolean }, voice => this.loadVoice(voice));
+    }
+    if (this.pending) {
+      // A long outage can cover many large histories. Refetch current state rather than keeping
+      // an unbounded stream in the page or applying an incomplete tail over an older snapshot.
+      if (this.pending.stale) return;
+      this.pending.size += data.length;
+      if (this.pending.events.length >= 4000 || this.pending.size > 4 * 1024 * 1024) {
+        this.pending.stale = true;
+        this.pending.events = [];
+      } else this.pending.events.push(message);
+      return;
     }
     this.queue.push(message);
     if (this.queue.length === 1) queueMicrotask(() => {
@@ -188,10 +212,50 @@ export class RemoteBridge implements DesktopBridge {
     this.env.save(JSON.stringify(own));
   }
 
-  async bootstrap(): Promise<Bootstrap> {
-    // The snapshot is taken after the stream is open, so no event falls between the two.
-    await this.ready();
-    const boot = await this.call("bootstrap", []) as Bootstrap;
+  bootstrap(): Promise<Bootstrap> {
+    if (this.initialized) return this.readSnapshot();
+    return this.initialRead ??= this.readSnapshot().finally(() => { this.initialRead = undefined; });
+  }
+
+  private async readSnapshot(): Promise<Bootstrap> {
+    // Open the stream before taking the first snapshot. A failed read can be retried even if
+    // the stream stayed open. Later ownership checks (e.g. after a failed send) still fail fast.
+    let delay = 1000;
+    let boot: Bootstrap;
+    for (;;) {
+      if (!this.initialized && !this.stopped) await this.ready();
+      if (this.stopped) throw new Error("连接已关闭。");
+      if (!this.initialized) this.pending = { events: [], size: 0, stale: false };
+      try {
+        boot = await this.call("bootstrap", []) as Bootstrap;
+        if (this.stopped) throw new Error("连接已关闭。");
+        if (!Array.isArray(boot?.sessions) || boot.sessions.some(session => !session?.id || !Number.isSafeInteger(session.revision))) {
+          throw new Error("未收到完整的会话快照。");
+        }
+        if (this.pending?.stale) {
+          await this.env.sleep(delay);
+          delay = Math.min(delay * 2, 10_000);
+          continue;
+        }
+        break;
+      } catch (error) {
+        if (this.initialized || this.stopped) throw error;
+        this.pending = { events: [], size: 0, stale: true };
+        this.retryingSnapshot = true;
+        this.setOffline(true);
+        await this.env.sleep(delay);
+        delay = Math.min(delay * 2, 10_000);
+      }
+    }
+    this.initialized = true;
+    this.retryingSnapshot = false;
+    if (this.isReady) this.setOffline(false);
+    if (this.pending) {
+      const versions = new Map(boot.sessions.map(session => [session.id, session.revision]));
+      const newer = this.pending.events.filter(event => !("revision" in event) || event.revision > (versions.get(event.runtime) ?? -1));
+      this.pending = undefined;
+      if (newer.length) this.deliver(newer);
+    }
     this.shared = boot.preferences ?? {};
     // Opened from a notification: straight to that conversation, while it is still open on the desktop.
     const opening = this.env.opening && boot.sessions.some(session => session.id === this.env.opening) ? this.env.opening : "";

@@ -49,7 +49,7 @@ def start_background(session_path: Path, memory_path: Path, vectors_path: Path,
 
             while not _stop.is_set():
                 backend = embedder.ready_embedder()
-                if backend is not None and not cancelled():
+                if backend is not None and not cancelled() and embedder.endpoint_allowed(backend):
                     try:
                         owner.acquire()
                     except InstanceAlreadyRunning:

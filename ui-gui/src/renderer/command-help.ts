@@ -2,10 +2,10 @@ import { PERSONAL_NAME, type CommandDescription } from "../bridge.js";
 import { approvalTierChoices } from "./approval-tier.js";
 
 export type CommandMode = { mode: string; command: string; label: string; description: string };
-export type CommandSuggestion = { value: string; label: string; description: string; more: boolean; hint?: string };
+export type CommandSuggestion = { value: string; label: string; description: string; more: boolean; hint?: string; notice?: boolean };
 
 export const names: Record<string, string> = {
-  image:"添加图片", bar:"酒吧", minimal:"极简模式", sip:"小酌", reset:"清空对话", compress:"压缩上下文",
+  image:"添加图片", bar:"酒吧", minimal:"极简模式", sip:"小酌", reset:"重置对话", compress:"压缩上下文",
   undo:"撤销对话轮次", retry:"重试回复", changes:"查看改动", think:"推理显示", model:"选择模型", effort:"推理强度", connect:"连接模型",
   persona:"选择人格", ptc:"工具形态", search:"搜索来源", tool:"工具结果", gallery:"图片画廊", doc:"文档", memory:"记忆", skills:"技能", learn:"技能学习",
   tools:"可用工具", browser:"浏览器控制", computer:"电脑控制", conclave:"专家研究", appshot:"窗口捕获", tasks:"任务", budget:"时间预算",
@@ -16,7 +16,7 @@ export const names: Record<string, string> = {
   weixin:"微信", guidance:"规则更新", jobs:"定时任务", onboard:"认识一下", usage:"用量与预算",
 };
 const descriptions: Record<string, string> = {
-  image:"选择图片附件，也可输入路径和说明", sip:"喝一口当前酒吧饮品", reset:"清空当前对话的上下文", compress:"用模型摘要压缩当前上下文",
+  image:"选择图片附件，也可输入路径和说明", sip:"喝一口当前酒吧饮品", reset:"空闲时新开工作对话，保留原对话。极简模式会清空当前对话", compress:"用模型摘要压缩当前上下文",
   undo:"撤销最近一轮问答，可指定轮数", retry:"移除上一轮回复，重新发送上一次请求", changes:"查看最近各轮的文件改动",
   think:"显示或隐藏模型返回的推理或摘要", model:"查看可用模型并切换", effort:"调整推理强度：low / high / xhigh / max", connect:"登录 ChatGPT 或配置 API 模型",
   ptc:"选择新对话的工具形态：native / code / both",
@@ -37,7 +37,9 @@ const usage: Record<string, string> = {
   "/image": "/image <图片路径> [说明]", "/undo": "/undo [1–50]", "/tool": "/tool [编号]", "/gallery": "/gallery [编号]", "/doc": "/doc [编号] · /doc open [编号]",
   "/budget": "/budget <秒数|off>", "/resume": "/resume <任务 ID>", "/cancel": "/cancel [任务 ID]",
   "/effort": "/effort <low|high|xhigh|max>", "/ptc": "/ptc <native|code|both>", "/wakeup": "/wakeup status · /wakeup after <秒数> <提示词>",
-  "/peers": "/peers · /peers name <新名字> · /peers takeover [任务 ID]", "/agents": "/agents · /agents cc on · off · /agents cc model <模型名> · /agents antigravity on · off · /agents antigravity model <模型名>", "/voice": "/voice on · off · stop · list · use <音色> · test [文字]",
+  "/peers": "/peers · /peers name <新名字> · /peers takeover [任务 ID]",
+  "/agents": "/agents · /agents cc on · off · /agents cc model <模型名> · /agents antigravity on · off · /agents antigravity model <模型名> · /agents codex on · off · /agents codex model <模型名>",
+  "/voice": "/voice on · off · stop · list · use <音色> · test [文字]",
 };
 
 /** Subcommands of an ordinary command, as [label, description]. */
@@ -104,6 +106,9 @@ const optionHelp: Record<string, [string, string]> = {
   "/voice test": ["试听", "用当前音色朗读一句示例"],
   "/memory proposals": ["待审核的建议", "查看后台整理提出的记忆修改"],
   "/memory accept": ["接受建议", "按编号或 all 应用修改建议"], "/memory dismiss": ["丢弃建议", "按编号或 all 丢弃修改建议"],
+  "/memory recent": ["近况互看", "查看个人对话和微信是否互相附上最近的聊天"],
+  "/memory recent on": ["开启近况互看", "个人对话和微信互相附上最近 24 小时的聊天摘录"],
+  "/memory recent off": ["关闭近况互看", "两边不再互相附上聊天摘录"],
   "/memory consolidation": ["记忆整理设置", "查看后台整理模式，打开设置"],
   "/memory consolidation off": ["关闭记忆整理", "不在后台整理记忆"],
   "/memory consolidation review": ["记忆整理：需审核", "提出修改建议，你逐条确认"],
@@ -208,6 +213,9 @@ const optionHelp: Record<string, [string, string]> = {
   "/agents antigravity on": ["启用 Antigravity", "任务说明和项目代码会由它发给 Google，用你自己的额度"],
   "/agents antigravity off": ["停用 Antigravity", "不再派新活，正在做的不受影响"],
   "/agents antigravity model": ["Antigravity 的模型", "填写 agy models 列出的名字；填 default 就用它自己设置的模型"],
+  "/agents codex on": ["启用 Codex", "任务和代码发给 OpenAI，使用你的额度。派活时忽略个人和项目 .rules 中的放行和禁止规则。"],
+  "/agents codex off": ["停用 Codex", "不再派新活，正在做的不受影响"],
+  "/agents codex model": ["Codex 的模型", "填写 Codex 模型名，填 default 就沿用命令行设置"],
   "/guidance status": ["规则状态", "查看当前对话已应用的规则"],
   "/guidance refresh --now": ["立即应用规则", "对话空闲时，把已保存的修改应用到当前对话"],
   "/jobs list": ["任务列表", "查看已保存的定时任务"],
@@ -297,6 +305,7 @@ export function suggestCommands(catalog: CommandDescription[], draft: string, mo
     const action = value.slice(command.command.length + 1);
     const translated = mode && modeActionHelp(action, mode) || optionHelp[value];
     return { value, label: translated?.[0] || option.command, description: option.description,
+      ...(value === "/agents codex on" ? { notice: true } : {}),
       // A standalone action may also have narrower variants, such as "wiki revoke digest".
       more: option.argsRequired ?? ((command.command === "/sandbox" && option.completion.endsWith(" "))
         || command.options.some(other => other.completion.trim().startsWith(`${value} `))),

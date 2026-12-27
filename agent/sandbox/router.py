@@ -125,7 +125,9 @@ class SandboxRouter(Sandbox):
         mode = "local"
         if await _docker_available():
             try:
-                result = await self._backend("docker").execute_python("print('ok')")
+                docker = cast(DockerSandbox, self._backend("docker"))
+                result = (await docker.probe_workspace() if sys.platform == "linux"
+                          else await docker.execute_python("print('ok')"))
                 if result.get("exit_code") == 0:
                     mode = "docker"
                 elif self._warn:

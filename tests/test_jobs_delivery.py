@@ -204,6 +204,29 @@ def test_check_results_wait_out_quiet_hours_but_a_timed_reminder_does_not(tmp_pa
     assert quiet_hours(store.home) is None and quiet_until(None, night) is None
 
 
+@pytest.mark.parametrize("fold", [0, 1])
+def test_repeated_hour_defers_checks_until_the_next_end_without_blocking_reminders(tmp_path, monkeypatch, fold):
+    tz = "America/New_York"
+    monkeypatch.setenv("AGENT_TIMEZONE", tz)
+    local = datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo(tz), fold=fold)
+    now, end = local.timestamp(), local.replace(minute=30).timestamp()
+    store = JobStore(tmp_path / "home")
+    set_quiet_hours(store.home, {"start": "23:00", "end": "01:30"})
+    check(store, tmp_path, next_at=now)
+    report = finish(store, now, output="report")
+    recorder = Recorder()
+    deliver(store, recorder, now)
+    pushes = {push["target"]: push for push in store.pushes(report["id"])}
+    assert pushes["desktop"]["next_try"] == pushes["weixin"]["next_try"] == end
+    assert not store.due_pushes(now=now + 1)
+    reminder(store, tmp_path, next_at=now + 60)
+    timed = finish(store, now + 60, output="now")
+    deliver(store, recorder, now + 60)
+    assert [event["run_id"] for event in recorder.desktop] == [timed["id"]]
+    deliver(store, recorder, end)
+    assert [event["run_id"] for event in recorder.desktop] == [timed["id"], report["id"]]
+
+
 def test_quiet_hours_are_read_from_the_home_and_validated(tmp_path):
     home = tmp_path / "home"
     assert quiet_hours(home) == {"start": "23:00", "end": "08:00"}
@@ -427,3 +450,92 @@ def test_ordinary_thread_delivery_has_one_saved_copy(tmp_path, fault, monkeypatc
     copies = [m for m in messages if m.get("provenance") == "job:" + run["id"]]
     assert len(store.inbox()) == 1 and store.pushes(run["id"])[0]["state"] == "sent"
     assert len(copies) == 1, (len(copies), events)
+
+
+@pytest.mark.parametrize("case", ["restart", "offline", "retry", "upgrade", "stale", "no_quiet"])
+def test_long_quiet_hours_start_the_result_expiry_clock_at_release(tmp_path, case):
+    store = JobStore(tmp_path / "home")
+    start, end = at("2026-10-26T18:00"), at("2026-10-27T08:00")
+    set_quiet_hours(store.home, None if case == "no_quiet" else {"start": "18:00", "end": "08:00"})
+    check(store, tmp_path, next_at=start)
+    run = finish(store, start, output="news")
+    recorder = Recorder(failures=int(case == "retry"))
+    if case not in {"offline", "no_quiet"}:
+        deliver(store, recorder, start)
+        assert not recorder.weixin and not recorder.desktop and len(recorder.thread) == 1
+        held = [p for p in store.pushes(run["id"]) if p["target"] != "thread"]
+        assert len(held) == 2 and all(p["next_try"] == end and not p["attempts"] for p in held)
+    if case == "upgrade":
+        # Reconstruct a v17 queue, where only the pending reason and retry time survived.
+        with store.transaction() as db:
+            if "quiet_end" in {row["name"] for row in db.execute("PRAGMA table_info(pushes)")}:
+                db.execute("ALTER TABLE pushes DROP COLUMN quiet_end")
+            db.execute("PRAGMA user_version=17")
+    if case in {"retry", "upgrade"}:
+        set_quiet_hours(store.home, None)
+    first = end + MAX_AGE + 1 if case == "stale" else end
+    deliver(JobStore(store.home), recorder, first)
+    if case == "retry":
+        assert not recorder.weixin and len(recorder.desktop) == 1
+    deliver(JobStore(store.home), recorder, first + RETRY_SECONDS[0])
+    assert len(recorder.thread) == 1
+    if case in {"stale", "no_quiet"}:
+        assert not recorder.desktop and not recorder.weixin
+        assert {p["detail"] for p in store.pushes(run["id"]) if p["target"] != "thread"} == {"expired"}
+    else:
+        assert len(recorder.weixin) == len(recorder.desktop) == 1
+        assert all(p["state"] == "sent" for p in store.pushes(run["id"]))
+
+
+@pytest.mark.parametrize("case", [
+    "cross_start", "late_queue", "offline_retry", "turned_off", "turned_on", "timed", "next_night", "upgrade_sleep",
+])
+def test_expiry_respects_when_the_result_actually_entered_quiet_hours(tmp_path, case):
+    store = JobStore(tmp_path / "home")
+    night, morning = at("2026-10-26T18:00"), at("2026-10-27T08:00")
+    window = {"start": "18:00", "end": "08:00"}
+    set_quiet_hours(store.home, None if case == "turned_on" else window)
+    started = night - 60 if case in {"cross_start", "late_queue", "upgrade_sleep"} else night
+    (reminder if case == "timed" else check)(store, tmp_path, next_at=started)
+    run = store.claim_due(now=started)
+    assert run and store.finish(run["id"], "completed", output="news", now=night + 60)
+    store.deliver_pending(now=morning if case == "late_queue" else night + 60)
+    if case == "upgrade_sleep":
+        # v17 recorded no deferral reason while the host was asleep.
+        with store.transaction() as db:
+            db.execute("ALTER TABLE pushes DROP COLUMN quiet_end")
+            db.execute("PRAGMA user_version=17")
+    if case in {"turned_off", "turned_on"}:
+        set_quiet_hours(store.home, window if case == "turned_on" else None)
+    recorder = Recorder(failures=int(case == "offline_retry"))
+    if case == "next_night":
+        # Missing the whole first morning must not buy another day of retries.
+        deliver(store, recorder, morning + 10 * 3600)
+        morning += 24 * 3600
+    deliver(JobStore(store.home), recorder, morning)
+    if case == "offline_retry":
+        assert len(recorder.desktop) == 1 and not recorder.weixin
+        set_quiet_hours(store.home, None)
+    deliver(JobStore(store.home), recorder, morning + RETRY_SECONDS[0])
+    assert len(recorder.thread) == 1
+    count = 0 if case in {"turned_on", "timed", "next_night"} else 1
+    assert len(recorder.desktop) == len(recorder.weixin) == count
+    if not count:
+        assert {p["detail"] for p in store.pushes(run["id"]) if p["target"] != "thread"} == {"expired"}
+
+
+def test_one_invalid_legacy_timestamp_cannot_block_other_deliveries_on_upgrade(tmp_path):
+    store = JobStore(tmp_path / "home")
+    now = at("2026-10-26T18:00")
+    check(store, tmp_path, next_at=now)
+    broken = finish(store, now, output="bad time")
+    reminder(store, tmp_path, next_at=now + 60)
+    ready = finish(store, now + 60, output="on time")
+    with store.transaction() as db:
+        db.execute("ALTER TABLE pushes DROP COLUMN quiet_end")
+        db.execute("UPDATE runs SET finished_at=NULL WHERE id=?", (broken["id"],))
+        db.execute("UPDATE pushes SET next_try=? WHERE run_id=?", (1e300, broken["id"]))
+        db.execute("PRAGMA user_version=17")
+    recorder = Recorder()
+    deliver(JobStore(store.home), recorder, now + 60)
+    assert [item["run_id"] for item in recorder.desktop] == [ready["id"]]

@@ -115,7 +115,7 @@ def test_provider_flow_over_real_ipc(tmp_path, monkeypatch, unconfigured, manual
         send({"type": "command", "cmd": f"/model {selector}"})
         selected = wait(lambda e: e.get("type") == "model_info" and e.get("model_key") == selector)
         assert selected["recent_models"][0] == selector
-        assert selected["context_limit"] == (24_576 if manual_model else 32_768)
+        assert selected["context_limit"] == (22_528 if manual_model else 32_768)
         assert json.loads((tmp_path / "settings.json").read_text())["selected_model"] == selector
         # A slow GET must not block live controls or a second provider's UI.
         server.slow = True
@@ -126,7 +126,7 @@ def test_provider_flow_over_real_ipc(tmp_path, monkeypatch, unconfigured, manual
         wait(lambda e: e.get("type") == "yolo_status", timeout=2)
         server.release.set()
         refreshed = wait(lambda e: e.get("type") == "model_info" and e.get("model_key") == selector)
-        assert refreshed["context_limit"] == (263_808 if manual_model else 136_000)
+        assert refreshed["context_limit"] == (246_808 if manual_model else 136_000)
         current = next(item for item in refreshed["models"] if item["current"])
         assert current["context_limit"] == 272_000
         assert current["source"] == "live"

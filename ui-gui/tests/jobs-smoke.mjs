@@ -241,6 +241,19 @@ try {
   await standup.getByRole('button', { name: '恢复' }).click();
   await standup.getByText('启用中').waitFor();
   console.log('PASS the jobs page lists jobs and results, marks a result read, pauses and resumes a job');
+  const quiet = dialog.locator('.quiet-hours');
+  const start = quiet.getByLabel('安静时段开始');
+  await expect(start).toHaveValue('23:00');
+  await start.fill('22:00');
+  // A change outside the panel lets us observe an actual poll without assuming its timing.
+  await page.evaluate(() => window.astra.jobs('quiet', '23:15', '08:00'));
+  await expect(quiet).toContainText('23:15–08:00', { timeout: 15000 });
+  await expect(start).toHaveValue('22:00');
+  await quiet.getByRole('button', { name: '保存' }).click();
+  await expect(quiet).toContainText('22:00–08:00', { timeout: 10000 });
+  assert.deepEqual(await page.evaluate(async () => (await window.astra.query('jobs')).quiet_hours),
+    { start: '22:00', end: '08:00' });
+  console.log('PASS quiet hours keep the edited time through a poll and persist it on save');
   // The modal answers Escape while focus is inside it; a click on a re-rendered button may have left it.
   await dialog.press('Escape');
   await dialog.waitFor({ state: 'detached' });

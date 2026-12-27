@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from agent.runtime.async_io import durable_io
 from agent.runtime.tools.peers import register_handoff_tool
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
-from agent.runtime.work_items import WorkItemError, WorkItems
+from agent.runtime.work_items import OPEN, WorkItemError, WorkItems
 
 
 def register_work_items_tool(tools: ToolRegistry, items: WorkItems, *, requester: Callable[[], str],
@@ -19,7 +19,14 @@ def register_work_items_tool(tools: ToolRegistry, items: WorkItems, *, requester
                          waiting: str | None = None, deliverables: list[str] | None = None, outcome: str = "") -> str:
         try:
             if action == "list":
-                return json.dumps(await durable_io(items.overview, requester()), ensure_ascii=False)
+                # An ended item's id goes on from there. The result says so when there is more: the schema stays as it
+                # is, so a conversation that began before this can do it too.
+                past = item_id and (await durable_io(items.get, item_id))["state"] != OPEN
+                view = await durable_io(items.closed, item_id) if past else await durable_io(items.overview, requester())
+                if view["earlier"]:
+                    view["note"] = (f"{view['earlier']} more ended before these. To see them, list with item_id="
+                                    f"{view['closed'][-1]['item_id']}, which goes on from that one back.")
+                return json.dumps(view, ensure_ascii=False)
             if action == "save":
                 # An empty field means it was not given; only waiting is something to clear.
                 item = await durable_io(items.save, item_id, title=title or None, goal=goal or None, progress=progress or None,

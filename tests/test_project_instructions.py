@@ -46,6 +46,26 @@ def test_path_rule_keeps_leading_dot_directory_name(tmp_path):
     )
     instructions = ProjectInstructions(tmp_path, trusted=True)
     assert "Validate workflows" in instructions.rules_for({".github/workflows/ci.yml"})
+    assert "Validate workflows" in instructions.rules_for({str(tmp_path / ".github/workflows/ci.yml")})
+    assert not instructions.rules_for({str(tmp_path.parent / ".github/workflows/ci.yml")})
+    assert not instructions.rules_for({"github/workflows/ci.yml"})
+
+
+def test_discovery_deduplicates_rule_inputs_inside_the_project(tmp_path):
+    root = tmp_path / "project"
+    area = root / "Area"
+    area.mkdir(parents=True)
+    (root / ".git").mkdir()
+    rules = root / ".astra" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "example.md").write_text("---\npaths: [Area/Mixed.py]\n---\nMatch once.", encoding="utf-8")
+    instructions = ProjectInstructions(area, trusted=True)
+    paths = set()
+    instructions.discover({"./Mixed.py", str(area / "Mixed.py"), "../Area/Mixed.py",
+                           str(tmp_path / "Mixed.py")}, rule_paths=paths)
+    assert paths == {"Area/Mixed.py"}
+    assert instructions.rules_for(paths).count("Match once.") == 1
+    assert not instructions.rules_for({"Area/mixed.py"})
 
 
 def test_project_instruction_budget_is_bounded(tmp_path):

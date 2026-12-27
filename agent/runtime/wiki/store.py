@@ -43,6 +43,7 @@ class Snapshot:
     new: list[Claim]
     dropped: set[str] = field(default_factory=set)
     forgotten: set[str] = field(default_factory=set)
+    protected_titles: set[tuple[str, str, str]] = field(default_factory=set)
 
     def exclude_credentials(self, keys):
         unsafe = {cid for cid, claim in self.wiki.claims.items() if contains_key(claim.wire(), keys)}
@@ -103,13 +104,27 @@ def digest_id(cid: str) -> int:
     return (int(cid[1:]) - 1) // 40 + 1
 
 
-def forgotten_refs(db):
-    """A forgotten page can have several source references and no single source_message_id."""
-    return {row[0] for row in db.execute(
-        "SELECT source_message_id FROM memory_records WHERE status='forgotten' AND source_message_id!='' "
-        "UNION ALL SELECT json_extract(c.value,'$.ref') FROM memory_records r, "
+def _withdrawn_refs(db) -> tuple[set[str], set[str]]:
+    """Separate forgotten memories from evidence once cited by a forgotten page."""
+    memories = {row[0].removeprefix("turn-") if row[0].startswith("turn-archive:") else row[0] for row in db.execute(
+        "SELECT source_message_id FROM memory_records WHERE status='forgotten' AND source_message_id!=''")}
+    pages = {row[0] for row in db.execute(
+        "SELECT json_extract(c.value,'$.ref') FROM memory_records r, "
         "json_each(r.metadata_json,'$.citations') c "
         "WHERE r.kind='page' AND r.status='forgotten' AND c.type='object'")}
+    return memories, pages
+
+
+def forgotten_refs(db):
+    memories, pages = _withdrawn_refs(db)
+    return memories | pages
+
+
+def _keeps_citation(record: MemoryRecord, claim: Claim) -> bool:
+    """Only the surviving page can carry forward the exact sources it already cites."""
+    citations = [(item.get("ref"), item.get("grade")) for item in record.metadata.get("citations", [])
+                 if isinstance(item, dict) and item.get("claim") == claim.id]
+    return citations == [(ref.ref, ref.grade) for ref in claim.refs]
 
 
 def has_forgotten_source(claim: Claim, forgotten: set[str]) -> bool:
@@ -467,6 +482,7 @@ class WikiStore:
         ]
         claims = {}
         forgotten = set()
+        retained_only = set()
         heads = {}
         projects = {}
         with self.repo.core_transaction(write=False) as db:
@@ -480,9 +496,11 @@ class WikiStore:
                 heads[page["id"]] = record
             refs = set(requested) | {cid for r in heads.values() for cid in page_claims(r.metadata["page"])}
             source_ids = sorted({digest_id(cid) for cid in refs} - {0})
-            withdrawn = forgotten_refs(db)
+            withdrawn, forgotten_pages = _withdrawn_refs(db)
             for row in db.execute(
-                "SELECT id,session_key,claims FROM wiki_digests WHERE status IN ('pending','merged') "
+                "SELECT id,session_key,claims,status FROM wiki_digests "
+                "WHERE (status IN ('pending','merged') OR (status='undone' AND EXISTS "
+                "(SELECT 1 FROM wiki_passes WHERE id=wiki_digests.pass_id AND status='undone'))) "
                 "AND id IN (SELECT value FROM json_each(?))", (compact(source_ids),)
             ):
                 for raw in json.loads(row["claims"]):
@@ -493,17 +511,31 @@ class WikiStore:
                     if claim := _claim(raw):
                         if has_forgotten_source(claim, withdrawn):
                             forgotten.add(cid)
-                        else:
-                            claims[cid] = claim
+                            continue
+                        if has_forgotten_source(claim, forgotten_pages):
+                            forgotten.add(cid)
+                            retained_only.add(cid)
+                        if row["status"] == "undone":
+                            # Undo skips pages changed by a later pass. Their
+                            # old citations are still needed to edit them.
+                            retained_only.add(cid)
+                        claims[cid] = claim
             next_page = int(self._meta(db, "wiki_next_page", 1))
-        new = [claims[cid] for cid in requested if cid in claims]
+        new = [claims[cid] for cid in requested if cid in claims and cid not in retained_only]
         # An update must be able to keep all existing citations. Leave an unverifiable page intact.
-        visible = set(requested)
+        visible = {c.id for c in new}
+        protected_titles = set()
         for pid, record in list(heads.items()):
             page = record.metadata["page"]
             cited = page_claims(page)
             workspace = record.metadata.get("workspace_key")
-            if not cited <= claims.keys() or (page["scope"] == "project" and any(
+            # A still-live page affected by a withdrawal must not be replaced
+            # with a namesake if the model fails to select the original.
+            if cited & (retained_only | forgotten):
+                protected_titles.add((page["scope"], workspace or "", page["title"].strip().casefold()))
+            if not cited <= claims.keys() or any(
+                not _keeps_citation(record, claims[c]) for c in cited & retained_only
+            ) or (page["scope"] == "project" and any(
                 claims[c].workspace != workspace for c in cited
             )):
                 del heads[pid]
@@ -527,7 +559,7 @@ class WikiStore:
         wiki = Wiki(claims, projects, single_line_headings=True)
         wiki.next_page = next_page
         wiki.pages = {pid: {"active": True, "versions": [r.metadata["page"]]} for pid, r in heads.items()}
-        return Snapshot(wiki, heads, new, forgotten=forgotten)
+        return Snapshot(wiki, heads, new, forgotten=forgotten, protected_titles=protected_titles)
 
     @staticmethod
     def _meta(db, key, default):
@@ -605,7 +637,7 @@ class WikiStore:
             assert pid is not None
             edits = snapshot.wiki.apply(operations, snapshot.new, local_day(finished), pid)
             next_page = self._meta(db, "wiki_next_page", 1)
-            forgotten = forgotten_refs(db)
+            forgotten, forgotten_pages = _withdrawn_refs(db)
             for index, edit in enumerate(edits):
                 repair_mark = {"repaired": True} if index in repaired else {}
                 if diagnostics and index in diagnostics:
@@ -638,10 +670,16 @@ class WikiStore:
                 log.append(entry)
                 if action == "create":
                     conflict = "" if before is None and int(logical[1:]) >= next_page else "stale_snapshot"
+                    workspace = snapshot.wiki.projects[page["project"]] if page["scope"] == "project" else ""
+                    if (page["scope"], workspace, page["title"].strip().casefold()) in snapshot.protected_titles:
+                        conflict = "duplicate_title"
                 else:
                     conflict = page_conflict(db, before) if before else "page_deleted"
                 if not conflict and action != "retire" and any(
-                    has_forgotten_source(snapshot.wiki.claims[cid], forgotten) for cid in page_claims(page)
+                    has_forgotten_source(claim, forgotten) or (
+                        has_forgotten_source(claim, forgotten_pages)
+                        and (before is None or not _keeps_citation(before, claim))
+                    ) for claim in (snapshot.wiki.claims[cid] for cid in page_claims(page))
                 ):
                     conflict = "forgotten"
                 if logical in blocked or conflict:

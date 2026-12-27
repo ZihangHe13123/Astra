@@ -84,6 +84,7 @@ AS_STORAGE_API void *as_private_media_open(const uint16_t *path, int32_t create,
 AS_STORAGE_API int32_t as_private_media_rename(void *directory, const uint16_t *destination);
 // Preflight every direct child before deletion. Unknown names, links, ACLs,
 // reparse points and busy files refuse the operation; never recurse.
+AS_STORAGE_API int32_t as_private_media_preflight_delete(void *directory);
 AS_STORAGE_API int32_t as_private_media_delete(void *directory);
 // Bounded, direct-child inventory from a revalidated relative directory handle.
 // controlOnly permits broker.json/settings.json only; no file is ever deleted.

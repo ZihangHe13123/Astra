@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from .base import execution_timeout
 from .capabilities import SandboxCapabilities
 from .local import LocalSandbox, _TimeLimitExceeded
 from . import native_job, native_linux
@@ -99,7 +100,7 @@ async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, au
             policy.workspace,
             {**child_environment(scratch, Path(policy.workspace), policy.toolchain), **(extra_env or {})},
             stdin=stdin,
-            timeout=executor.timeout,
+            timeout=execution_timeout(executor.timeout),
             cpu=executor.max_cpu_seconds,
             memory_mb=executor.max_memory_mb,
             stop=stop,

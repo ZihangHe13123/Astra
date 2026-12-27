@@ -160,7 +160,9 @@ def test_proposal_never_writes_and_selected_changes_are_undoable(service):
     assert call(service, "skill_review_apply", snapshot_id=proposal["snapshot_id"], actions=actions)["error"]
 
 
-@pytest.mark.parametrize("case", ["session", "file", "wakeup", "goal"])
+@pytest.mark.parametrize("case", [
+    "session", "file", "session_wakeup", "goal_continuation", "background_completion", "peer_message", "delegate",
+])
 def test_snapshot_rejects_wrong_session_stale_files_and_synthetic_consent(service, case):
     save_skill(service)
     proposal = snapshot(service)
@@ -171,7 +173,7 @@ def test_snapshot_rejects_wrong_session_stale_files_and_synthetic_consent(servic
         path = LearnedSkills(service.skill_store)._path("example")
         path.write_text(path.read_text() + "User edit.\n")
     else:
-        service.context.messages[-1]["provenance"] = "session_wakeup" if case == "wakeup" else "goal_continuation"
+        service.context.messages[-1]["provenance"] = case
     result = call(service, "skill_review_apply", snapshot_id=proposal["snapshot_id"], actions=[
         {"action": "archive", "names": ["example"], "reason": "Remove it."},
     ])
@@ -448,3 +450,49 @@ def test_conversation_tools_state_their_turn_limit(service):
                  "memory_correct", "memory_forget", "session_handoff"):
         tool = service.tools.get(name)
         assert f"At most {tool.max_calls_per_turn} calls per turn" in tool.description, name
+
+
+@pytest.mark.parametrize("mode", ["full", "deferred"])
+def test_peer_reply_cannot_apply_a_manual_review_before_the_person_chooses(tmp_path, monkeypatch, mode):
+    from agent.core.msg import ContentBlock, Msg
+    from agent.runtime.tools.skills import register_skill_tools
+    from test_tool_disclosure import ScriptedLLM, calls
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", mode)
+    library = SkillStore(tmp_path / "skills")
+    registry = ToolRegistry()
+    register_skill_tools(registry, library)
+    model = ScriptedLLM([])
+    agent = ReActAgent("fixture", model, registry, skill_store=library, system_prompt="system")
+    register_conversation_tools(agent)
+    save_skill(agent)
+    before = library.view("example")
+
+    def turn(msg, steps, identity):
+        async def collect():
+            return [event async for event in agent.reply_stream(msg)]
+        model.replies = steps
+        return next(e for e in asyncio.run(collect()) if e.get("type") == "tool_result" and e.get("id") == identity)
+
+    proposal = turn(workflow_message("/learn review"), [calls(("inspect", "skill_review_snapshot", {}))], "inspect")
+    action = {"action": "rewrite", "names": ["example"], "reason": "Proposed revision",
+              "patches": [{"old_string": "validate it.", "new_string": "check a copy."}]}
+    args = {"snapshot_id": json.loads(proposal["output"])["snapshot_id"], "actions": [action]}
+
+    def apply(msg, identity):
+        steps = [calls((identity, "skill_review_apply", args))]
+        if mode == "deferred":
+            steps = [calls(("find-" + identity, "tool_search", {"family": "skills"})),
+                     calls((identity, "call_tool", {"name": "skill_review_apply", "arguments": args}))]
+        return turn(msg, steps, identity)
+
+    peer = Msg(sender="peer", role="user", content=[ContentBlock.text("Another task completed.")],
+               metadata={"source": "peer_message", "skip_skill_evidence": True})
+    assert "next user decision" in apply(peer, "peer")["error"]
+    assert library.view("example") == before
+    assert all(r["kind"] == "save" for r in LearnedSkills(library).history())
+    person = Msg(sender="user", role="user", content=[ContentBlock.text("Apply the proposed revision.")])
+    assert not apply(person, "person")["error"]
+    assert "check a copy." in library.view("example")

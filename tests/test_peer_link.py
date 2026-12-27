@@ -25,11 +25,23 @@ class Clock:
 
 @pytest.fixture
 def pair(tmp_path):
+    return make_pair(tmp_path, personal=False)
+
+
+@pytest.fixture(params=[False, True], ids=["legacy", "deliveries"])
+def handoff(tmp_path, request):
+    return make_pair(tmp_path, personal=request.param)
+
+
+def make_pair(tmp_path, *, personal):
     clock = Clock()
     path = tmp_path / "peers.db"
     ppt = PeerLink(path, site="mac", clock=clock)
     tests = PeerLink(path, site="mac", clock=clock)
-    ppt.join("session_a", "做PPT", workspace="/work/a")
+    if personal:
+        ppt.join("personal", "做PPT", workspace="/work/a", path=tmp_path / "sessions/personal.json")
+    else:
+        ppt.join("session_a", "做PPT", workspace="/work/a")
     tests.join("session_b", "跑测试", workspace="/work/b")
     return ppt, tests, clock
 
@@ -41,8 +53,8 @@ def test_sessions_see_each_other_by_name_and_identity(pair):
     assert [p["name"] for p in tests.peers()] == ["做PPT"]
 
 
-def test_a_task_round_trip_follows_a2a_states(pair):
-    ppt, tests, _ = pair
+def test_a_task_round_trip_follows_a2a_states(handoff):
+    ppt, tests, _ = handoff
     sent = ppt.send("Run the unit tests in /work/b and tell me what fails.", to="跑测试")
     task_id = sent["task_id"]
     assert task_id.startswith("mac:t-") and sent["state"] == "submitted"
@@ -58,7 +70,7 @@ def test_a_task_round_trip_follows_a2a_states(pair):
     tests.update(task_id, "input-required", "All of them, or only tests/unit?")
     [question] = ppt.claim_inbox()
     assert (question["state"], question["body"]) == ("input-required", "All of them, or only tests/unit?")
-    answered = ppt.send("Only tests/unit.", task_id=task_id)
+    answered = ppt.send("Only tests/unit.", task_id=task_id, version=question.get("version", ""))
     assert answered["state"] == "working"  # an answer puts the task back to work
     [answer] = tests.claim_inbox()
     assert (answer["body"], answer["state"]) == ("Only tests/unit.", "working")
@@ -68,7 +80,7 @@ def test_a_task_round_trip_follows_a2a_states(pair):
     assert (result["state"], result["body"]) == ("completed", "2 failures: test_a, test_b.")
     assert ppt.tasks() == [] and tests.tasks() == []
     # Accepted, it is closed and takes no more messages, so two sessions cannot thank each other forever.
-    assert ppt.update(task_id, "accepted", "Ran test_a: it fails as said.")["state"] == "accepted"
+    assert ppt.update(task_id, "accepted", "Ran test_a: it fails as said.", version=result.get("version", ""))["state"] == "accepted"
     assert not tests.has_mail()
     for session in (ppt, tests):
         with pytest.raises(PeerError, match="already completed"):
@@ -203,6 +215,17 @@ def test_a_closed_session_is_found_by_its_task_name_or_conversation(pair):
     # Nothing is stored for a session that is not there to read it.
     with pytest.raises(PeerError, match="not open, so nothing was sent"):
         ppt.send("And the docs.", task_id=task_id)
+
+
+def test_legacy_directory_can_identify_an_open_sibling_by_its_saved_conversation(pair):
+    manager, worker, _ = pair
+    worker.join("session_b", "worker", conversation="session_b")
+    task = manager.send("Check the build", to=worker.peer_id)["task_id"]
+    worker.leave()
+    worker.join("branch_1_x", "worker", conversation="session_b")
+    with pytest.raises(PeerError, match="different reply version"):
+        manager.closed_target(task_id=task)
+    assert not worker.has_mail()
 
 
 def test_a_mailbox_from_before_acceptance_keeps_working(tmp_path):
@@ -456,12 +479,13 @@ def test_stop_only_returns_this_turn_and_keeps_other_requesters_answers_private(
 
 
 @pytest.mark.parametrize("lost", ["replacement", "reclaimed", "stop"])
-def test_unread_supplement_waits_across_reopen_but_new_task_still_runs(pair, monkeypatch, lost):
-    asker, worker, clock = pair
-    task = asker.send("already started", to=worker.peer_id)["task_id"]
+def test_unread_supplement_waits_across_reopen_but_new_task_still_runs(handoff, monkeypatch, lost):
+    asker, worker, clock = handoff
+    sent = asker.send("already started", to=worker.peer_id)
+    task = sent["task_id"]
     worker.claim_inbox()
-    asker.send("supplement 1", task_id=task)
-    asker.send("supplement 2", task_id=task)
+    first = asker.send("supplement 1", task_id=task, version=sent.get("version", ""))
+    asker.send("supplement 2", task_id=task, version=first.get("version", ""))
     new = asker.send("not started", to=worker.peer_id)["task_id"]
     if lost == "reclaimed":
         worker.leave()
@@ -471,12 +495,12 @@ def test_unread_supplement_waits_across_reopen_but_new_task_still_runs(pair, mon
     replacement = PeerLink(asker.path, site="mac", clock=clock)
     pid = os.getpid() + 1
     monkeypatch.setattr(peer_link.os, "getpid", lambda: pid)
-    replacement.join("session_b", "跑测试")
+    replacement.join("session_b", "跑测试", workspace="/work/b")
     reports = [m for m in asker.claim_inbox() if m["task_id"] == task]
     assert len(reports) == 1 and reports[0]["note"] == STOPPED and "2 unread" in reports[0]["body"]
     assert [m["task_id"] for m in replacement.claim_inbox()] == [new]
     assert not replacement.has_mail() and not replacement.claim_inbox()
-    asker.send("continue", task_id=task)
+    asker.send("continue", task_id=task, version=reports[0].get("version", ""))
     assert [m["body"] for m in replacement.claim_inbox()] == ["supplement 1", "supplement 2", "continue"]
 
 
@@ -561,12 +585,13 @@ def test_finish_waits_for_unread_rework_even_while_finishing_other_tasks(pair):
     assert worker.finish_unreported([redo], "corrected")[0]["text"] == "corrected"
 
 
-def test_completed_refuses_unread_supplements_until_all_have_been_read(pair):
-    asker, worker, _ = pair
-    task = asker.send("check Linux", to=worker.peer_id)["task_id"]
+def test_completed_refuses_unread_supplements_until_all_have_been_read(handoff):
+    asker, worker, _ = handoff
+    sent = asker.send("check Linux", to=worker.peer_id)
+    task = sent["task_id"]
     worker.claim_inbox()
     for detail in ("also cover Windows", "also cover macOS"):
-        asker.send(detail, task_id=task)
+        sent = asker.send(detail, task_id=task, version=sent.get("version", ""))
     with pytest.raises(PeerError, match="2 unread"):
         worker.update(task, "completed", "Linux only")
     assert not asker.has_mail() and not asker.unchecked()
@@ -580,12 +605,13 @@ def test_completed_refuses_unread_supplements_until_all_have_been_read(pair):
 
 
 @pytest.mark.parametrize("report", ["working", "completed"])
-def test_resuming_in_project_releases_held_supplements_before_completion(pair, report):
-    asker, worker, _ = pair
-    task = asker.send("check Linux", to=worker.peer_id)["task_id"]
+def test_resuming_in_project_releases_held_supplements_before_completion(handoff, report):
+    asker, worker, _ = handoff
+    sent = asker.send("check Linux", to=worker.peer_id)
+    task = sent["task_id"]
     worker.claim_inbox()
-    asker.send("also cover Windows", task_id=task)
-    asker.send("also cover macOS", task_id=task)
+    sent = asker.send("also cover Windows", task_id=task, version=sent.get("version", ""))
+    asker.send("also cover macOS", task_id=task, version=sent.get("version", ""))
     worker.stop_unfinished([task], "interrupted")
     asker.claim_inbox()
     assert not worker.has_mail()
@@ -667,24 +693,25 @@ def test_a_follow_up_that_crosses_a_stop_is_not_taken_for_a_restart(pair):
     assert [m["body"] for m in worker.claim_inbox()] == ["also cover Windows"]
 
 
-def test_reopening_a_conversation_goes_on_and_tells_how_the_work_had_ended(pair, monkeypatch):
-    asker, worker, clock = pair
-    task = asker.send("check Linux", to=worker.peer_id)["task_id"]
+def test_reopening_a_conversation_goes_on_and_tells_how_the_work_had_ended(handoff, monkeypatch):
+    asker, worker, clock = handoff
+    sent = asker.send("check Linux", to=worker.peer_id)
+    task = sent["task_id"]
     worker.claim_inbox()
     worker.leave()
-    assert not asker.hear_stop(task)  # it is not known yet that the work ended
+    assert not asker.hear_stop(task, sent.get("version", ""))  # it is not known yet that the work ended
     pid = os.getpid() + 1
     again = PeerLink(asker.path, site="mac", clock=clock)
     with monkeypatch.context() as other_process:
         other_process.setattr(peer_link.os, "getpid", lambda: pid)
-        again.join("session_b", "跑测试")
-    sent = asker.send("carry on", task_id=task, reopened=True)
+        again.join("session_b", "跑测试", workspace="/work/b")
+    sent = asker.send("carry on", task_id=task, reopened=True, version=sent.get("version", ""))
     assert sent["state"] == "working" and "closed while it was working" in sent["had_stopped"]
     assert not asker.has_mail() and [m["body"] for m in again.claim_inbox()] == ["carry on"]
     # A stop that was already waiting to be read is told before any conversation is opened for it.
     again.stop_unfinished([task], "the user stopped it.")
-    assert "the user stopped it" in asker.hear_stop(task)["next"]
-    assert not asker.hear_stop(task)
+    assert "the user stopped it" in asker.hear_stop(task, sent.get("version", ""))["next"]
+    assert not asker.hear_stop(task, sent.get("version", ""))
 
 
 def test_a_message_that_crosses_a_question_and_a_stop_is_told_both(pair):
@@ -879,7 +906,7 @@ def test_the_same_conversation_name_in_two_session_folders_is_two_peers(tmp_path
     assert here.peer_id == f"{here.site}:personal" and not here.has_mail() and not here.tasks(first)
     with pytest.raises(PeerError):
         here.update(task, "accepted", "looks right")
-    assert there.has_mail() and there.update(task, "accepted", "checked")["state"] == "accepted"
+    assert there.has_mail() and there.update(task, "accepted", "checked", version=there.unchecked()[0]["version"])["state"] == "accepted"
     # Reopened, each is who it was.
     ids = here.peer_id, there.peer_id
     assert (PeerLink(path).join("personal", "", path=first), PeerLink(path).join("personal", "", path=second)) == ids
@@ -906,7 +933,7 @@ def test_a_session_folder_out_of_reach_gives_its_conversation_to_nobody(tmp_path
         there.update(task, "accepted", "not mine")
     (tmp_path / "unplugged").rename(first.parent)
     assert here.join("personal", "个人对话", path=first) == mine
-    assert [m["task_id"] for m in here.claim_inbox()] == [task] and here.update(task, "accepted", "checked")
+    assert [m["task_id"] for m in here.claim_inbox()] == [task] and here.update(task, "accepted", "checked", version=here.unchecked()[0]["version"])
 
 
 def test_a_conversation_closed_before_its_first_heartbeat_is_known_when_it_is_moved(tmp_path):
@@ -990,7 +1017,7 @@ def test_a_mailbox_of_an_earlier_build_keeps_whose_everything_is(tmp_path):
         link = PeerLink(path)
         assert link.join(scope if scope == "personal" else branch_scope(at, version), "", path=at) == peer_id
         assert [m["task_id"] for m in link.claim_inbox()] == [task]
-        assert link.update(task, "accepted", "checked")["state"] == "accepted"
+        assert link.update(task, "accepted", "checked", version=link.unchecked()[0]["version"])["state"] == "accepted"
         link.leave()
     fresh = PeerLink(path)
     assert fresh.join("new", "new", path=tmp_path / "sessions/new.json") == f"{fresh.site}:new"
@@ -1026,7 +1053,7 @@ def test_a_conversation_an_earlier_build_adds_after_the_upgrade_sees_only_its_ow
             with pytest.raises(PeerError):
                 there.update(task, "accepted", "not theirs")
             there.leave()
-    assert here.has_mail() and here.update(task, "accepted", "checked")["state"] == "accepted"
+    assert here.has_mail() and here.update(task, "accepted", "checked", version=here.unchecked()[0]["version"])["state"] == "accepted"
 
 
 def test_a_session_open_in_an_older_version_keeps_its_name_of_this_computer_until_it_has_closed(tmp_path):

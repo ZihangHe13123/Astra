@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -41,6 +42,7 @@ from .prompt_budget import CACHED_PREFIX_ONLY
 from .token_estimator import estimate_messages_tokens
 from .tool_execution import TOOL_RESULT_HEADER
 from .tool_preparation import with_tool_preparation
+from .usage import merge_token_counts, report_usage
 
 logger = logging.getLogger(__name__)
 
@@ -470,6 +472,24 @@ def transcript(messages: list[dict]) -> list[dict]:
     return blocks
 
 
+def _observe_usage(counts: dict[str, int], event: dict) -> None:
+    """Merge the CLI's cumulative reports, including a reply to a history frame."""
+    source = None
+    if event.get("type") == "result":
+        source = event
+    elif event.get("type") == "assistant":
+        source = event.get("message")
+    elif event.get("type") == "stream_event" and isinstance(partial := event.get("event"), dict):
+        if partial.get("type") == "message_start":
+            source = partial.get("message")
+        elif partial.get("type") == "message_delta":
+            source = partial
+    if isinstance(source, dict) and isinstance(raw := source.get("usage"), dict):
+        merge_token_counts(counts, {key: raw.get(key) for key in (
+            "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
+        )})
+
+
 def _usage(raw) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     fresh = int(raw.get("input_tokens") or 0) + int(raw.get("cache_creation_input_tokens") or 0)
@@ -527,6 +547,8 @@ class _Lines:
 
 
 class ClaudeCodeProvider:
+    reports_usage = True
+
     # Turned off for the rest of the process when this CLI rejects them: turn-by-turn replay
     # (falls back to one transcript turn), Astra's cache breakpoint and thinking summaries.
     replay = True
@@ -699,7 +721,22 @@ class ClaudeCodeProvider:
             return _Fallback("thinking_display", "Claude Code did not start; retry the request.")
         return _Fallback(fallback, message) if fallback else ClaudeCodeError(message)
 
+    @contextmanager
+    def _attempt_usage(self):
+        counts: dict[str, int] = {}
+        try:
+            yield counts
+        finally:
+            # A closed pipe, timeout or cancellation may precede the final CLI result.
+            if counts:
+                report_usage(self.config.provider, self.config.model, counts, normalize=_usage)
+
     async def _acknowledged(self, lines: _Lines) -> None:
+        with self._attempt_usage() as counts:
+            await self._read_acknowledgement(lines, counts)
+            counts.clear()  # A successful zero-turn acknowledgement made no request.
+
+    async def _read_acknowledgement(self, lines: _Lines, counts: dict[str, int]) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + ACK_TIMEOUT
         while True:
@@ -715,6 +752,7 @@ class ClaudeCodeProvider:
                 continue
             if not isinstance(event, dict):
                 continue
+            _observe_usage(counts, event)
             if event.get("type") == "system":
                 self._note(event)
             if event.get("type") != "result":
@@ -734,11 +772,18 @@ class ClaudeCodeProvider:
 
     async def _events(self, lines: _Lines, marked: bool = False,
                       aliases: dict[str, str] | None = None) -> AsyncGenerator[dict, None]:
+        with self._attempt_usage() as counts:
+            async for event in self._answer_events(lines, marked, aliases, counts):
+                yield event
+
+    async def _answer_events(self, lines: _Lines, marked: bool, aliases: dict[str, str] | None,
+                             counts: dict[str, int]) -> AsyncGenerator[dict, None]:
         loop = asyncio.get_running_loop()
         idle = float(getattr(self.config, "idle_timeout", 0) or 0) or 300.0
         overall = getattr(self.config, "overall_timeout", None)
         deadline = loop.time() + float(overall) if overall else None
         reasoning, content, streamed, calls = "", "", "", []
+        truncated = False
         error = None
         preview_blocks: dict[int, dict] = {}
         preview_ids: dict[str, int] = {}
@@ -758,10 +803,14 @@ class ClaudeCodeProvider:
                 continue
             if not isinstance(event, dict):
                 continue
+            _observe_usage(counts, event)
             if event.get("type") == "stream_event":
                 partial = event.get("event") or {}
                 if partial.get("type") == "message_start":
                     preview_blocks.clear()
+                elif partial.get("type") == "message_delta":
+                    if isinstance(change := partial.get("delta"), dict) and change.get("stop_reason") == "max_tokens":
+                        truncated = True
                 if partial.get("type") == "content_block_start":
                     block = partial.get("content_block") or {}
                     block_index = partial.get("index")
@@ -794,7 +843,9 @@ class ClaudeCodeProvider:
             elif event.get("type") == "assistant":
                 # The CLI reports a failed request as a message that names its kind of error.
                 error = event.get("error") or error
-                for block in (event.get("message") or {}).get("content") or []:
+                message = event.get("message") or {}
+                truncated = truncated or message.get("stop_reason") == "max_tokens"
+                for block in message.get("content") or []:
                     if not isinstance(block, dict):
                         continue
                     if block.get("type") == "thinking" and block.get("thinking") and not reasoning:
@@ -817,7 +868,14 @@ class ClaudeCodeProvider:
             elif event.get("type") == "system":
                 self._note(event)
             elif event.get("type") == "result":
-                final = self._final({"error": error, **event}, content, calls, reasoning, marked)
+                result = {"error": error, **event, "usage": dict(counts)}
+                counts.clear()
+                report_usage(self.config.provider, self.config.model, result["usage"], normalize=_usage)
+                final = self._final(result, content, calls, reasoning, marked)
+                # error_max_turns is the expected end of one CLI turn with
+                # tools. An explicit model output limit still invalidates the batch.
+                if calls and (truncated or result.get("stop_reason") == "max_tokens"):
+                    final.update(finish_reason="length", tool_call_state="incomplete")
                 # Astra shows prose only from chunks: send whatever the stream did not.
                 if final["content"].startswith(streamed) and final["content"][len(streamed):]:
                     yield {"type": "chunk", "content": final["content"][len(streamed):]}

@@ -15,10 +15,13 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
-from agent.runtime.peer_link import ONLINE_SECONDS, STOPPED, Conversation
+from agent.runtime.peer_deliveries import reference
+from agent.runtime.peer_link import ONLINE_SECONDS, STOPPED, Conversation, agent_access
 from agent.runtime.sqlite_wal import enable_wal
+from agent.runtime.time_utils import user_zone
 
 OPEN, DONE, DROPPED = "open", "done", "dropped"
 SETTLED = frozenset({"accepted", "canceled", "rejected", "failed"})  # a task nothing more is due on
@@ -27,8 +30,10 @@ MAX_TITLE = 120
 MAX_FIELD = 4_000
 MAX_DELIVERABLES = 20
 MAX_DELIVERABLE = 500
-# Closed items shown next to the open ones: enough to answer "what became of it" without the whole past.
+# Closed items shown next to the open ones: enough to answer "what became of it" without the whole past, which
+# WorkItems.closed gives when asked.
 RECENT_CLOSED = 10
+MAX_CLOSED = 1_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS work_items(
@@ -72,12 +77,17 @@ def _text(name: str, value: str, limit: int) -> str:
 
 class WorkItems:
     """``path`` is the peer mailbox's file; a PeerLink on it has to have been made first. ``thread`` is where the
-    conversation that keeps the items is saved: it sees its own, and what it handed out in any reply version."""
+    conversation that keeps the items is saved: it sees its own, and what it handed out in any reply version.
+    ``read_only`` is for another process that only looks: it leaves the file as it is."""
 
-    def __init__(self, path: str | Path, *, thread: str | Path | None = None, clock: Callable[[], float] = time.time):
+    def __init__(self, path: str | Path, *, thread: str | Path | None = None, clock: Callable[[], float] = time.time,
+                 read_only: bool = False):
         self.path = Path(path)
         self.thread = thread
         self.clock = clock
+        self.read_only = read_only
+        if read_only:
+            return
         with closing(self._connect()) as db, db:
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
@@ -85,6 +95,10 @@ class WorkItems:
                 db.execute(OWNER)
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            db = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            return db
         db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
         db.row_factory = sqlite3.Row
         enable_wal(db)
@@ -183,6 +197,22 @@ class WorkItems:
                     found[item_id] = f"{row['title']}. {row['goal']}".strip() if row["goal"] else row["title"]
         return found
 
+    def closed(self, item_id: str = "", *, limit: int = RECENT_CLOSED) -> dict:
+        """The items that ended last, newest first, from ``item_id`` on back when given, and how many ended before those."""
+        with closing(self._connect()) as db:
+            thread, owner = self._keeper(db)
+            return self._closed(db, thread, owner, limit, self._open(db, item_id) if item_id else None)
+
+    def _closed(self, db: sqlite3.Connection, thread: Conversation | None, owner: str, limit: int = RECENT_CLOSED,
+                start: sqlite3.Row | None = None) -> dict:
+        where, values = "state!=? AND owner=?", [OPEN, owner]
+        if start is not None:
+            where, values = f"{where} AND (closed_at, item_id)<=(?, ?)", [*values, start["closed_at"], start["item_id"]]
+        rows = db.execute(f"SELECT *, COUNT(*) OVER () AS matching FROM work_items WHERE {where} "
+                          "ORDER BY closed_at DESC, item_id DESC LIMIT ?", (*values, limit)).fetchall()
+        return {"closed": [self._row(db, row, thread=thread) for row in rows],
+                "earlier": rows[0]["matching"] - len(rows) if rows else 0}
+
     def overview(self, requester: str) -> dict:
         """Open items, those waiting for the user first; recently closed ones; and tasks that belong to none of these
         and are not closed, which ``requester`` handed out, or the thread it is a reply version of. An open task given
@@ -192,17 +222,15 @@ class WorkItems:
             asked, values = (Conversation.ASKED, thread.values) if thread else ("t.requester=:requester", {"requester": requester})
             rows = db.execute("SELECT * FROM work_items WHERE state=? AND owner=? ORDER BY waiting='' , updated_at DESC",
                               (OPEN, owner)).fetchall()
-            closed = db.execute("SELECT * FROM work_items WHERE state!=? AND owner=? ORDER BY closed_at DESC LIMIT ?",
-                                (OPEN, owner, RECENT_CLOSED)).fetchall()
             loose = db.execute(self._TASKS + f"WHERE {asked} AND t.item_id NOT IN (SELECT item_id FROM work_items "
                                "WHERE owner=:owner) AND (t.state NOT IN "
                                "('completed', 'failed', 'canceled', 'rejected') OR t.state='completed' AND t.accepted_at IS NULL) "
                                "ORDER BY t.updated_at DESC", {**values, "owner": owner}).fetchall()
             return {"items": [self._row(db, row, requester, thread) for row in rows],
-                    "closed": [self._row(db, row, requester, thread) for row in closed],
+                    **self._closed(db, thread, owner),
                     "tasks": [self._task(row, requester, thread) for row in loose]}
 
-    _TASKS = ("SELECT t.*, p.conversation, p.workspace, p.agent, p.status, p.heartbeat_at, "
+    _TASKS = ("SELECT t.*, p.conversation, p.workspace, p.agent, p.agent_read_only, p.status, p.heartbeat_at, "
               "(SELECT note FROM peer_messages m WHERE m.task_id=t.task_id ORDER BY m.seq DESC LIMIT 1) AS note "
               "FROM peer_tasks t LEFT JOIN peers p ON p.peer_id=t.assignee ")
 
@@ -213,6 +241,7 @@ class WorkItems:
                            {**values, "item": row["item_id"]}).fetchall()
         return {"item_id": row["item_id"], "title": row["title"], "goal": row["goal"], "progress": row["progress"],
                 "waiting": row["waiting"], "deliverables": json.loads(row["deliverables"]), "state": row["state"],
+                **({"closed_on": f"{datetime.fromtimestamp(row['closed_at'], user_zone()):%Y-%m-%d}"} if row["closed_at"] else {}),
                 "updated_at": row["updated_at"], "tasks": [self._task(task, requester, thread) for task in tasks]}
 
     def _task(self, row: sqlite3.Row, requester: str = "", thread: Conversation | None = None) -> dict:
@@ -225,6 +254,7 @@ class WorkItems:
         return {"task_id": row["task_id"], "title": row["title"], "state": state, "with": row["assignee_name"],
                 "session": row["conversation"] or row["assignee"].split(":", 1)[-1], "workspace": row["workspace"] or "",
                 "session_status": row["status"] if online else "closed", "review": row["review"],
-                "agent": row["agent"] or "", "updated_at": row["updated_at"],
+                "agent": row["agent"] or "", **agent_access(row), "updated_at": row["updated_at"],
+                **(reference(row) if row["requester"] == requester and state not in SETTLED else {}),
                 **({"other_version": True} if thread and requester not in {"", row["requester"]}
                    and row["requester"] in thread and state not in SETTLED else {})}

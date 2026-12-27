@@ -72,3 +72,21 @@ def test_team_approval_classification_does_not_authorize_recovery_writes():
     assert recovery_tool_risk(registry, "team_task", '{"action":"create"}') == "write"
     assert recovery_tool_risk(registry, "team_send", "{}") == "write"
     assert recovery_tool_risk(registry, "team_inbox", '{"acknowledge":false}') == "write"
+
+
+@pytest.mark.parametrize(("receipt", "unknown"), [
+    ({"error": "timeout", "not_executed": True, "code": "overall_timeout"}, False),
+    ({"error": "returned 1", "execution": {"status": "completed", "exit_code": 1}}, False),
+    ({"output": "outcome_unknown", "execution": {"status": "running", "process_id": "p"}}, False),
+    ({"output": "test_unknown_outcome PASS", "partial": True}, False),
+    ({"output": "example", "outcome_unknown": False}, False),
+    ({"outcome_unknown": True}, True),
+    ({"status": "unknown_outcome"}, True),
+    ({"error": "lost", "code": "mcp_unknown_outcome"}, True),
+    ({"execution": {"status": "unknown"}}, True),
+    ({"execution": {"status": "cancelled", "exit_code": -1}}, True),
+])
+def test_worker_uncertainty_follows_structured_receipts(receipt, unknown):
+    from agent.runtime.subagent_resume import tool_outcome_unknown
+
+    assert tool_outcome_unknown(receipt) is unknown

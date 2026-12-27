@@ -114,7 +114,7 @@ def _human_messages(folder, session, files):
                 files[file] = SessionStore._file_signature(file)
         if not store.exists:
             return None, set()
-        messages = store.load(readonly=True).get("messages", [])
+        messages = store.load(readonly=True, allow_partial=False).get("messages", [])
     except (OSError, ValueError, RuntimeError):
         return None, set()
     return store.session_scope, {

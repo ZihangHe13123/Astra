@@ -95,6 +95,10 @@ def test_windows_rejects_unsafe_media(tmp_path, attack):
             store.hydrate(ref)
     if attack != "tamper":
         with pytest.raises(AppshotMediaError):
+            with store.pending_delete():
+                pytest.fail("media must be rejected before committing any session records")
+        assert path.exists()
+        with pytest.raises(AppshotMediaError):
             store.delete()
         assert path.exists(), "preflight must preserve all media on invalid inventory"
 

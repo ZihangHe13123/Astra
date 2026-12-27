@@ -1,3 +1,4 @@
+import { looksLikeAmount } from "@astra/ui-core/markdown-amount";
 import {
   compatibleMarkdownTableRow,
   consumeStreamingTableLine,
@@ -45,6 +46,26 @@ function nextDollar(source: string, from: number): number {
     if (source[cursor] === "$" && source[cursor + 1] !== "$" && isUnescaped(source, cursor)) return cursor;
   }
   return -1;
+}
+
+// Keep glob and filename tokens literal without consuming later emphasis on the same line.
+function literalMarker(source: string, cursor: number): string | undefined {
+  // A star starting the next pattern is not the closer of an emphasized
+  // extension. In particular, lists in Chinese often contain no spaces.
+  if (source.startsWith("*.", cursor)
+    && !/^\*\.[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\*(?!\.[\p{L}\p{N}_])/u.test(source.slice(cursor))) return "*";
+  if (source.startsWith("**", cursor)) {
+    // A directory glob can end a path or precede another segment. Its
+    // stars must not consume the opener of later bold text.
+    if (/[/\\]/u.test(source[cursor - 1] ?? "")) return "**";
+    if (/[/\\]/u.test(source[cursor + 2] ?? "")) {
+      const next = source.indexOf("**", cursor + 2);
+      if (next < 0 || /[\s，、。；：！？]/u.test(source[next - 1]) || /[/\\]/u.test(source[next + 2] ?? "")) return "**";
+    }
+  }
+  if (source.startsWith("__", cursor) && (
+    /[\w/\\]/u.test(source[cursor - 1] ?? "") || /^__\w+__\.\w/u.test(source.slice(cursor))
+  )) return "__";
 }
 
 function appendSpan(spans: InlineSpan[], span: InlineSpan): void {
@@ -112,6 +133,13 @@ export function parseInlineMarkdown(source: string, final: boolean): InlineSpan[
       break;
     }
 
+    const literal = literalMarker(source, cursor);
+    if (literal) {
+      appendSpan(spans, { kind: "text", text: literal });
+      cursor += literal.length;
+      continue;
+    }
+
     let kind: InlineSpan["kind"] | undefined;
     let opener = "";
     let closer = "";
@@ -133,10 +161,13 @@ export function parseInlineMarkdown(source: string, final: boolean): InlineSpan[
       && source[cursor + 1] !== "$"
       && isUnescaped(source, cursor)
     ) {
-      kind = "math";
       opener = "$";
       closer = "$";
       end = nextDollar(source, cursor + opener.length);
+      // An unclosed numeric prefix is still a price in the streaming preview.
+      const amount = end < 0 ? /\d/u.test(source[cursor + 1] ?? "")
+        : looksLikeAmount(source.slice(cursor + 1, end), source[end + 1] ?? "");
+      if (!amount) kind = "math";
     } else if (source.startsWith("**", cursor) || source.startsWith("__", cursor)) {
       kind = "strong";
       opener = source.slice(cursor, cursor + 2);
@@ -260,7 +291,7 @@ function mathBlock(source: string, malformed = false): MarkdownBlock {
 
 export class TerminalMarkdownStream {
   private pendingLine = "";
-  private inFence = false;
+  private fenceLength = 0;
   private mathDelimiter: "" | "$$" | "\\]" = "";
   private mathOpener = "";
   private pendingMath: string[] = [];
@@ -301,7 +332,7 @@ export class TerminalMarkdownStream {
       return preview;
     }
 
-    if (this.inFence) {
+    if (this.fenceLength) {
       if (this.pendingLine && !this.isFenceDelimiterPrefix(this.pendingLine)) {
         preview.push({ kind: "code", text: this.pendingLine });
       }
@@ -363,7 +394,7 @@ export class TerminalMarkdownStream {
     }
 
     this.pendingLine = "";
-    this.inFence = false;
+    this.fenceLength = 0;
     this.mathDelimiter = "";
     this.mathOpener = "";
     this.pendingMath = [];
@@ -485,7 +516,7 @@ export class TerminalMarkdownStream {
       return;
     }
 
-    const kind = this.inFence ? "code" : "literal";
+    const kind = this.fenceLength ? "code" : "literal";
     committed.push(...this.fragmentBlocks(this.pendingLine, kind));
     this.pendingLine = "";
     this.releasedLineKind = kind;
@@ -522,17 +553,18 @@ export class TerminalMarkdownStream {
       this.releasedTableColumns = null;
     }
 
-    if (this.inFence) {
-      if (trimmed.startsWith("```")) {
-        this.inFence = false;
+    if (this.fenceLength) {
+      if (trimmed.length >= this.fenceLength && /^`+$/u.test(trimmed)) {
+        this.fenceLength = 0;
         return [];
       }
       return [{ kind: "code", text: line || " " }];
     }
 
-    if (trimmed.startsWith("```")) {
+    const fence = trimmed.match(/^`{3,}/u);
+    if (fence) {
       const flushed = this.flushPendingTable();
-      this.inFence = true;
+      this.fenceLength = fence[0].length;
       return flushed;
     }
 
@@ -626,7 +658,7 @@ export class TerminalMarkdownStream {
 
   private isFenceDelimiterPrefix(line: string): boolean {
     const trimmed = line.trim();
-    return /^`{1,2}$/u.test(trimmed) || trimmed.startsWith("```");
+    return /^`+$/u.test(trimmed) || !this.fenceLength && trimmed.startsWith("```");
   }
 
   private isDelimiterPrefix(line: string, delimiter: "$$" | "\\]"): boolean {

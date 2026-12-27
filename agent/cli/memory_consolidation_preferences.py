@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from agent.cli import connections
-from agent.runtime.json_preferences import update_preferences
+from agent.runtime.json_preferences import read_preferences, update_preferences
 from agent.runtime.memory_proposals import CONSOLIDATION_MODES, ConsolidationModelStatus, ConsolidationRoute, note_review_dispatch
 from agent.runtime.paths import state_path
 
@@ -23,6 +23,8 @@ if TYPE_CHECKING:
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _MODEL = "memory_consolidation_model"
 _EGRESS = "memory_consolidation_egress"
+_RECENT_CHAT = "memory_recent_chat"
+_RECENT_CHAT_NOTICED = "memory_recent_chat_noticed"
 _UNSUPPORTED_PROVIDERS = frozenset({"openai-codex", "claude-code"})
 _DESTINATION_CHANGED = "整理目的地已经变化，请重新查看后再允许"
 
@@ -69,6 +71,32 @@ def save_memory_consolidation_reasoning(value: str) -> Path:
     return update_preferences(
         consolidation_settings_path(), lambda data: data.update(memory_consolidation_reasoning=value),
     )
+
+
+def load_recent_chat() -> bool:
+    """Whether the personal conversation and WeChat are given each other's recent chat: on unless switched
+    off, and off while the settings cannot be read."""
+    try:
+        return read_preferences(consolidation_settings_path()).get(_RECENT_CHAT, True) is True
+    except OSError:
+        return False
+
+
+def save_recent_chat(on: bool) -> Path:
+    return update_preferences(consolidation_settings_path(), lambda data: data.update({_RECENT_CHAT: on}))
+
+
+def recent_chat_notice_due() -> bool:
+    """Whether the person still has to be told, once, that the two conversations see each other."""
+    try:
+        settings = read_preferences(consolidation_settings_path())
+    except OSError:
+        return False
+    return settings.get(_RECENT_CHAT, True) is True and not settings.get(_RECENT_CHAT_NOTICED)
+
+
+def save_recent_chat_noticed() -> Path:
+    return update_preferences(consolidation_settings_path(), lambda data: data.update({_RECENT_CHAT_NOTICED: True}))
 
 
 def _model_key(settings: dict[str, Any]) -> str:

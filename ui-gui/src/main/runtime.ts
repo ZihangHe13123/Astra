@@ -2,7 +2,7 @@ import type { PermissionRequest, PermissionReply } from "../permissions-protocol
 import { awaitMoveExit, awaitRestore, type Transfer } from "./conversation-move.js";
 import { ResponseOperations } from "./response-operations.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
+import { readBackendLines } from "@astra/ui-core/node/backend-lines";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, mkdirSync } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -51,6 +51,7 @@ export class Runtime {
   private responseOperations = new ResponseOperations(event => this.accept(event));
   private modelSelection?: { request_id: string; resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
   private hasPermissions = false;
+  private hasDeliveries = false;
   private queries = new Map<string, { reply: string; resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private submissions = new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   generation = 0;
@@ -58,6 +59,11 @@ export class Runtime {
   private exitError = "";
   get isClosing() { return this.closing; }
   get hasChild() { return !!this.child; }
+  /** The Work conversation this backend owns, including while another mode has it parked.
+   * A reset or session switch releases the name the window originally started with. */
+  get session(): string {
+    return this.state.mode === "work" ? this.state.session : this.state.info.session_info?.name || this.initialWorkSession;
+  }
   get inFlight() {
     return !!(this.submissions.size || this.waiters.size || this.modelSelection || this.responseOperations.active
       || this.queries.size || this.state.info.connection_pending?.status === "pending");
@@ -75,11 +81,11 @@ export class Runtime {
     if (this.exitError) throw new Error(this.exitError);
   }
   constructor(readonly root: string, readonly python: string, readonly workspace: string,
-              readonly session: string, readonly mode: string,
+              private readonly initialWorkSession: string, readonly mode: string,
               private emit: (runtime: Runtime, event: UIEvent) => void,
               private readonly extraEnv: Record<string, string> = {}) {
     this.state = initialSession(this.id, workspace);
-    this.state.session = session;
+    this.state.session = initialWorkSession;
     this.start();
   }
   private start() {
@@ -99,6 +105,7 @@ export class Runtime {
     const child = spawn(this.python, [...(process.env.ASTRA_DESKTOP_RUNTIME === "1" ? ["-P"] : []), "-m", "agent.cli.backend"], { cwd: this.workspace, env, windowsHide: true });
     this.child = child;
     this.hasPermissions = false;
+    this.hasDeliveries = false;
     const logDir = process.env.AGENT_LOG_DIR || join(this.root, ".logs");
     mkdirSync(logDir, { recursive: true });
     const log = createWriteStream(join(logDir, `gui-backend-${this.id}.log`), { flags: "a", mode: 0o600 });
@@ -125,7 +132,8 @@ export class Runtime {
         return;
       }
       if (e.type === "backend_hello") this.hasPermissions = e.capabilities?.includes("desktop_permissions") === true;
-      if (e.type === "desktop_permissions_result" || e.type === "ui_query_result") {
+      if (e.type === "backend_hello") this.hasDeliveries = e.capabilities?.includes("delivery_actions") === true;
+      if (e.type === "desktop_permissions_result" || e.type === "ui_query_result" || e.type === "delivery_action_result") {
         const pending = this.queries.get(e.request_id);
         if (pending?.reply === e.type && child === this.child && !e.replayed) { clearTimeout(pending.timer); this.queries.delete(e.request_id); e.error ? pending.reject(new Error(e.error)) : pending.resolve(e.result); }
         return;
@@ -156,8 +164,7 @@ export class Runtime {
       }
     }, diagnostic => this.accept({ type: "gui_notice", message: `协议事件未能处理：${diagnostic.phase}/${diagnostic.event_type}` }),
     { delivery: this.delivery, onGap: after_cursor => this.write({ type: "event_replay", after_cursor }) });
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", receiver);
+    const lines = readBackendLines(child.stdout, receiver);
     child.on("error", error => this.accept({ type: "error", message: `无法启动后端：${error.message}` }));
     // A write the backend can no longer read (EPIPE once it has gone) is a disconnect, not an unhandled
     // error: end the backend so the close receipt below reports it, exactly as if it had exited.
@@ -253,6 +260,12 @@ export class Runtime {
       this.waiters.add(entry);
     });
     if (this.closing || this.state.status === "disconnected") throw new Error("Backend disconnected; request was not sent");
+    if (command.type === "delivery_action") {
+      if (!this.hasDeliveries || !this.state.personal || this.responseOperations.active ||
+          (this.state.branchId || "main") !== command.branch_id) throw new Error("请重新打开原来的 Lyra 交付。");
+      await this.requestReply(command, "delivery_action_result", 45000);
+      return;
+    }
     if (["response_regenerate", "response_select"].includes(command.type)) {
       return this.responseOperations.run(command, value => this.write(value));
     }

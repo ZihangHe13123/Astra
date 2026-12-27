@@ -74,6 +74,27 @@ def start(home, port, name, *, personal=False, workdir=None):
     return _start_question_protocol_backend(home, port, name, env_overrides=env, workdir=workdir)
 
 
+def test_reset_does_not_move_the_personal_host_or_discard_its_history(tmp_path, model):
+    port, requests = model
+    thread, _, seen, wait = start(tmp_path / "thread", port, "personal", personal=True)
+    try:
+        wait(lambda e: e["type"] == "startup_banner")
+        send(thread, {"type": "message", "text": "keep this personal note"})
+        wait(lambda e: e["type"] == "done")
+        before = len(seen)
+        send(thread, {"type": "command", "cmd": "/reset"})
+        reply = wait(lambda e: e["type"] == "tool_result" and e.get("name") == "reset")
+        assert reply["error"]
+        wait(lambda e: e["type"] == "done")
+        history = next(e for e in seen[before:] if e["type"] == "history")
+        assert history["session_id"] == "personal"
+        send(thread, {"type": "message", "text": "continue"})
+        wait(lambda e: e["type"] == "done")
+        assert "keep this personal note" in str(requests[-1])
+    finally:
+        _stop_protocol_backend(thread)
+
+
 def test_the_personal_thread_opens_a_conversation_in_a_project_and_hears_its_result(tmp_path, model):
     port, requests = model
     directory = PeerLink(os.environ["ASTRA_PEER_DB"])

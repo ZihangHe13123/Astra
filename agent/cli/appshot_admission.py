@@ -171,6 +171,7 @@ async def prepare_appshot_message(agent, msg):
         candidate.runtime_projection = copy.deepcopy(agent.context.runtime_projection)
         candidate.memory_projection = copy.deepcopy(agent.context.memory_projection)
         candidate.plan_projection = copy.deepcopy(agent.context.plan_projection)
+        candidate.recent_projection = copy.deepcopy(agent.context.recent_projection)
         candidate._message_token_costs = list(agent.context._message_token_costs)
         candidate._session_store = None
         candidate._save_lock = asyncio.Lock()
@@ -200,7 +201,7 @@ class _PreparedAppshotCompaction:
     _fields = (
         "system_prompt", "messages", "compressor", "last_prompt_tokens",
         "_message_token_costs", "_system_token_cost", "_saved_message_count", "_pending_tool_archives",
-        "runtime_projection", "memory_projection", "plan_projection",
+        "runtime_projection", "memory_projection", "plan_projection", "recent_projection",
     )
 
     def __init__(self, context, candidate):
@@ -249,6 +250,7 @@ async def _prepare_appshot_message(agent, msg, cache):
     preview.context.runtime_projection = copy.deepcopy(agent.context.runtime_projection)
     preview.context.memory_projection = copy.deepcopy(agent.context.memory_projection)
     preview.context.plan_projection = copy.deepcopy(agent.context.plan_projection)
+    preview.context.recent_projection = copy.deepcopy(agent.context.recent_projection)
     preview.context._message_token_costs = list(agent.context._message_token_costs)
     preview.context._session_store = None
     preview.context._save_lock = asyncio.Lock()
@@ -469,7 +471,11 @@ class AppshotAdmission:
                 > 1024 * 1024
             ):
                 raise AppshotValidationError("submission_size")
-            blocks = build_user_message_content(text)
+            blocks = build_user_message_content(
+                text, max_bytes=int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024))),
+                image_paths=command.get("image_paths", []),
+                on_notice=lambda message: self.send({"type": "attachment_notice", "message": message}),
+            )
             for image in decoded:
                 image_block = ContentBlock.image_url(image.image_data_url)
                 image_block.data["appshot_verified"] = True

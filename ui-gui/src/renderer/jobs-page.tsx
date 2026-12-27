@@ -134,11 +134,12 @@ export function JobsPanel({ fail, models, recordsChanged = () => {} }: { fail: (
   const [notice, setNotice] = React.useState("");
   const [open, setOpen] = React.useState<string>();
   const [busy, setBusy] = React.useState(false);
-  const [quiet, setQuiet] = React.useState({ start: "23:00", end: "08:00" });
+  const [quietDraft, setQuietDraft] = React.useState<NonNullable<JobsOverview["quiet_hours"]>>();
+  const queryNumber = React.useRef(0);
   const load = React.useCallback(async () => {
+    const request = ++queryNumber.current;
     const next = await window.astra.query("jobs") as JobsOverview;
-    setView(next);
-    if (next.quiet_hours) setQuiet(next.quiet_hours);
+    if (request === queryNumber.current) setView(next);
   }, []);
   React.useEffect(() => {
     void load().catch(fail);
@@ -156,10 +157,16 @@ export function JobsPanel({ fail, models, recordsChanged = () => {} }: { fail: (
     try {
       const result = await window.astra.jobs(action, value, extra);
       setNotice(typeof result?.message === "string" ? personalLabel(result.message) : "");
+      if (action === "quiet") {
+        // Apply the saved hours immediately. Only retire the draft this click submitted.
+        setView(current => current && { ...current, quiet_hours: result.quiet_hours });
+        setQuietDraft(current => current === quietDraft ? undefined : current);
+      }
       await load();
     } catch (error) { fail(error); } finally { setBusy(false); }
   };
   if (!view) return <p className="muted small">正在读取定时任务…</p>;
+  const quiet = quietDraft ?? view.quiet_hours ?? { start: "23:00", end: "08:00" };
   return <div className="jobs-page">
     {view.followups && !window.astra.notifications && <FollowupsSection view={view.followups} models={models} busy={busy} act={act}/>}
     <p className="muted small">在对话里说「每天早上 8 点提醒我……」「工作日看看……有新的才告诉我」，Astra 会请你批准后建好。桌面端开着（包括在托盘里）时它们按时运行，结果发到你选的地方，这里都留一份。</p>
@@ -186,8 +193,8 @@ export function JobsPanel({ fail, models, recordsChanged = () => {} }: { fail: (
     <h3>安静时段</h3>
     <div className="quiet-hours small">
       {view.quiet_hours ? <span>{view.quiet_hours.start}–{view.quiet_hours.end} 之间的检查结果先攒着，到点再发；定了时间的提醒照常发。</span> : <span>已关闭：结果随时推送。</span>}
-      <label>从 <input aria-label="安静时段开始" type="time" value={quiet.start} onChange={event => setQuiet({ ...quiet, start: event.target.value })}/></label>
-      <label>到 <input aria-label="安静时段结束" type="time" value={quiet.end} onChange={event => setQuiet({ ...quiet, end: event.target.value })}/></label>
+      <label>从 <input aria-label="安静时段开始" type="time" value={quiet.start} onChange={event => setQuietDraft({ ...quiet, start: event.target.value })}/></label>
+      <label>到 <input aria-label="安静时段结束" type="time" value={quiet.end} onChange={event => setQuietDraft({ ...quiet, end: event.target.value })}/></label>
       <button disabled={busy} onClick={() => { void act("quiet", quiet.start, quiet.end); }}>保存</button>
       {view.quiet_hours && <button disabled={busy} onClick={() => { void act("quiet", "off"); }}>关闭</button>}
     </div>

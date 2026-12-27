@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+FETCH_REFUSED = "IMAP server refused this message FETCH; retry pending"
+
 
 @dataclass(frozen=True)
 class MailConfig:
@@ -64,6 +66,8 @@ class RemoteMessage:
     body_truncated: bool
     attachments: tuple[AttachmentMeta, ...]
     warnings: tuple[str, ...]
+    # A missing FETCH payload can be retried. Ordinary MIME warnings cannot.
+    fetch_error: Literal["", "headers", "body"] = ""
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,8 @@ class FolderSyncResult:
     uidvalidity: int = 0
     newest_uid: int = 0
     complete_through_uid: int = 0
+    # The snapshot was verified and committed, but every requested FETCH was refused.
+    fetches_refused: bool = False
 
 
 @dataclass(frozen=True)

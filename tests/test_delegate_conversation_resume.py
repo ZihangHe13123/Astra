@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from agent.runtime.agent_team import AgentTeamStore
+from agent.runtime.llm import LLMClient, LLMConfig
 from agent.runtime.session_store import SessionStore
 from agent.runtime.task_store import TaskStore
 from agent.runtime.tools import delegate
@@ -269,6 +270,52 @@ def test_live_worker_cannot_restart_even_if_durable_status_is_interrupted(tmp_pa
             assert harness.teams.get_agent(agent_id)["restart_count"] == 0
         finally:
             await harness.cancel(process_id)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("persist", [True, False])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_delegate_effort_survives_restart_and_follow_up(tmp_path, monkeypatch, persist, legacy):
+    efforts = []
+
+    class Provider:
+        def __init__(self, config):
+            self.config = config
+
+        async def chat(self, *args, **kwargs):
+            efforts.append(self.config.reasoning_effort)
+            return {"content": "Done", "tool_calls": []}
+
+    async def scenario():
+        client = LLMClient(
+            LLMConfig(base_url="https://example.test", model="deepseek-v4-pro", reasoning_effort="low"),
+            provider_factory=Provider,
+        )
+        harness = Harness(tmp_path, monkeypatch, client, persist=persist)
+        first = await harness.call(
+            "delegate_task", name="worker", goal="Review", reasoning_effort="high", background=True,
+        )
+        await harness.wait(first["process_id"])
+        team = harness.teams.find_crew(harness.parent, "session-a")
+        member = harness.teams.resolve_agent(team["id"], "worker")
+        spec = member["spawn_spec"]
+        assert spec["reasoning_effort"] == "high"
+        if legacy:
+            del spec["reasoning_effort"]
+            with harness.teams._connection() as db:
+                db.execute("UPDATE team_agents SET spawn_spec_json=? WHERE id=?",
+                           (json.dumps(spec), member["id"]))
+
+        restarted = await harness.call("team_restart", team_id=team["id"], agent="worker")
+        assert restarted["restart_kind"] == ("conversation_resume" if persist else "checkpoint_restart")
+        await harness.wait(restarted["process"]["process_id"])
+        follow_up = await harness.call("delegate_send", to="worker", message="Continue", recover=not persist)
+        assert follow_up["status"] == ("resumed" if persist else "recovered")
+        await harness.wait(follow_up["process_id"])
+        expected = "low" if legacy else "high"
+        assert efforts == ["high", expected, expected]
+        assert client.config.reasoning_effort == "low"
 
     asyncio.run(scenario())
 
@@ -724,5 +771,134 @@ def test_recovery_blocks_team_task_mutation_but_allows_board_read(tmp_path, monk
         assert "Existing board evidence" in outputs["allowed-list"]["output"]
         agent = harness.teams.get_agent(spawned["agent"]["id"])
         assert _load_closed(agent["conv_path"])["state"]["write_blocked"] is True
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_python_execution_receipt_controls_worker_writes_in_batch_later_and_after_restart(
+        tmp_path, monkeypatch, timeout):
+    from agent.runtime.tools.code import register_code_tools
+    from agent.sandbox.local import LocalSandbox
+
+    async def scenario():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(timeout=1, workdir=str(tmp_path))
+        register_code_tools(registry, sandbox)
+        writes = []
+        _register_tool(registry, "write_file", lambda: writes.append("write") or "written", "write")
+        batch = _calls("execute_python", "write_file")
+        code = "import time; time.sleep(10)" if timeout else "print('test_unknown_outcome PASSED')"
+        batch["tool_calls"][0]["arguments"] = json.dumps({"code": code, "foreground_yield_ms": 0})
+        llm = RecordingLLM([batch, _calls("write_file"), {"content": "Checked", "tool_calls": []}])
+        harness = Harness(tmp_path, monkeypatch, llm, registry=registry)
+        team, spawned = await harness.spawn(mode="worker")
+        await harness.wait(spawned["process"]["process_id"])
+        agent = harness.teams.get_agent(spawned["agent"]["id"])
+        first = next(json.loads(m["content"]) for m in llm.requests[1] if m["role"] == "tool")
+        assert first["execution"]["status"] == ("timed_out" if timeout else "completed")
+        assert not first.get("error")
+        assert _load_closed(agent["conv_path"])["state"]["write_blocked"] is timeout
+        assert len(writes) == (0 if timeout else 2)
+        llm.responses.extend([_calls("write_file"), {"content": "Resumed", "tool_calls": []}])
+        restarted = await harness.call("team_restart", team_id=team["id"], agent="worker")
+        await harness.wait(restarted["process"]["process_id"])
+        assert len(writes) == (0 if timeout else 3)
+        assert _load_closed(agent["conv_path"])["state"]["write_blocked"] is timeout
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("finish", "second", "code"), [
+    ("tool_calls", {}, ""),
+    ("length", {}, "tool_call_truncated"),
+    ("max_tokens", {"arguments": '{"path":'}, "tool_call_truncated"),
+    ("max_output_tokens", {}, "tool_call_truncated"),
+    ("content_filter", {}, "incomplete_response"),
+    ("", {}, "incomplete_response"),
+    ("tool_calls", {"arguments": '{"path":"unfinished","content":'}, "invalid_arguments"),
+    ("tool_calls", {"arguments": "[]"}, "invalid_arguments"),
+    ("tool_calls", {"id": "one"}, "invalid_arguments"),
+    ("tool_calls", {"id": ""}, "invalid_arguments"),
+])
+@pytest.mark.parametrize("persist", [False, True])
+def test_worker_checks_whole_provider_batch_before_writing(tmp_path, monkeypatch, finish, second, code, persist):
+    from agent.runtime.tools.files import register_file_tools
+
+    async def scenario():
+        registry = ToolRegistry()
+        register_file_tools(registry, workdir=str(tmp_path))
+        calls = [{"name": "write_file", "id": name,
+                  "arguments": json.dumps({"path": name, "content": name})} for name in ("one", "two")]
+        calls[1].update(second)
+        llm = RecordingLLM([{"content": "", "finish_reason": finish, "tool_calls": calls},
+                            {"content": "All done", "tool_calls": []}])
+        harness = Harness(tmp_path, monkeypatch, llm, registry=registry, persist=persist)
+        result = await harness.call("delegate_task", mode="worker", goal="write two files", timeout=30)
+        if code:
+            assert not (tmp_path / "one").exists() and not (tmp_path / "two").exists()
+            assert result["worker_status"] == "failed" and result["error_code"] == code
+            assert "not executed" in result["error"]
+            assert "unfinished" not in result["error"]
+            assert len(llm.requests) == 1
+        else:
+            assert result["worker_status"] == "completed"
+            assert [(tmp_path / name).read_text() for name in ("one", "two")] == ["one", "two"]
+            assert [m["tool_call_id"] for m in llm.requests[-1] if m["role"] == "tool"] == ["one", "two"]
+
+    asyncio.run(scenario())
+
+
+def test_timed_out_execution_also_blocks_writes_without_a_persistent_worker_journal(tmp_path, monkeypatch):
+    from agent.runtime.tool_execution import ExecutionResult
+
+    async def scenario():
+        writes = []
+        registry = ToolRegistry()
+        _register_tool(registry, "execute_python",
+                       lambda: ExecutionResult("partial", {"status": "timed_out", "exit_code": -1}), "write")
+        _register_tool(registry, "write_file", lambda: writes.append("write") or "written", "write")
+        llm = RecordingLLM([_calls("execute_python", "write_file"), _calls("write_file")])
+        harness = Harness(tmp_path, monkeypatch, llm, registry=registry, persist=False)
+        result = await harness.call("delegate_task", mode="worker", goal="Run code and write", timeout=30)
+        assert result["worker_status"] == "completed" and writes == []
+        assert sum("recovery_write_blocked" in m.get("content", "") for m in llm.requests[-1] if m["role"] == "tool") == 3
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("persist", [False, True])
+@pytest.mark.parametrize("kind", ["public_read", "other_network", "not_idempotent"])
+def test_worker_timeout_allows_later_edits_only_for_known_public_web_reads(tmp_path, monkeypatch, persist, kind):
+    from agent.runtime.tools.web import register_web_tools
+
+    async def scenario():
+        registry = ToolRegistry()
+        register_web_tools(registry, None)
+        search = registry.get("search_web")
+        assert search.risk == "network" and search.public_web_read and search.idempotent
+
+        async def stalled(query):
+            await asyncio.Event().wait()
+
+        search.fn = stalled
+        search.timeout = 0.05
+        search.public_web_read = kind != "other_network"
+        if kind == "not_idempotent":
+            search.idempotent = search.parallel_safe = False
+            search.max_retries = 0
+        edits = []
+        _register_tool(registry, "write_file", lambda: edits.append("edit") or "written", "write")
+        batch = _calls("search_web", "write_file")
+        batch["tool_calls"][0]["arguments"] = '{"query":"fixture"}'
+        llm = RecordingLLM([batch, {"content": "Report", "tool_calls": []}])
+        harness = Harness(tmp_path, monkeypatch, llm, registry=registry, persist=persist)
+        await harness.call("delegate_task", mode="worker", goal="Search then edit", timeout=30)
+        search_result, edit_result = [json.loads(m["content"]) for m in llm.requests[-1] if m["role"] == "tool"]
+        assert search_result["code"] == "overall_timeout"
+        if kind == "public_read":
+            assert edits == ["edit"] and not search_result.get("outcome_unknown")
+        else:
+            assert not edits and edit_result["error"] == "recovery_write_blocked"
 
     asyncio.run(scenario())

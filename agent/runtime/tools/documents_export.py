@@ -123,15 +123,14 @@ def check_images(markdown: str, resolve_image: ImageResolver, warnings: list[str
 
     Returns the rewritten Markdown and a map from each kept reference to its file.
     """
-    lines = markdown.splitlines(keepends=True)
-    fenced = fenced_lines(lines)
     resolved: dict[str, Path] = {}
 
-    def replace(match: re.Match[str]) -> str:
-        src = _clean_src(match.group("src"))
-        alt = match.group("alt")
-        label = f"[image: {alt or src}]"
-        if _REMOTE.match(src) and not src.lower().startswith("file:"):
+    def replacement(src: str, alt: str) -> str | None:
+        text = re.sub(r"([\\!\[\]<>])", r"\\\1", alt or "unavailable")
+        label = f"[image: {text}]"
+        decoded = urllib.parse.unquote(src).replace("\\", "/")
+        if (decoded.startswith("//") or _REMOTE.match(decoded) and not decoded.lower().startswith("file:")
+                or re.match(r"^file://(?:[^/]|//)", decoded, re.IGNORECASE)):
             warnings.append(f"Remote image not embedded (download it first): {src}")
             return label
         try:
@@ -147,10 +146,95 @@ def check_images(markdown: str, resolve_image: ImageResolver, warnings: list[str
             warnings.append(f"Image format {suffix or 'unknown'} is not supported in Word; use PNG or JPEG: {src}")
             return label
         resolved[src] = path
-        return match.group(0)
+        return None
 
-    output = [line if fenced[index] else _IMAGE_REF.sub(replace, line) for index, line in enumerate(lines)]
-    return "".join(output), resolved
+    if "![" not in markdown:
+        return markdown, resolved
+    if not markdown_it_available():
+        # A Pandoc-only installation can still handle simple inline images.
+        # Never hand it a reference we could not parse and authorize first.
+        lines = markdown.splitlines(keepends=True)
+        fenced = fenced_lines(lines)
+        for index, line in enumerate(lines):
+            if fenced[index]:
+                continue
+            if "![" in _IMAGE_REF.sub("", line):
+                raise ExportError("export_unavailable", "Reference images require markdown-it-py.", INSTALL_HINT)
+            lines[index] = _IMAGE_REF.sub(
+                lambda m: replacement(_clean_src(m["src"]), m["alt"]) or m[0], line,
+            )
+        return "".join(lines), resolved
+
+    from markdown_it import MarkdownIt
+    from markdown_it.rules_inline import image
+
+    parser = MarkdownIt("commonmark", {"html": False, "store_labels": True}).enable(["table", "strikethrough"])
+    # This pass only inspects sources. Include schemes hidden by the HTML
+    # renderer so the same policy runs before handing Markdown to Pandoc.
+    parser.validateLink = lambda url: True
+
+    def remember_image(state, silent):
+        start = state.pos
+        if not image(state, silent):
+            return False
+        if not silent:
+            state.tokens[-1].meta["span"] = (start, state.pos)
+        return True
+
+    parser.inline.ruler.at("image", remember_image)
+    env: dict[str, Any] = {}
+    source = markdown.replace("\r\n", "\n").replace("\r", "\n")
+    offsets = [0, *(m.end() for m in re.finditer("\n", source)), len(source)]
+    edits: list[tuple[int, int, str]] = []
+    blocked: set[str] = set()
+    referenced: set[str] = set()
+    cursor = 0
+    for block in parser.parse(source, env):
+        for token in block.children or ():
+            if token.type != "image":
+                continue
+            label = token.meta.get("label")
+            if label:
+                referenced.add(label)
+            text = replacement(str(token.attrGet("src") or ""), token.content)
+            if text is None:
+                continue
+            if label:
+                blocked.add(label)
+            start, end = token.meta["span"]
+            raw = block.content[start:end]
+            first, last = block.map or (0, len(offsets) - 1)
+            lower, upper = max(cursor, offsets[first]), offsets[last]
+            position = source.find(block.content, lower, upper)
+            pos = position + start if position >= 0 else source.find(raw, lower, upper)
+            if pos < 0:
+                raise ExportError("invalid_image_reference", "Cannot safely locate a skipped image in Markdown.")
+            cursor = pos + len(raw)
+            edits.append((pos, cursor, text))
+
+    # Remove skipped definitions and their shadows. A second Markdown parser
+    # must not resolve a different destination for an already checked image.
+    definitions = [env["references"][label] for label in blocked]
+    definitions.extend(ref for ref in env.get("duplicate_refs", ()) if ref["label"] in referenced)
+    for ref in definitions:
+        first, last = ref["map"]
+        edits.append((offsets[first], offsets[last], "\n"))
+    if not edits:
+        return markdown, resolved
+    result = []
+    cursor = 0
+    for start, end, text in sorted(edits):
+        if start < cursor:
+            raise ExportError("invalid_image_reference", "Cannot safely rewrite overlapping Markdown images.")
+        result.extend((source[cursor:start], text))
+        cursor = end
+    result.append(source[cursor:])
+    rewritten = "".join(result)
+    for block in parser.parse(rewritten):
+        for token in block.children or ():
+            if token.type == "image" and token.attrGet("src") not in resolved:
+                raise ExportError("invalid_image_reference", "An image destination changed during Markdown cleanup.")
+    return rewritten, resolved
 
 
 def _lookup(images: dict[str, Path], src: str) -> Path | None:
@@ -461,6 +545,9 @@ def export_html(markdown: str, *, output: Path, title: str | None, images: dict[
                 if path is not None:
                     relative = os.path.relpath(path, output.parent)
                     child.attrSet("src", Path(relative).as_posix())
+                else:
+                    child.type, child.tag, child.content = "text", "", f"[image: {child.content}]"
+                    child.children = None
     body = parser.renderer.render(tokens, parser.options, {})
     page_title = _escape(title or output.stem)
     page = (

@@ -222,6 +222,47 @@ def test_native_tool_calls_come_back_as_an_astra_tool_batch(fake_cli):
                               "prompt_cache_hit_tokens": 100, "prompt_cache_miss_tokens": 15}
 
 
+@pytest.mark.parametrize("truncated", ["none", "delta", "assistant", "result", "no_signal"])
+def test_worker_distinguishes_cli_turn_limit_from_truncated_model_output(tmp_path, monkeypatch, truncated):
+    from agent.runtime.tools.files import register_file_tools
+    from test_delegate_conversation_resume import Harness
+
+    requests = []
+
+    async def scripted(self, *args):
+        requests.append(1)
+        reader = asyncio.StreamReader()
+        message = {"content": [{"type": "tool_use", "id": "one", "name": "mcp__astra__write_file",
+                                "input": {"path": "one", "content": "written"}}]}
+        result = {"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 1}
+        delta = {"stop_reason": "tool_use"}
+        if truncated not in {"none", "no_signal"}:
+            {"assistant": message, "delta": delta, "result": result}[truncated]["stop_reason"] = "max_tokens"
+        frames = [{"type": "assistant", "message": message},
+                  {"type": "stream_event", "event": {"type": "message_delta", "delta": delta}}, result]
+        if truncated == "no_signal":
+            frames = [frames[0], result]
+        if len(requests) > 1:
+            frames = [{"type": "result", "subtype": "success", "result": "done"}]
+        for frame in frames:
+            reader.feed_data(json.dumps(frame).encode() + b"\n")
+        reader.feed_eof()
+        async for event in self._events(ccp._Lines(reader)):
+            yield event
+
+    monkeypatch.setattr(ClaudeCodeProvider, "_stream", scripted)
+    config = LLMConfig(model="sonnet", provider="claude-code", base_url=ccp.BASE_URL)
+    registry = ToolRegistry()
+    register_file_tools(registry, workdir=str(tmp_path))
+    worker = Harness(tmp_path, monkeypatch, LLMClient(config), registry=registry)
+    reply = asyncio.run(worker.call("delegate_task", mode="worker", goal="write one file", timeout=30))
+    if truncated in {"none", "no_signal"}:
+        assert reply["worker_status"] == "completed" and (tmp_path / "one").read_text() == "written"
+    else:
+        assert not (tmp_path / "one").exists() and len(requests) == 1
+        assert reply["worker_status"] == "failed" and reply["error_code"] == "tool_call_truncated"
+
+
 def test_a_plain_or_unoffered_tool_name_reaches_astras_registry(fake_cli, monkeypatch):
     """Live Astra 2026-09-24: Claude called execute_shell by the plain name it read in the
     transcript, and the turn failed. Astra's registry, not the provider, decides whether a name

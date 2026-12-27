@@ -31,9 +31,12 @@ def install_project_hooks(registry, workdir: str | Path) -> int:
         info = root.stat()
         # resolve() alone does not fold case aliases on a case-insensitive volume.
         identity = (info.st_dev, info.st_ino) if info.st_ino else root.resolve()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        rules = raw.get("rules", []) if isinstance(raw, dict) else []
-    except (OSError, ValueError, json.JSONDecodeError):
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("rules", []), list):
+            raise ValueError("Expected a rules list")
+        rules = raw.get("rules", [])
+    except (OSError, ValueError):
+        logger.warning("Could not load .astra/hooks.json. Project hooks were not installed.")
         return 0
     valid = [item for item in rules if isinstance(item, dict) and isinstance(item.get("event"), str)]
     if not valid or not registry.hooks.register_project(identity):

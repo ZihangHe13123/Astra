@@ -189,15 +189,36 @@ Foreground pointer compatibility is default-deny per exact `bundle_id + CFBundle
 
 ## Approvals and protected UI
 
-Ordinary actions may be approved for the current session/application/window. High-impact actions such as Save, Export, Return/Enter, Finder copy/rename/trash, and Terminal input use a once-only approval bound to the exact action batch and snapshot. This exact Computer Use approval is authoritative in locked, safe, permissive, and YOLO modes: a generic tool-policy approval cannot replace it, suppress its prompt, or broaden its app/window/path/effect boundary. A denial causes zero helper action calls. When a trusted local UI exposes a confirmed file path, the approval names the canonical exact path; it does not broaden to a directory or a later batch.
+For ordinary actions you can grant access to the current session, application
+and window. High-impact actions such as Save, Export, Return/Enter, Finder
+copy, rename or trash, and Terminal input use a one-time grant for the exact
+batch and snapshot. When the local UI confirms a file path, the grant names
+that exact path. A denial prevents the helper from acting.
 
-Secure or incomplete Accessibility identities fail closed. Secure field values are never read into snapshots, events, approvals, or logs. Authentication, payment, and other protected targets require `computer_handoff`; while handoff is active, application enumeration, focus changes, snapshots, and actions remain blocked until `computer_resume` revalidates the target. The control being acted on, its application, or an enclosing sheet decides this. A window title alone never blocks: a title that names authentication or payment makes each action ask once, and the name of an open document or Finder folder counts for nothing.
+An ordinary edit grant does not cover Save, Replace, Remove, Run or Execute,
+including their Chinese labels 保存、替换、移除、运行 and 执行. After you approve
+a new local copy through Save As, the verified Save button can finish that
+one operation at the approved destination. Overwrites, cloud uploads and
+other actions need their own approval.
+
+YOLO automatically grants eligible background actions for the requested
+batch. Borrowing the foreground and confirming a draft still require your
+decision. The target, window, path and protected UI checks remain in effect.
+
+Secure or incomplete Accessibility identities fail closed. Secure field values are never read into snapshots, events, approvals, or logs. Authentication, payment, and other protected targets require `computer_handoff`; while handoff is active, application enumeration, focus changes, snapshots, and actions remain blocked until `computer_resume` revalidates the target. The control being acted on, its application, or an enclosing sheet decides this. A window title alone never blocks: a title that names authentication or payment restricts each action to a single-use grant, and the name of an open document or Finder folder counts for nothing.
 
 Secure fields, IME/composition candidates, system or administrator authorization UI, permission prompts, and any target whose exact focused-window identity cannot be proved are unsupported for automated foreground input. Hand these cases to the user; do not click through them or infer success from another application.
 
 Only bounded handoff state is durable in the UI event stream: whether Computer Use is active, whether it is handed off, permission state, and an optional application label. Window titles, Accessibility trees, helper diagnostics, screenshot paths, and image bytes are not included in replayable handoff events. Ordinary typed arguments are retained in tool-call history and events as described below.
 
 ## Request-local data
+
+Astra retires ordinary captures when their snapshot expires. A WPS panel
+refresh can retain the previous capture briefly to verify the result.
+Cleanup checks the entire directory before removing files one at a time.
+If one stale directory cannot be verified, Astra logs a warning, leaves it
+alone and continues checking the others. A failure to verify the shared
+cleanup lock still stops startup.
 
 Screenshots and Accessibility observations are request-local tool results. Capture files are created with mode `0600` in a mode-`0700` session directory and verified before publication. Every session holds its directory and lease descriptors, with the advisory directory `flock` shared while the session is live and exclusive before cleanup. Startup serializes cleanup with an owned mode-`0600` root lock, preserves any peer whose lease is live, and removes a dead leased orphan (including after `SIGKILL`) only after directory/file owner, type, mode, link count, and descriptor identity checks. A legacy directory without a lease is eligible for removal only after 24 hours and only when its complete inventory consists of exact `snapshot-<32-lowercase-hex>.png` legacy artifacts; recent directories and any detail, temporary, quarantine, or unknown entry are preserved and block automatic cleanup. Symlinks, nonregular entries, wrong ownership, or identity races fail closed. They are not remote API inputs, durable conversation history, or reusable artifacts. The runtime never uses clipboard paste. Approval descriptions summarize input by character count. Ordinary typed text is retained exactly in tool-call history, events, task records and local call diagnostics, so subsequent requests and restored sessions can use the original input. Recognizable credential assignments (including JSON fields), authorization headers, URL credentials and private-key blocks are replaced with an idempotent `[redacted N chars]` marker in those durable argument records. Detection is syntax-based and cannot identify arbitrary unlabelled passwords. Original validated text still reaches the execution path. Complete markers, including legacy markers, are rejected before planning or input. The legacy `raw-tool-calls.jsonl` archive now follows the same argument persistence policy and records that policy in each new entry; historical archives are not rewritten.
 

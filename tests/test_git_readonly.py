@@ -145,6 +145,18 @@ def test_existing_config_count_is_preserved(project, monkeypatch):
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("tool", ["git_status", "git_diff", "git_show"])
+def test_read_tools_display_non_ascii_paths(project, tool):
+    root, _, _ = project
+    init(root)
+    name = "示例 脚本.py"
+    (root / name).write_bytes(b"original\n")
+    git(root, "add", name)
+    git(root, "commit", "-qm", "fixture")
+    (root / name).write_bytes(b"updated\n")
+    assert name in read(root, tool)
+
+
 def test_tracking_reads_worktree_without_filter(project):
     root, marker, program = project
     init(root, "sample.txt filter=x")

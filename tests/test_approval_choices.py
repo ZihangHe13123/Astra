@@ -251,6 +251,8 @@ def test_what_counts_as_paying_sending_deleting_or_publishing():
     assert command_category(["git reset --hard HEAD~1"]) == "delete"
     assert command_category(["npm publish"]) == "publish" and command_category(["gh pr merge 12"]) == "publish"
     assert command_category(["pytest -q", "git status", "npm test"]) == ""
+    assert command_category(["git -C repo status", "pnpm -r test", "echo 'rm sample.txt'"]) == ""
+    assert command_category(["cat <<'END'\nrm sample.txt\nEND"]) == ""
     assert [tool_category(name) for name in ("send_email", "postMessage", "delete-file", "list_posts", "get_thread")] \
         == ["send", "publish", "delete", "", ""]
     assert draft_from_arguments({"to": ["a@x.com", "b@x.com"], "body": "hi"}) == {"to": "a@x.com, b@x.com", "text": "hi"}

@@ -1,6 +1,6 @@
 """What the models cost: every request's tokens, per day, model, source and conversation, and the daily budget.
 
-The model client (llm.py) reports each answered request here; a process records it only once it has installed
+Model adapters report each request with known usage here. A process records it only once it has installed
 a ledger (the backend and the scheduled-job worker do). Prices are the person's own, per million tokens, in
 settings.json (``model_prices``), so a cost appears only for models they priced. The budget
 (``usage_budget``) is in tokens or in that money. The first request that takes a day over it is noted once, for
@@ -59,6 +59,20 @@ def usage_context(*, source: str | None = None, session: str | None = None) -> I
         yield
     finally:
         reset_usage_context(tokens)
+
+
+def merge_token_counts(received: dict[str, int], fields: dict[str, Any]) -> None:
+    """Merge cumulative counters for one attempt. Missing fields never undo earlier reports."""
+    for key, value in fields.items():
+        if isinstance(value, str):
+            try:
+                value = int(value)
+            except ValueError:
+                continue
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        if type(value) is int and value >= 0:
+            received[key] = value
 
 
 def _count(usage: dict[str, Any], key: str) -> int:
@@ -291,13 +305,18 @@ def installed_usage_ledger() -> UsageLedger | None:
     return _LEDGER
 
 
-def report_usage(provider: str, model: str, usage: dict[str, Any] | None) -> None:
-    """Called by the model client after each answered request; never lets accounting break a request."""
+def report_usage(provider: str, model: str, usage: dict[str, Any] | None, *,
+                 normalize: Callable[[dict], dict | None] | None = None) -> None:
+    """Record one request's reported counts even if its answer cannot be used."""
     ledger = _LEDGER
     if ledger is None or not isinstance(usage, dict):
         return
     try:
-        ledger.record(provider=provider, model=model, usage=usage)
+        # Failed responses can carry malformed telemetry. Reading it must
+        # never hide the provider's original response or error.
+        normalized = normalize(usage) if normalize is not None else usage
+        if normalized is not None:
+            ledger.record(provider=provider, model=model, usage=normalized)
     except Exception:  # noqa: BLE001 - accounting must not fail the conversation
         import logging
 

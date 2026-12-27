@@ -371,3 +371,292 @@ def test_compacted_read_stamp_replays_same_utf8_page_after_cursor_advanced(tmp_p
     again, _ = micro_compact_tool_results(compacted, char_budget=1000, keep_recent=1, clear_batch=1)
     assert again[1] == compacted[1]
     assert stats.saved_chars > 0
+
+
+@pytest.mark.parametrize("encoding", ["cp936", "utf-8"])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_local_output_keeps_split_multibyte_characters(tmp_path, monkeypatch, stream, encoding):
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: "cp936")
+    text = "start 中文进度\r\n完成" + (" 👍" if encoding == "utf-8" else "")
+    data = text.encode(encoding)
+    # In CP936 the first byte of 中 is also a legal UTF-8 lead byte.
+    # The switch of decoder can only happen on the *next* read.
+    async def check(width):
+        output = []
+        chunks = iter(data[i:i + width] for i in range(0, len(data), width))
+
+        class Reader:
+            async def read(self, _limit):
+                return next(chunks, b"")
+
+        raw = await sandbox._collect_stream(Reader(), stream, lambda channel, piece: output.append((channel, piece)))
+        assert raw == data and all(kind == stream for kind, _ in output)
+        assert "".join(piece for _, piece in output) == sandbox._decode_output(data) == text
+
+    for width in (1, 2, 3, 7, len(data)):
+        asyncio.run(check(width))
+
+
+@pytest.mark.parametrize("preferred", ["cp936", "utf-8", "invalid-codepage"])
+def test_local_output_incomplete_tail_is_flushed_once(tmp_path, monkeypatch, preferred):
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: preferred)
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        data = b"progress: \xe4"
+        reader.feed_data(data)
+        reader.feed_eof()
+        output = []
+        assert await sandbox._collect_stream(reader, "stdout", lambda _, s: output.append(s)) == data
+        assert "".join(output) == sandbox._decode_output(data)
+
+    asyncio.run(scenario())
+
+
+def test_background_logs_match_process_read_after_localized_output(tmp_path, monkeypatch):
+    import sys
+
+    from agent.runtime.tools.code import register_code_tools
+    from agent.runtime.tools.registry import ToolRegistry
+    from agent.sandbox import local
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: "cp936")
+    registry = ToolRegistry()
+    sandbox = local.LocalSandbox(workdir=str(tmp_path), timeout=5)
+    manager = register_code_tools(registry, sandbox)
+    expected = {"stdout": "脚本已完成\n", "stderr": "状态 ✓\n"}
+    script = (f"import sys\nsys.stdout.buffer.write({expected['stdout'].encode('cp936')!r})\n"
+              f"sys.stderr.buffer.write({expected['stderr'].encode('utf-8')!r})")
+
+    async def run_child(on_output):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-c", script, cwd=tmp_path, start_new_session=os.name == "posix",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await sandbox._communicate_streaming(proc, on_output=on_output)
+        return {"output": sandbox._decode_output(stdout), "error": sandbox._decode_output(stderr),
+                "exit_code": proc.returncode}
+
+    async def scenario():
+        process = manager.start(run_child, kind="python", label="local encoding fixture")
+        manager.expose(process)
+        result = await asyncio.wait_for(process.task, 10)
+        assert result == {"output": expected["stdout"], "error": expected["stderr"], "exit_code": 0}
+        for stream, text in expected.items():
+            read = await registry.execute("process_read", {"process_id": process.process_id, "stream": stream})
+            assert not read["error"]
+            assert json.loads(read["output"])["content"] == text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("encoding", ["cp936", "utf-8"])
+def test_local_output_first_multibyte_prefix_can_still_be_ambiguous(tmp_path, monkeypatch, encoding):
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: "cp936")
+    text = "start\n系统找不到指定路径\n"
+    data = text.encode(encoding)
+
+    async def check(split):
+        reader = asyncio.StreamReader()
+        reader.feed_data(data[:split])
+        pieces = []
+
+        def consume(_stream, value):
+            pieces.append(value)
+
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stdout", consume))
+        await asyncio.sleep(0)
+        reader.feed_data(data[split:])
+        reader.feed_eof()
+        assert await task == data
+        assert "".join(pieces) == text
+
+    for split in range(1, len(data)):
+        asyncio.run(check(split))
+
+
+def test_local_output_progress_without_newline_does_not_wait_for_eof(tmp_path, monkeypatch):
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: "cp936")
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        progress = asyncio.Event()
+        pieces = []
+
+        def consume(_stream, value):
+            pieces.append(value)
+            if "加载中" in "".join(pieces):
+                progress.set()
+
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stdout", consume))
+        try:
+            reader.feed_data("加载中".encode("utf-8"))
+            await asyncio.wait_for(progress.wait(), 1)
+            assert not task.done()
+            reader.feed_data(" 完成\n".encode("utf-8"))
+        finally:
+            reader.feed_eof()
+            await asyncio.wait_for(task, 1)
+        assert "".join(pieces) == "加载中 完成\n"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("encoding", ["cp936", "utf-8"])
+def test_local_output_keeps_partial_character_across_progress_flush(tmp_path, monkeypatch, encoding):
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _do_setlocale: "cp936")
+
+    async def scenario():
+        pieces = []
+        first = asyncio.Event()
+        reader = asyncio.StreamReader()
+        data = "ok 中文".encode(encoding)
+
+        def capture(_stream, text):
+            pieces.append(text)
+            first.set()
+
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stdout", capture))
+        try:
+            reader.feed_data(data[:4])  # ASCII prefix and a single lead byte.
+            await asyncio.wait_for(first.wait(), 1)
+            await asyncio.sleep(0.1)
+            assert "".join(pieces) == "ok "
+            reader.feed_data(data[4:])
+        finally:
+            reader.feed_eof()
+            raw = await asyncio.wait_for(task, 1)
+        assert raw == data and "".join(pieces) == "ok 中文"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("segments", [
+    [("第一行中文\n", "utf-8"), ("第二行中文\n", "cp936")],
+    [("第一行中文\r\n", "cp936"), ("第二行中文\r\n", "utf-8")],
+    [("任务完成\n", "cp936"), ("Python 日志\n", "utf-8"), ("错误原因", "cp936")],
+    [("Wsl: 诊断\r\n", "utf-16-le"), ("错误详情\n", "utf-8")],
+    [("不存在具有所提供名称的分发。\r\n错误代码: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n", "utf-16-le"),
+     ("错误详情\n", "utf-8")],
+])
+def test_local_output_can_change_encodings_between_lines(tmp_path, monkeypatch, segments):
+    from agent.sandbox import local
+
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _: "cp936")
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    expected = "".join(text for text, _ in segments)
+    data = b"".join(text.encode(encoding) for text, encoding in segments)
+
+    async def check(width):
+        pieces = []
+        reader = asyncio.StreamReader()
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stderr", lambda _, s: pieces.append(s)))
+        for i in range(0, len(data), width):
+            reader.feed_data(data[i:i+width])
+            await asyncio.sleep(0)
+        reader.feed_eof()
+        assert await task == data
+        assert "".join(pieces) == expected
+
+    for width in (1, 2, 3, 11, len(data)):
+        asyncio.run(check(width))
+    assert sandbox._decode_output(data) == expected
+
+
+def test_local_output_handles_long_lines_and_frequent_short_lines(tmp_path, monkeypatch):
+    from agent.sandbox import local
+
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _: "cp936")
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    long = "进度：" + "完成" * 32_768
+    short = [("ok\n", "ascii"), ("进度\n", "cp936"), ("结果 ✓\n", "utf-8")] * 500
+    tail = b"\n" + b"".join(text.encode(encoding) for text, encoding in short)
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        pieces = []
+        progress = asyncio.Event()
+
+        def capture(_stream, text):
+            pieces.append(text)
+            progress.set()
+
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stdout", capture))
+        try:
+            reader.feed_data(long.encode("cp936"))
+            await asyncio.wait_for(progress.wait(), 2)
+            assert not task.done()
+            reader.feed_data(tail)
+        finally:
+            reader.feed_eof()
+            raw = await asyncio.wait_for(task, 3)
+        assert raw == long.encode("cp936") + tail
+        content = "".join(pieces)
+        assert content.startswith(long + "\n")
+        assert content[len(long) + 1:].splitlines(keepends=True) == [t for t, _ in short]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_during_local_output_probe_keeps_raw_bytes(tmp_path, monkeypatch):
+    from agent.sandbox import local
+
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _: "cp936")
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        chunks = []
+        reader.feed_data(b"ok \xd6")
+        task = asyncio.create_task(sandbox._collect_stream(reader, "stdout", lambda *_: None, chunks))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert b"".join(chunks) == b"ok \xd6"
+        reader.feed_data(b"test")
+        reader.feed_eof()
+        assert await reader.read() == b"test"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_utf8_only_host_delivers_partial_lines_immediately(tmp_path, monkeypatch, stream):
+    from types import SimpleNamespace
+    from agent.sandbox import local
+
+    sandbox = local.LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(local.locale, "getpreferredencoding", lambda _: "UTF-8")
+
+    async def scenario():
+        output = []
+        reader = asyncio.StreamReader()
+        data = "提示 ✓".encode()
+        reader.feed_data(data)
+        task = asyncio.create_task(sandbox._collect_stream(reader, stream, lambda _, s: output.append(s)))
+        try:
+            await asyncio.sleep(0)
+            assert not task.done() and "".join(output) == "提示 ✓"
+        finally:
+            reader.feed_eof()
+            await asyncio.wait_for(task, 1)
+
+    asyncio.run(scenario())

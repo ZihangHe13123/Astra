@@ -42,7 +42,7 @@ def execution_metadata(result: dict[str, Any]) -> dict[str, Any]:
     code = result.get("exit_code")
     code = code if type(code) is int else None
     state = result.get("status")
-    if result.get("shell_reset"):
+    if result.get("shell_reset") or result.get("stop_outcome") == "unknown":
         state = "unknown"
     elif state in {"starting", "running"}:
         state, code = "running", None

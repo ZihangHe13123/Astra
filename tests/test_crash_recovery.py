@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime import codex_wire
 from agent.runtime.context import AgentContext
@@ -56,6 +57,15 @@ async def _child(root, phase):
     async def notify(item):
         with (root / "attempts").open("a") as out:
             print(item, file=out)
+        if item == 2 and phase in {"sync_setting", "async_setting"}:
+            # A /think save can land after one real effect but before the
+            # remaining calls have results. Exit without unwinding the turn.
+            ctx.show_reasoning = False
+            if phase == "async_setting":
+                await ctx.save_async()
+            else:
+                ctx.save()
+            os._exit(72)
         if item == 2 and phase in {"running", "uncached", "failure"}:
             os._exit(72)
         if phase == "failure":
@@ -128,7 +138,7 @@ def test_user_and_image_durable_before_first_request(tmp_path):
     assert "Image:" in user["content"][1]["text"] and "api_content" not in user
 
 
-@pytest.mark.parametrize("phase", ["running", "uncached", "failure", "saving", "direct"])
+@pytest.mark.parametrize("phase", ["running", "uncached", "failure", "saving", "direct", "sync_setting", "async_setting"])
 def test_crash_recovers_one_complete_ordered_batch_and_replays_it_once(tmp_path, phase):
     tasks, path = crash(tmp_path, phase)
     task_id = tasks.last_started_task_id("batch")
@@ -136,7 +146,10 @@ def test_crash_recovers_one_complete_ordered_batch_and_replays_it_once(tmp_path,
     assert checkpoint["phase"] == "after_llm"
     assert checkpoint["assistant"]["reasoning_content"] == "reasoning for replay"
     assert checkpoint["assistant"]["_provider_state"]["items"][0]["encrypted_content"] == "opaque"
-    prefix = read(path).messages
+    before = read(path)
+    if phase in {"sync_setting", "async_setting"}:
+        assert not before.show_reasoning
+    prefix = before.messages
     assert len(prefix) == 3 and prefix[-1]["role"] == "user"
     journal = SessionStore(path).jsonl_path
     raw = (tmp_path / "committed").read_bytes()
@@ -378,3 +391,55 @@ def test_second_batch_follows_the_exact_prefix_seen_before_dispatch(tmp_path, be
 if __name__ == "__main__":
     root, phase = Path(sys.argv[1]), sys.argv[2]
     asyncio.run(_later_batch(root, phase[6:]) if phase.startswith("later-") else _child(root, phase))
+
+
+@pytest.mark.parametrize(("retry_id", "legacy"), [("first", False), ("second", False), ("first", True)])
+def test_recovery_matches_the_attempt_that_actually_started_after_reapproval(tmp_path, retry_id, legacy):
+    from agent.runtime.skill_feedback import task_feedback
+    from agent.runtime.skill_provenance import skill_scope
+    from agent.runtime.skills import SkillStore
+
+    path = tmp_path / "retry.json"
+    ctx = read(path)
+    tasks = TaskStore(tmp_path / "tasks.db")
+    skills = SkillStore(tmp_path / "skills")
+    task_id = tasks.start_run("one", USER, session_id=ctx.session_scope)["id"]
+    args = {"item": 1}
+    tasks.start_step(task_id, "ask", "llm", input_value={"skill_scope": skill_scope(skills.root, tmp_path)})
+    claim = tasks.claim_tool(task_id, "notify", args, "write", invocation_id="first", model_call_id="first")
+    cancelled = {"cancelled": True, "name": "notify", "not_executed": True}
+    tasks.finish_step(claim.step_id, status="not_started", output=cancelled)
+    tasks.finish_run(task_id, "cancelled", "cancelled during approval")
+    tasks.prepare_resume(task_id)
+    ctx.add_user("resume")
+    ctx.save()
+    second = tasks.start_step(task_id, "ask-again", "llm")
+    tasks.finish_step(second["id"])
+    assistant = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": key, "type": "function", "function": {"name": "notify", "arguments": json.dumps(args)}}
+        for key in (retry_id, "never-dispatched")
+    ]}
+    tasks.checkpoint(task_id, {"phase": "after_llm", "assistant": assistant, "saved_prefix": ctx.saved_prefix()})
+    retry = tasks.claim_tool(task_id, "notify", args, "write", invocation_id=retry_id, model_call_id=retry_id)
+    assert retry.action == "execute"
+    if legacy:
+        # Previous versions left the cancelled attempt's receipt on the running step.
+        with sqlite3.connect(tasks.path) as db:
+            db.execute("UPDATE steps SET output_json=? WHERE id=?", (json.dumps(cancelled), retry.step_id))
+    else:
+        assert next(s for s in tasks.get_task(task_id)["steps"] if s["id"] == retry.step_id)["output"] is None
+    (tmp_path / "attempts").write_text("delivered once")
+    # Simulate process death without a completion receipt, including when this
+    # attempt reused the earlier durable step.
+    simulate_backend_exit(tasks.path)
+    restored = reopen(path, TaskStore(tasks.path))
+    assert [m["tool_call_id"] for m in restored.messages[-2:]] == [retry_id, "never-dispatched"]
+    assert "[ToolOutcomeUnknown]" in restored.messages[-2]["content"]
+    assert "[ToolNotStarted]" in restored.messages[-1]["content"]
+    assert reopen(path, tasks).messages == restored.messages
+    feedback = task_feedback(tasks, skills, task_id, tmp_path)
+    assert [(s["step_id"], s["outcome"]) for s in feedback["steps"]] == [
+        (claim.step_id, "not_started"), (retry.step_id, "unknown"),
+    ]
+    assert tasks.claim_tool(task_id, "notify", args, "write", invocation_id=retry_id).action == "uncertain"
+    assert (tmp_path / "attempts").read_text() == "delivered once"

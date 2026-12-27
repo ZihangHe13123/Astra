@@ -113,7 +113,7 @@ def continue_run(store: JobStore, run_id: str) -> dict[str, str]:
     title = about(store.home, run_id).get("title") or spec["name"]
     when = run_label(run["created_at"])
     messages: list[dict[str, Any]] = []
-    for original in _answered(source.load(readonly=True).get("messages", [])):
+    for original in _answered(source.load(readonly=True, allow_partial=False).get("messages", [])):
         message = {key: original[key] for key in _KEPT if key in original}
         if message.get("role") == "user" and not message.get("provenance"):
             message["provenance"] = COPIED

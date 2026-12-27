@@ -1,3 +1,4 @@
+import { responseControlsBusy } from "../src/response-versions.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { initialSession, projectEvent, restoredTools } from "../src/session-state.js";
@@ -675,4 +676,433 @@ test("a line about another session's task says a result was handed in, not that 
   assert.equal(line({ state: "input-required" }), "来自 修测试（有问题要问）：x");
   assert.equal(line({ state: "input-required", note: "stopped" }), "来自 修测试（没做完，停下了）：x");
   assert.equal(line({ state: "accepted", direction: "out" }), "发给 修测试（核对过了）：x");
+});
+
+test("an independent worker approval survives a matching foreground call ID and its task ending", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "parent", status: "running" } });
+  c.live(2, { type: "tool_calls", calls: [{ id: "same", name: "write_file" }] });
+  c.live(3, { type: "tool_approval_request", request_id: "main", call_id: "same", owner_task: "parent" });
+  c.live(4, { type: "tool_approval_request", request_id: "worker", call_id: "same", owner_task: "" });
+  c.live(5, { type: "task_status", task: { id: "parent", status: "completed" } });
+  assert.deepEqual(c.state.approvals.map(a => a.request_id), ["worker"]);
+  c.live(6, { type: "approval_resolved", request_id: "worker", state: "timed_out" });
+  assert.deepEqual(c.state.approvals, []);
+});
+
+test("a missing non-journaled tool result stops blocking a reply only when its own task ends", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "one", status: "running" } });
+  c.live(2, { type: "tool_calls", calls: [{ id: "call", name: "write_file" }, { id: "other", name: "read_file" }] });
+  c.live(2, { type: "tool_result", call_id: "other", output: "receipt" }, { replayable: false });
+  c.live(2, { type: "tool_result", call_id: "call", output: "missing" }, { replayable: false, lost: true });
+  c.live(3, { type: "done", request_id: "r" });
+  assert.deepEqual(c.gaps, [2]);
+  assert.equal(responseControlsBusy(c.state), true);
+  c.live(4, { type: "task_status", task: { id: "one", status: "completed" } });
+  c.replay(3, 5, { type: "done" });
+  c.replay(4, 6, { type: "task_status", task: { id: "one", status: "completed" } });
+  c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: 2, next_cursor: 4, has_more: false }));
+  assert.deepEqual(c.state.tools.map(t => [t.status, t.output]), [["unconfirmed", undefined], ["completed", "receipt"]]);
+  assert.equal(responseControlsBusy(c.state), false);
+  c.live(4, { type: "tool_result", call_id: "call", output: "late" }, { replayable: false });
+  assert.deepEqual(c.state.tools.map(t => t.status), ["completed", "completed"]);
+});
+
+test("a replayed task end settles only its own tools and never its child or the next turn", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "one", status: "running" } });
+  c.live(2, { type: "tool_calls", calls: [{ id: "same", name: "delegate_task" }] });
+  c.live(2, { type: "delegate_status", process_id: "worker", status: "running" }, { replayable: false });
+  c.live(3, { type: "task_status", task: { id: "one", status: "cancelled" } }, { lost: true });
+  c.live(4, { type: "task_started", task: { id: "two", status: "running" } });
+  c.live(5, { type: "tool_calls", calls: [{ id: "same", name: "read_file" }] });
+  c.replay(3, 4, { type: "task_status", task: { id: "one", status: "cancelled" } });
+  assert.deepEqual(c.state.tools.map(t => t.status), ["unconfirmed", "running"]);
+  c.live(6, { type: "task_status", task: { id: "two", status: "failed" } });
+  assert.equal(c.state.delegates.worker.status, "running");
+  assert.equal(responseControlsBusy(c.state), true);
+});
+
+test("a worker's own replayed resolution still closes its card after the parent is done", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "parent", status: "running" } });
+  c.live(2, { type: "tool_approval_request", request_id: "child", call_id: "other", owner_task: "" });
+  const settled = { type: "approval_resolved", request_id: "child", state: "timed_out" };
+  c.live(3, settled, { lost: true });
+  c.live(4, { type: "done", request_id: "parent" });
+  c.live(5, { type: "task_status", task: { id: "parent", status: "completed" } });
+  assert.deepEqual(c.state.approvals.map(a => a.request_id), ["child"]);
+  c.replay(3, 3, settled);
+  assert.deepEqual(c.state.approvals, []);
+});
+
+test("a call retains its task identity when the start and result were both missed", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "one", status: "running" } }, { lost: true });
+  c.live(2, { type: "tool_calls", owner_task: "one", calls: [{ id: "call", name: "write_file" }] });
+  c.live(3, { type: "task_status", task: { id: "one", status: "completed" } });
+  assert.equal(c.state.tools[0].status, "unconfirmed");
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("a missed independent approval can be restored past done unless it was settled or disconnected", () => {
+  for (const later of ["pending", "settled", "disconnect"]) {
+    const c = connection();
+    const request = { type: "tool_approval_request", request_id: "worker", call_id: "other", owner_task: "" };
+    c.live(1, { type: "task_started", task: { id: "parent", status: "running" } });
+    c.live(2, request, { lost: true });
+    c.live(3, { type: "done", request_id: "parent" });
+    c.live(4, { type: "task_status", task: { id: "parent", status: "completed" } });
+    if (later === "settled") c.live(5, { type: "approval_resolved", request_id: "worker", state: "timed_out" });
+    if (later === "disconnect") c.receive(JSON.stringify({ type: "backend_hello", protocol_version: 1 }));
+    c.replay(2, 2, request);
+    assert.deepEqual(c.state.approvals.map(a => a.request_id), later === "pending" ? ["worker"] : []);
+  }
+});
+
+test("a replayed batch before a known task end cannot restart it, or attach to a resumed task", () => {
+  for (const resume of [false, true]) {
+    const c = connection();
+    const start = { type: "task_started", task: { id: "same-task", status: "running" } };
+    const calls = { type: "tool_calls", owner_task: "same-task", calls: [{ id: "same-call", name: "write_file" }] };
+    c.live(1, start);
+    c.live(2, calls, { lost: true });
+    c.live(2, { type: "tool_result", call_id: "same-call", output: "lost" }, { replayable: false, lost: true });
+    c.live(3, { type: "done" }, { lost: true });
+    c.live(4, { type: "task_status", task: { id: "same-task", status: "interrupted" } });
+    if (resume) { c.live(5, start); c.live(6, calls); }
+    c.replay(2, 2, calls);
+    c.replay(3, 4, { type: "done" });
+    c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: 1, next_cursor: 4, has_more: false }));
+    assert.deepEqual(c.state.tools.map(t => t.status), [resume ? "running" : "unconfirmed"]);
+    assert.equal(responseControlsBusy(c.state), resume);
+  }
+});
+
+test("a missed call and terminal event on opposite sides of done leave a visible unknown result", () => {
+  const c = connection();
+  const calls = { type: "tool_calls", owner_task: "task", calls: [{ id: "call", name: "read_file" }] };
+  const end = { type: "task_status", task: { id: "task", status: "completed" } };
+  c.live(1, { type: "task_started", task: { id: "task", status: "running" } });
+  c.live(2, calls, { lost: true });
+  c.live(3, { type: "done", request_id: "r" });
+  c.live(4, end, { lost: true });
+  c.live(4, { type: "model_info" }, { replayable: false });
+  c.replay(2, 2, calls);
+  c.replay(4, 4, end);
+  assert.deepEqual(c.state.tools.map(t => t.status), ["unconfirmed"]);
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("an interrupted task resuming under the same ID cannot inherit the old call as running", () => {
+  const c = connection();
+  const start = { type: "task_started", task: { id: "same", status: "running" } };
+  const end = { type: "task_status", task: { id: "same", status: "interrupted" } };
+  const calls = { type: "tool_calls", owner_task: "same", calls: [{ id: "call", name: "read_file" }] };
+  c.live(1, start);
+  c.live(2, calls);
+  c.live(3, end, { lost: true });
+  c.live(4, start);
+  c.live(5, calls);
+  c.replay(3, 3, end);
+  assert.deepEqual(c.state.tools.map(t => t.status), ["unconfirmed", "running"]);
+  assert.equal(responseControlsBusy(c.state), true);
+});
+
+test("recovering a missed resume start keeps its already visible tool running", () => {
+  for (const missedEnd of [false, true]) {
+    const c = connection();
+    const start = { type: "task_started", task: { id: "same", status: "running" } };
+    const calls = { type: "tool_calls", owner_task: "same", calls: [{ id: "call", name: "read_file" }] };
+    const end = { type: "task_status", task: { id: "same", status: "interrupted" } };
+    c.live(1, start);
+    c.live(2, calls);
+    c.live(3, end, { lost: missedEnd });
+    c.live(4, start, { lost: true });
+    c.live(5, calls);
+    assert.deepEqual(c.gaps, [missedEnd ? 2 : 3]);
+    if (missedEnd) c.replay(3, 3, end);
+    c.replay(4, 4, start);
+    c.replay(5, 5, calls);
+    c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: c.gaps[0], next_cursor: 5, has_more: false }));
+    c.live(6, { type: "tool_progress", call_id: "call", message: "reading again" });
+    assert.deepEqual(c.state.tools.map(t => [t.status, t.progress?.message]),
+      [["unconfirmed", undefined], ["running", "reading again"]]);
+    c.live(6, { type: "tool_result", call_id: "call", output: "new" }, { replayable: false });
+    c.live(7, { type: "task_status", task: { id: "same", status: "completed" } });
+    assert.deepEqual(c.state.tools.map(t => [t.status, t.output]), [["unconfirmed", undefined], ["completed", "new"]]);
+    assert.equal(responseControlsBusy(c.state), false);
+  }
+});
+
+test("only a current, explicitly owned approval can replay past a side command's done", () => {
+  for (const after of ["running", "legacy", "completed", "resumed", "resolved", "disconnected"]) {
+    const c = connection();
+    const start = { type: "task_started", task: { id: "task", status: "running" } };
+    const request = { type: "tool_approval_request", request_id: "ask", call_id: "call",
+      ...(after === "legacy" ? {} : { owner_task: "task" }) };
+    c.live(1, start);
+    c.live(2, { type: "tool_calls", calls: [{ id: "call", name: "read_file" }], owner_task: "task" });
+    c.live(3, request, { lost: true });
+    c.live(4, { type: "done" });
+    if (after === "completed") c.live(5, { type: "task_status", task: { id: "task", status: "completed" } });
+    if (after === "resumed") c.live(5, start);
+    if (after === "resolved") c.live(5, { type: "approval_resolved", request_id: "ask", state: "denied" });
+    if (after === "disconnected") c.receive(JSON.stringify({ type: "backend_hello", protocol_version: 1 }));
+    c.replay(3, 3, request);
+    assert.deepEqual(c.state.approvals.map(a => a.request_id), after === "running" ? ["ask"] : [], after);
+    if (after === "running") {
+      c.live(5, { type: "task_status", task: { id: "task", status: "cancelled" } });
+      assert.deepEqual(c.state.approvals, []);
+    }
+  }
+});
+
+test("a missed end and resume cannot remove the new approval under the same task id", () => {
+  const c = connection();
+  const start = { type: "task_started", task: { id: "task", status: "running" } };
+  const end = { type: "task_status", task: { id: "task", status: "interrupted" } };
+  c.live(1, start);
+  c.live(2, end, { lost: true });
+  c.live(3, start, { lost: true });
+  c.live(4, { type: "tool_approval_request", request_id: "new", owner_task: "task" });
+  c.replay(2, 2, end);
+  c.replay(3, 3, start);
+  assert.deepEqual(c.state.approvals.map(a => a.request_id), ["new"]);
+  c.live(5, end);
+  assert.deepEqual(c.state.approvals, []);
+});
+
+test("a receipt identifies its own batch when both the next start and opening were missed", () => {
+  for (const next of ["same", "different"]) {
+    const c = connection();
+    const start = (id: string) => ({ type: "task_started", task: { id, status: "running" } });
+    const batch = (id: string) => ({ type: "tool_calls", owner_task: id, calls: [{ id: "c", name: "write_file" }] });
+    c.live(1, start("same"));
+    c.live(2, batch("same"));
+    c.live(3, { type: "task_status", task: { id: "same", status: "interrupted" } });
+    c.live(4, start(next), { lost: true });
+    c.live(5, batch(next), { lost: true });
+    c.live(5, { type: "tool_result", call_id: "c", opening_event_id: "E5", output: "second" }, { replayable: false });
+    c.replay(4, 4, start(next));
+    c.replay(5, 5, batch(next));
+    c.live(6, { type: "task_status", task: { id: next, status: "completed" } });
+    assert.deepEqual(c.state.tools.map(t => [t.status, t.output]), [["unconfirmed", undefined], ["completed", "second"]]);
+    assert.equal(responseControlsBusy(c.state), false);
+  }
+});
+
+test("a delayed receipt for an earlier invocation cannot finish a reused call id", () => {
+  const c = connection();
+  const start = { type: "task_started", task: { id: "same", status: "running" } };
+  const calls = { type: "tool_calls", owner_task: "same", calls: [{ id: "c", name: "read_file" }] };
+  const receipt = { type: "tool_result", call_id: "c", opening_event_id: "E2", output: "first" };
+  c.live(1, start);
+  c.live(2, calls);
+  c.live(3, { type: "task_status", task: { id: "same", status: "interrupted" } });
+  c.live(4, start);
+  c.live(5, calls);
+  c.live(5, receipt, { replayable: false });
+  c.live(5, receipt, { replayable: false });
+  assert.deepEqual(c.state.tools.map(t => [t.status, t.output]), [["completed", "first"], ["running", undefined]]);
+  assert.equal(responseControlsBusy(c.state), true);
+  c.live(5, { ...receipt, opening_event_id: "E5", output: "second" }, { replayable: false });
+  assert.deepEqual(c.state.tools.map(t => t.output), ["first", "second"]);
+});
+
+test("an unbound legacy receipt past the terminal cursor cannot confirm an earlier write", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "old", status: "running" } });
+  c.live(2, { type: "tool_calls", calls: [{ id: "same", name: "write_file" }] });
+  c.live(3, { type: "task_status", task: { id: "old", status: "completed" } });
+  c.live(4, { type: "task_started", task: { id: "new", status: "running" } }, { lost: true });
+  c.live(5, { type: "tool_calls", calls: [{ id: "same", name: "read_file" }] }, { lost: true });
+  c.live(5, { type: "tool_result", call_id: "same", name: "read_file", output: "read" }, { replayable: false });
+  assert.deepEqual(c.state.tools.map(t => [t.name, t.status, t.output]),
+    [["write_file", "unconfirmed", undefined], ["read_file", "completed", "read"]]);
+});
+
+test("an old terminal replay settles its missing receipt without replacing a newer task whose start was lost", () => {
+  const c = connection();
+  const firstEnd = { type: "task_status", task: { id: "first", status: "interrupted" } };
+  const latestEnd = { type: "task_status", task: { id: "second", status: "completed" } };
+  c.live(1, { type: "task_started", task: { id: "first", status: "running" } });
+  c.live(2, { type: "tool_calls", owner_task: "first", calls: [{ id: "call", name: "read_file" }] });
+  c.live(3, firstEnd, { lost: true });
+  c.live(4, { type: "task_started", task: { id: "second", status: "running" } }, { lost: true });
+  c.live(5, latestEnd);
+  c.replay(3, 3, firstEnd);
+  c.replay(4, 4, { type: "task_started", task: { id: "second", status: "running" } });
+  assert.deepEqual(c.state.info.task_status.task, latestEnd.task);
+  assert.equal(c.state.tools[0].status, "unconfirmed");
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("a recovered call from before a newer task's terminal cannot lock the composer again", () => {
+  const c = connection();
+  const calls = { type: "tool_calls", owner_task: "first", calls: [{ id: "old", name: "read_file" }] };
+  const end = { type: "task_status", task: { id: "first", status: "completed" } };
+  const next = { type: "task_started", task: { id: "next", status: "running" } };
+  c.live(1, { type: "task_started", task: { id: "first", status: "running" } });
+  c.live(2, calls, { lost: true });
+  c.live(3, end, { lost: true });
+  c.live(4, next, { lost: true });
+  c.live(5, { type: "task_status", task: { id: "next", status: "completed" } });
+  c.replay(2, 2, calls);
+  c.replay(3, 3, end);
+  c.replay(4, 4, next);
+  assert.equal(c.state.info.task_status.task.id, "next");
+  assert.equal(c.state.tools[0].status, "unconfirmed");
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("a later task's known terminal survives replay when neither start arrived live", () => {
+  const c = connection();
+  c.live(0, { type: "gui_ready" }, { replayable: false });
+  const end = { type: "task_status", task: { id: "second", status: "completed" } };
+  const missing = [
+    { type: "task_started", task: { id: "first", status: "running" } }, { type: "done" },
+    { type: "task_status", task: { id: "first", status: "interrupted" } },
+    { type: "task_started", task: { id: "second", status: "running" } }, { type: "done" },
+  ];
+  missing.forEach((event, i) => c.live(i + 1, event, { lost: true }));
+  c.live(6, end);
+  [...missing, end].forEach((event, i) => c.replay(i + 1, i + 2, event));
+  assert.deepEqual(c.state.info.task_status.task, end.task);
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("a recovered start identifies its visible legacy batch while a worker keeps its own receipt", () => {
+  const c = connection();
+  const end = { type: "task_status", task: { id: "first", status: "completed" } };
+  const start = { type: "task_started", task: { id: "next", status: "running" } };
+  const batch = { type: "tool_calls", calls: [{ id: "call", name: "read_file" }] };
+  c.live(1, { type: "task_started", task: { id: "first", status: "running" } });
+  c.live(2, end, { lost: true });
+  c.live(3, start, { lost: true });
+  c.live(4, batch);
+  c.live(4, { type: "delegate_status", process_id: "worker", status: "running" }, { replayable: false });
+  c.replay(2, 2, end);
+  c.replay(3, 3, start);
+  c.replay(4, 4, batch);
+  assert.equal(c.state.tools[0].status, "running");
+  c.live(5, { type: "task_status", task: { id: "next", status: "completed" } });
+  assert.equal(c.state.tools[0].status, "unconfirmed");
+  assert.equal(responseControlsBusy(c.state), true);
+  c.live(5, { type: "delegate_status", process_id: "worker", status: "completed" }, { replayable: false });
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("recovered batches keep the terminal cursor even when an older host omitted tool ownership", () => {
+  for (const legacy of [false, true]) {
+    const c = connection();
+    const batch = { type: "tool_calls", calls: [{ id: "same", name: "write_file" }],
+      ...(legacy ? {} : { owner_task: "old" }) };
+    c.live(1, { type: "task_started", task: { id: "old", status: "running" } });
+    c.live(2, batch, { lost: true });
+    c.live(3, { type: "done", request_id: "lost" }, { lost: true });
+    c.live(4, { type: "task_status", task: { id: "old", status: "completed" } });
+    c.replay(2, 2, batch);
+    c.replay(3, 3, { type: "done" });
+    c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: 1, next_cursor: 4, has_more: false }));
+    assert.equal(c.state.tools[0].status, "unconfirmed");
+    assert.equal(responseControlsBusy(c.state), false);
+    c.live(5, { type: "task_started", task: { id: "new", status: "running" } }, { lost: true });
+    c.live(6, { type: "tool_calls", calls: [{ id: "same", name: "read_file" }] }, { lost: true });
+    c.live(6, { type: "tool_result", call_id: "same", name: "read_file", output: "later" }, { replayable: false });
+    assert.deepEqual(c.state.tools.map(t => [t.name, t.status, t.output]),
+      [["write_file", "unconfirmed", undefined], ["read_file", "completed", "later"]]);
+  }
+});
+
+test("a newer terminal closes an earlier legacy opening even when recovery skips the missed start", () => {
+  const c = connection();
+  const end = { type: "task_status", task: { id: "first", status: "completed" } };
+  const start = { type: "task_started", task: { id: "next", status: "running" } };
+  const batch = { type: "tool_calls", calls: [{ id: "call", name: "write_file" }] };
+  const latest = { type: "task_status", task: { id: "next", status: "completed" } };
+  c.live(1, { type: "task_started", task: { id: "first", status: "running" } });
+  c.live(2, end, { lost: true });
+  c.live(3, start, { lost: true });
+  c.live(4, batch);
+  c.live(5, latest);
+  [end, start, batch, latest].forEach((event, index) => c.replay(index + 2, index + 2, event));
+  assert.deepEqual(c.state.info.task_status.task, latest.task);
+  assert.equal(c.state.tools[0].status, "unconfirmed");
+  assert.equal(responseControlsBusy(c.state), false);
+});
+
+test("a lost start and end cannot keep the previous attempt's tool running after a resume", () => {
+  const c = connection();
+  const start = { type: "task_started", task: { id: "same", status: "running" } };
+  c.live(0, { type: "gui_ready" }, { replayable: false });
+  c.live(1, start, { lost: true });
+  c.live(2, { type: "tool_calls", owner_task: "same", calls: [{ id: "c", name: "write_file" }] });
+  c.live(3, { type: "done", request_id: "first" });
+  c.live(4, { type: "task_status", task: { id: "same", status: "interrupted" } }, { lost: true });
+  c.live(5, start);
+  c.live(6, { type: "tool_calls", owner_task: "same", calls: [{ id: "c", name: "read_file" }] });
+  assert.deepEqual(c.state.tools.map(t => t.status), ["unconfirmed", "running"]);
+});
+
+test("an old host's receipt across a gap hiding a new invocation stays separate, even for the same name", () => {
+  for (const name of ["read_file", "write_file"]) {
+    const c = connection();
+    c.live(1, { type: "task_started", task: { id: "first", status: "running" } });
+    c.live(2, { type: "tool_calls", calls: [{ id: "id", name: "write_file", arguments: "earlier" }] });
+    c.live(2, { type: "tool_result", name: "write_file", call_id: "id", output: "first" }, { replayable: false, lost: true });
+    c.live(3, { type: "done", request_id: "old" });
+    const missing = [
+      { type: "task_status", task: { id: "first", status: "completed" } },
+      { type: "task_started", task: { id: "next", status: "running" } },
+      { type: "tool_calls", calls: [{ id: "id", name }] },
+    ];
+    const split = name === "write_file";
+    missing.forEach((event, i) => {
+      c.live(i + 4, event, { lost: true });
+      if (split) c.live(i + 4, { type: "model_info" }, { replayable: false });
+    });
+    c.live(6, { type: "tool_result", name, call_id: "id", output: "second" }, { replayable: false });
+    c.live(7, { type: "task_status", task: { id: "next", status: "completed" } });
+    missing.forEach((event, i) => c.replay(i + 4, (split ? i * 2 : i) + 5, event));
+    assert.deepEqual(c.state.tools.map(t => [t.name, t.arguments, t.status, t.output]),
+      [["write_file", "earlier", "unconfirmed", undefined], [name, undefined, "completed", "second"]]);
+    assert.equal(responseControlsBusy(c.state), false);
+  }
+});
+
+test("peer display metadata separates an arbitrary session name from its exact body without changing the transcript", () => {
+  const peer = "设计（复核）：A 🚀";
+  const text = "### 结论\n\n继续。";
+  const original = projectEvent(initialSession("a"), { type: "gui_notice", message: `来自 ${peer}（交回结果）：${text}` });
+  const next = projectEvent(original, { type: "peer_message", direction: "in", peer, task_id: "mac:t-3", state: "completed",
+    text, truncated: true });
+  const [notice, receipt] = next.messages;
+  assert.equal(receipt.content, notice.content);
+  assert.equal(notice.peer, undefined);
+  assert.equal(receipt.peer?.who, "来自 " + peer);
+  assert.equal(receipt.peer?.status, "交回结果");
+  assert.equal(receipt.peer?.truncated, true);
+  assert.equal(receipt.content.slice(receipt.peer?.bodyStart), text);
+  assert.equal(original.messages.length, 1);
+});
+
+test("only an incoming report can carry a direct link to its own delivery", () => {
+  const update = { type: "peer_message", peer: "cc", task_id: "mac:t-1", state: "completed", text: "Done." };
+  const receipt = (extra: object) => projectEvent(initialSession("p"), { ...update, direction: "in", ...extra }).messages[0].peer?.delivery;
+  const ref = { delivery_id: "mac:m-d1" };
+  assert.deepEqual(receipt(ref), { task_id: "mac:t-1", delivery_id: "mac:m-d1" });
+  assert.equal(receipt({}), undefined);
+  assert.equal(receipt({ ...ref, direction: "out" }), undefined);
+  assert.equal(receipt({ ...ref, state: "working" }), undefined);
+});
+
+test("an attachment warning is visible and leaves the current task running", () => {
+  const active = projectEvent(initialSession("a"), { type: "task_started", task: { id: "t", status: "running" } });
+  const message = "图片已超限，已保留文字。";
+  const warned = projectEvent(active, { type: "attachment_notice", message });
+  assert.equal(warned.busy, true);
+  assert.equal(warned.messages.at(-1)?.content, message);
+  assert.equal(warned.messages.at(-1)?.role, "system");
 });

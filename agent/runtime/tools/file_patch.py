@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import stat
 import tempfile
 import uuid
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from typing import Callable
 
@@ -148,64 +150,75 @@ def patch_summary(operations: list[PatchOperation]) -> dict:
     }
 
 
-def _decode_utf8(path: Path) -> tuple[str, bool, str, str]:
+def _decode_utf8(path: Path) -> tuple[str, bool, str]:
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     has_bom = raw.startswith(b"\xef\xbb\xbf")
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise PatchError(f"file is not valid UTF-8: {path}: {exc}") from exc
-    newline = "\r\n" if "\r\n" in text else "\n"
-    return text.replace("\r\n", "\n"), has_bom, newline, digest
+        raise PatchError(f"file is not valid UTF-8: {path}") from exc
+    return text, has_bom, digest
 
 
-def _whitespace_normalize(text: str) -> str:
-    """Strip trailing whitespace from each line for fuzzy matching."""
-    return "\n".join(line.rstrip() for line in text.split("\n"))
+def _match_lines(path: Path, number: int, lines: list[tuple[str, str]], old: list[str]) -> int:
+    if not old:
+        raise PatchFormatError(f"hunk {number} has no context or removed text: {path}")
+    # Pad both ends so the first and last line have the same boundaries as interior lines.
+    # Searching again from the next character also finds overlapping copies of the block.
+    for tolerant in (False, True):
+        haystack = "\n" + "\n".join(body.rstrip() if tolerant else body for body, _ in lines) + "\n"
+        needle = "\n" + "\n".join(body.rstrip() if tolerant else body for body in old) + "\n"
+        start = haystack.find(needle)
+        if not lines or start < 0:
+            continue
+        if haystack.find(needle, start + 1) >= 0:
+            mode = " (whitespace-tolerant)" if tolerant else ""
+            raise PatchError(f"hunk {number} matched 2 places or more{mode} in {path}; add more context")
+        return haystack.count("\n", 0, start)
+    raise PatchError(f"hunk {number} did not match {path}; read the file and regenerate the patch")
 
 
 def _apply_hunks(path: Path, content: str, hunks: tuple[PatchHunk, ...]) -> str:
-    def _find_and_replace(updated: str, old_block: str, new_block: str, number: int) -> str:
-        count = updated.count(old_block)
-        if count == 1:
-            return updated.replace(old_block, new_block, 1)
-        if count > 1:
-            raise PatchError(f"hunk {number} matched {count} places in {path}; add more context")
-        # ── whitespace-tolerant fallback ──
-        norm_block = _whitespace_normalize(old_block)
-        norm_updated = _whitespace_normalize(updated)
-        # Build a mapping from normalized position back to original slices.
-        # Split both into lines, find where norm_block starts in norm_updated.
-        updated_lines = updated.split("\n")
-        norm_updated_lines = norm_updated.split("\n")
-        norm_block_lines = norm_block.split("\n")
-        match_count = 0
-        match_start = -1
-        for i in range(len(norm_updated_lines) - len(norm_block_lines) + 1):
-            if norm_updated_lines[i:i + len(norm_block_lines)] == norm_block_lines:
-                match_count += 1
-                match_start = i
-        if match_count == 0:
-            raise PatchError(f"hunk {number} did not match {path}; read the file and regenerate the patch")
-        if match_count > 1:
-            raise PatchError(f"hunk {number} matched {match_count} places (whitespace-tolerant) in {path}; add more context")
-        # Reconstruct: original lines before match + new_block + original lines after matched region
-        match_end = match_start + len(norm_block_lines)
-        # Keep every other line as it is, including empty ones: dropping an
-        # empty "before" or "after" loses a leading blank line or the final newline.
-        return "\n".join([*updated_lines[:match_start], new_block, *updated_lines[match_end:]])
+    # Only LF and CRLF delimit patch lines. A U+2028 or form feed is ordinary content.
+    lines: list[tuple[str, str]] = []
+    for row in io.StringIO(content):
+        ending = "\r\n" if row.endswith("\r\n") else "\n" if row.endswith("\n") else ""
+        lines.append((row.removesuffix(ending), ending))
 
-    updated = content
     for number, hunk in enumerate(hunks, start=1):
-        old_lines = [line[1:] for line in hunk.lines if not line.startswith("+")]
-        new_lines = [line[1:] for line in hunk.lines if not line.startswith("-")]
-        old_block = "\n".join(old_lines)
-        new_block = "\n".join(new_lines)
-        if not old_block:
-            raise PatchFormatError(f"hunk {number} has no context or removed text: {path}")
-        updated = _find_and_replace(updated, old_block, new_block, number)
-    return updated
+        old = [row[1:] for row in hunk.lines if not row.startswith("+")]
+        start = cursor = _match_lines(path, number, lines, old)
+        end = start + len(old)
+        replacement: list[tuple[str, str]] = []
+        for context, group in groupby(hunk.lines, key=lambda row: row.startswith(" ")):
+            if context:
+                for row in group:
+                    replacement.append((row[1:], lines[cursor][1]))
+                    cursor += 1
+                continue
+
+            # Replacements inherit the removed lines' separators. An insertion takes
+            # the adjacent style. Context after an insertion retains its own ending.
+            changed = list(group)
+            added = [row[1:] for row in changed if row.startswith("+")]
+            removed = len(changed) - len(added)
+            endings = [ending for _, ending in lines[cursor:cursor + removed]]
+            nearby = lines[cursor - 1][1] if cursor else lines[0][1]
+            if not nearby and cursor > 1:
+                nearby = lines[cursor - 2][1]
+            default = next((e for e in reversed(endings) if e), nearby or "\n")
+            if added and replacement and not replacement[-1][1]:
+                # Appending after an unterminated context line moves EOF to the last addition.
+                replacement[-1] = (replacement[-1][0], default)
+            for i, body in enumerate(added):
+                ending = endings[i] if i < len(endings) else default
+                replacement.append((body, ending or default))
+            cursor += removed
+            if added and cursor == len(lines) and not lines[-1][1]:
+                replacement[-1] = (replacement[-1][0], "")
+        lines[start:end] = replacement
+    return "".join(body + ending for body, ending in lines)
 
 
 def plan_patch(operations: list[PatchOperation], resolve: Callable[[str], Path]) -> list[dict]:
@@ -226,7 +239,7 @@ def plan_patch(operations: list[PatchOperation], resolve: Callable[[str], Path])
             continue
         if not target.exists() or not target.is_file():
             raise PatchError(f"patch target is not a file: {target}")
-        content, has_bom, newline, before_sha256 = _decode_utf8(target)
+        content, has_bom, before_sha256 = _decode_utf8(target)
         before_mode = stat.S_IMODE(target.stat().st_mode)
         if operation.kind == "delete":
             planned.append({
@@ -238,8 +251,6 @@ def plan_patch(operations: list[PatchOperation], resolve: Callable[[str], Path])
             })
             continue
         updated = _apply_hunks(target, content, operation.hunks)
-        if newline == "\r\n":
-            updated = updated.replace("\n", "\r\n")
         payload = updated.encode("utf-8")
         if has_bom:
             payload = b"\xef\xbb\xbf" + payload

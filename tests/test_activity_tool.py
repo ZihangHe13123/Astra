@@ -692,3 +692,141 @@ def test_app_filter_ignores_case_and_summaries_leave_room_for_matching_events(tm
 
     _, unfiltered = call(query="archive", limit=2)
     assert [row["evidence_type"] for row in unfiltered["results"]] == ["summary", "summary"]
+
+
+@pytest.mark.parametrize("next_action", ["compress", "change_model", "idle", "cancel"])
+def test_activity_is_not_replayed_for_a_summary(tmp_path, monkeypatch, next_action):
+    from agent.cli import connections
+    from agent.cli.models import ModelProfile
+    from agent.runtime import idle_compaction
+    from agent.runtime.llm import LLMClient, LLMConfig
+
+    marker = "one_request_private_activity"
+    sent = []
+    second_request = asyncio.Event()
+
+    class Store:
+        def browse(self, limit):
+            return [{"source": "computer_history", "untrusted_observation": True, "snippet": marker}]
+
+    class Transport:
+        def __init__(self, config):
+            self.config = config
+
+        async def chat_stream(self, messages, tools, *args, **kwargs):
+            sent.append((self.config.model, "turn", marker in json.dumps(messages)))
+            if len(sent) == 1:
+                yield {"type": "tool_calls", "calls": [{"id": "a", "name": "activity_search", "arguments": "{}"}],
+                       "content": "", "usage": None}
+                return
+            second_request.set()
+            if next_action == "cancel":
+                await asyncio.Future()
+            yield {"type": "done", "content": "Checked", "usage": None}
+
+        async def chat_limited(self, messages, tools, **kwargs):
+            sent.append((self.config.model, "summary", marker in json.dumps(messages)))
+            return {"content": "## Active Task\nCheck the notes.\n\n## Completed Actions\n- Examined the data."}
+
+    async def scenario():
+        monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+        registry = ToolRegistry(artifact_dir=tmp_path / "tools")
+        register_activity_tools(registry, store_factory=Store, sync_runner=successful_sync)
+        config = LLMConfig(model="fixture-a", provider="anthropic-api", base_url="http://127.0.0.1:1/v1",
+                           api_key="local", context_limit=400000, max_tokens=4096)
+        agent = ReActAgent("agent", LLMClient(config, provider_factory=Transport), registry)
+        ctx = agent.context
+        ctx.set_session(str(tmp_path / "session.json"))
+        ctx.max_prompt_tokens = 200000
+        for index in range(8):
+            ctx.add_user(f"Old request {index}")
+            ctx.add_assistant("old answer " * (2300 if next_action == "idle" else 2))
+        task = asyncio.create_task(agent.reply(Msg(content=[ContentBlock.text("Check recent activity")])))
+        if next_action == "cancel":
+            await asyncio.wait_for(second_request.wait(), timeout=5)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        else:
+            await task
+        assert sent == [("fixture-a", "turn", False), ("fixture-a", "turn", True)]
+        ctx.save()
+        assert marker not in json.dumps(ctx.messages)
+        if next_action == "idle":
+            idle = idle_compaction.IdleCompactor(lambda: [(ctx, {})])
+            monkeypatch.setattr(idle_compaction, "clock", lambda: time.time() + 55 * 60)
+            idle.tick(busy=False)
+            if idle._task:
+                await idle._task
+            await idle.close()
+            assert len(sent) == 2
+        else:
+            if next_action == "change_model":
+                profile = ModelProfile("http://127.0.0.1:2/v1", 128000, provider="openai-compatible", api_key_env="")
+                connections.switch_to_profile(agent, "fixture-b", profile, valid_models={"fixture-b"})
+            await ctx.compress_if_needed(force=True)
+            expected = "fixture-b" if next_action == "change_model" else "fixture-a"
+            assert sent[2:] == [(expected, "summary", False)]
+        assert ctx.summary_replay() is None
+        assert all(marker not in p.read_text(encoding="utf-8") for p in tmp_path.glob("session.*") if p.is_file())
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reuse", [True, False])
+def test_activity_replaces_only_its_own_result_when_a_provider_reuses_a_call_id(tmp_path, reuse):
+    from agent.runtime.tools.files import register_file_tools
+
+    (tmp_path / "note.txt").write_text("file-marker")
+    sent = []
+
+    class Store:
+        def browse(self, limit):
+            return [{"source": "computer_history", "untrusted_observation": True, "snippet": "activity-marker"}]
+
+    class Model:
+        class config:
+            model = "test-model"
+            capabilities = frozenset({"tools"})
+
+        async def chat_stream(self, messages, tools):
+            sent.append(messages)
+            if len(sent) in (1, 3):
+                call = ({"id": "same", "name": "read_file", "arguments": '{"path":"note.txt"}'} if len(sent) == 1
+                        else {"id": "same" if reuse else "other", "name": "activity_search", "arguments": "{}"})
+                yield {"type": "tool_calls", "calls": [call], "content": "", "usage": None}
+                return
+            yield {"type": "done", "content": "Noted", "usage": None}
+
+    registry = ToolRegistry(artifact_dir=tmp_path / "tools")
+    register_file_tools(registry, workdir=str(tmp_path))
+    register_activity_tools(registry, store_factory=Store, sync_runner=successful_sync)
+    agent = ReActAgent("agent", Model(), registry)
+    agent.context.set_session(str(tmp_path / "session.json"))
+    for text in ("Read note", "Check recent activity", "Thanks"):
+        asyncio.run(agent.reply(Msg(content=[ContentBlock.text(text)])))
+    assert len(sent) == 5
+    for messages in sent[1:]:
+        positions = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+        for i in positions:
+            assert messages[i - 1]["tool_calls"][0]["id"] == messages[i]["tool_call_id"]
+        assert "file-marker" in messages[positions[0]]["content"]
+        assert "activity-marker" not in messages[positions[0]]["content"]
+    assert "activity-marker" in [m for m in sent[3] if m["role"] == "tool"][-1]["content"]
+    assert "activity-marker" not in str(sent[4])
+    assert "activity-marker" not in str(agent.context.messages)
+    assert agent.context.summary_replay() is not None
+
+
+@pytest.mark.parametrize("query", ["QQ", "ai", "VS Code", "编辑", "editor", "%", "_", "编辑 %"])
+def test_activity_search_matches_short_terms_literally_in_events_and_summaries(tmp_path, query):
+    start, end = "2026-08-26T06:00:00Z", "2026-08-26T06:10:00Z"
+    text = "QQ AI VS Code 编辑 editor 80% _"
+    call = _real_activity_tool(tmp_path, [
+        _event(1, start, "App", text),
+        _event(2, end, "Other", "Code 80"),
+    ], [_summary("yes", start, end, text), _summary("no", start, end, "Code 80")])
+
+    result, reply = call(query=query)
+    assert not result["error"]
+    summary, event = reply["results"]
+    assert summary["summary_id"] == "yes" and event["event_id"] == 1

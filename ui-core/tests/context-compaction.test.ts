@@ -45,7 +45,6 @@ test("a history compression says what its summary was written from", () => {
   };
   const said = (summary: unknown) => compactionNotice({ ...event, summary } as ContextCompactionEvent)!.split("→ 20。")[1];
   assert.equal(said({ source: "conversation", prompt_tokens: 334772, cached_tokens: 315836 }), "摘要读的是完整对话，94% 来自缓存。");
-  assert.equal(said({ source: "conversation", turn_excerpt: true }), "摘要读的是完整对话（本轮开头只读了摘录）。");
   assert.equal(said({ source: "excerpt", reason: "window" }), "摘要只读了对话摘录（整段对话超出模型窗口）。");
   assert.equal(said({ source: "none" }), "摘要没有写成，较早的消息已直接移除。");
   // Unknown values are left out, never printed; an older backend says nothing.

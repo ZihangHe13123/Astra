@@ -50,7 +50,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/bar", description: "open an isolated private night shift", takesArgs: true, group: "CHAT" },
   { command: "/minimal", description: "open an isolated zero-injection coding session", takesArgs: true, group: "CHAT" },
   { command: "/sip", description: "take one manual sip from the current bar drink", group: "CHAT" },
-  { command: "/reset", description: "clear current conversation", group: "CHAT" },
+  { command: "/reset", description: "start a new Work conversation (Minimal clears its history)", group: "CHAT" },
   { command: "/compress", description: "compress context via LLM summary", group: "CHAT" },
   { command: "/undo", description: "undo the last exchange or the last N exchanges", takesArgs: true, group: "CHAT" },
   { command: "/retry", description: "remove the last reply and resend the last request", group: "CHAT" },

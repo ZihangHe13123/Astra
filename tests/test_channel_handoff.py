@@ -15,6 +15,7 @@ from weixin_fixture import OWNER, FakeIlink
 from agent.channels.base import ChannelMessage
 from agent.channels.router import active_channel, active_channel_message
 from agent.runtime.peer_link import PeerLink
+from agent.runtime.runtime_context_projection import RECENT_CHAT_MARKER
 from agent.runtime.tools.peers import register_peer_tools
 from agent.runtime.tools.work_items import register_work_items_tool
 from agent.runtime.work_items import WorkItems
@@ -156,7 +157,14 @@ def test_real_owner_wechat_cannot_read_items_or_send_as_the_personal_thread(tmp_
     worker.join("session_worker", "worker")
     results = []
 
-    def respond(user, last, messages):
+    def latest_input(messages):
+        # The owner's last input may be followed by a cross-channel
+        # background excerpt, also carried in the provider's user role.
+        return next(str(m["content"]) for m in reversed(messages)
+                    if m["role"] == "user" and not str(m["content"]).startswith(RECENT_CHAT_MARKER))
+
+    def respond(_user, last, messages):
+        user = latest_input(messages)
         if last["role"] == "tool":
             if "CHAT-" in user:
                 results.append(last["content"])
@@ -185,8 +193,12 @@ def test_real_owner_wechat_cannot_read_items_or_send_as_the_personal_thread(tmp_
             while len(ilink.replies_to(OWNER)) <= index and time.monotonic() < until:
                 time.sleep(0.05)
             assert ilink.replies_to(OWNER)[index] == "finished"
-        requests = [r for r in script.requests if "CHAT-" in str(r["messages"][-1]["content"])]
+        requests = [r for r in script.requests if r["messages"][-1]["role"] == "user"
+                    and "CHAT-" in latest_input(r["messages"])]
         assert len(requests) == len(results) == 2
+        assert "CHAT-LIST" in latest_input(requests[0]["messages"])
+        assert "CHAT-ASK" in latest_input(requests[1]["messages"])
+        assert all("PERSONAL-ONLY" not in str(r["messages"]) for r in requests)
         assert not worker.has_mail() and not worker.tasks()
         assert "PERSONAL-ONLY" not in str(results)
         for request, refusal in zip(requests, results):

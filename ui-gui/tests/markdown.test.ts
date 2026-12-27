@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Code } from "mdast";
 import { Markdown } from "../src/renderer/markdown.js";
+import { resolveAgainst } from "../src/renderer/doc-preview.js";
 import { suggestionMarkdown } from "../src/renderer/suggestion-markdown.js";
 import { MAX_HIGHLIGHT_CHARS, remarkCodeMetadata } from "../src/renderer/code-markdown.js";
 
@@ -21,6 +22,31 @@ test("shared rich Markdown retains GFM, escaped HTML, and existing link restrict
   assert.match(html, /<h1>标题<\/h1>/); assert.match(html, /<strong>粗体<\/strong>/);
   assert.match(html, /<del>旧文<\/del>/); assert.match(html, /<table>/); assert.match(html, /type="checkbox"/);
   assert.doesNotMatch(html, /<script|href="javascript:/i);
+});
+
+test("Chinese punctuation can meet emphasis delimiters in running text", () => {
+  for (const phrase of ["说明……", "补充——", "请看〈安排〉", "参考〔附表〕"]) {
+    assert.equal(render(`**${phrase}**接着写`), `<p><strong>${phrase}</strong>接着写</p>`);
+    assert.equal(render("`**" + phrase + "**接着写`"), `<p><code>**${phrase}**接着写</code></p>`);
+  }
+  assert.equal(render("**注意：**这一步"), "<p><strong>注意：</strong>这一步</p>");
+  assert.equal(render("请看**“高优先级”**的任务"), "<p>请看<strong>“高优先级”</strong>的任务</p>");
+  assert.equal(render("**注意：**这一步。**“高优先级”**的。"),
+    "<p><strong>注意：</strong>这一步。<strong>“高优先级”</strong>的。</p>");
+  assert.equal(render("`**注意：**这一步` 和 **正常** *text*"),
+    "<p><code>**注意：**这一步</code> 和 <strong>正常</strong> <em>text</em></p>");
+  assert.equal(render("\\*\\*注意：\\*\\*这一步"), "<p>**注意：**这一步</p>");
+  assert.match(render("```text\n**注意：**这一步\n```"), />\*\*注意：\*\*这一步\n<\/code>/);
+  assert.match(render("[**注意：**这一步](周报.md)"), /<strong>注意：<\/strong>这一步<\/a>/);
+});
+
+test("chat links resolve the actual encoded destinations emitted by Markdown", () => {
+  const encoded = render("[编号](周报%231%26附件.md)").match(/<a href="([^"]+)"/)?.[1];
+  assert.equal(resolveAgainst(undefined, encoded ?? ""), "周报#1&附件.md");
+  const html = render("[周报](周报.md) [空格](<一 周.md>) [绝对](/tmp/周%20报.md) [盘符](C:\\报告\\周报.md)");
+  assert.deepEqual([...html.matchAll(/<a href="([^"]*)"/g)].map(m => resolveAgainst(undefined, m[1])),
+    ["周报.md", "一 周.md", "/tmp/周 报.md", "C:\\报告\\周报.md"]);
+  assert.doesNotMatch(render("[不可用](file:///tmp/周报.md) [不可用](data:text/plain,abc)"), /href="(?:file|data):/);
 });
 
 test("suggestion outlines keep sections, items and indented details apart from ordinary Markdown", () => {

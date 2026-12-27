@@ -29,5 +29,7 @@ export function phoneView<T>(value: T): T {
   if (typeof value === "string") return withoutLocalPaths(value) as T;
   if (Array.isArray(value)) return value.map(phoneView) as T;
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "workspace").map(([key, item]) => [key, phoneView(item)])) as T;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== "workspace").map(([key, item]) => [
+    key, key === "denials" && Array.isArray(item) ? item.map(() => "这次请求未获允许") : phoneView(item),
+  ])) as T;
 }

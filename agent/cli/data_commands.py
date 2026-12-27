@@ -9,7 +9,7 @@ never exported, nor is any .env file or file named like a key inside the exporte
 
 ``wipe`` deletes the same data and every copy made from it (search and vector indexes, task, event and
 approval records, the desktop's history cache and pasted images, photos and files sent from a phone, the edit
-snapshots and caches in the personal folder, speech made for a phone and the phone's audit log). It runs only
+snapshots and caches in the personal folder, generated handoff documents in recorded projects, speech made for a phone and the phone's audit log). It runs only
 while no other Astra and no outside agent runs, and only when the person types 清除. The files the personal thread wrote, its work
 like any project's, go only with --personal-files, and browser profiles (logins inside Astra's own browser)
 only with --browser-data. Settings, models, credentials and logins (paired phones among them), the mail cache
@@ -31,12 +31,13 @@ import time
 import zipfile
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.launcher.common import LauncherError
 from agent.runtime.approval_inbox import approval_db_path, approval_owner_dir
+from agent.runtime.handoff_records import HandoffDocument, recorded_handoffs
 from agent.runtime.paths import DESKTOP_WORKSPACES_MARKER, desktop_personal_workspace
 
 CONFIRMATION = "清除"
@@ -71,10 +72,17 @@ class Item:
     spare_keys: bool = False
     # Folders directly inside ``path`` that are items of their own: export and sizes leave them to those.
     apart: tuple[str, ...] = ()
+    # A project folder is never selected recursively. Only verified handoff documents are in scope.
+    handoffs: tuple[HandoffDocument, ...] | None = None
+    refusal: str = ""
 
     @property
     def sqlite(self) -> bool:
-        return self.path.suffix in _SQLITE_SUFFIXES
+        # An explicitly configured database may have any filename.
+        return self.key.partition(":")[0] in {
+            "memory", "recall", "peers", "learning", "feedback", "tasks", "events",
+            "approvals", "browser-sessions", "vectors",
+        }
 
 
 def _env_path(name: str, default: Path) -> Path:
@@ -137,16 +145,67 @@ def items() -> list[Item]:
     return result
 
 
+def _git_files(root: Path, spec: str, *, literal: bool) -> Iterator[Path]:
+    mode = "--literal-pathspecs" if literal else "--no-literal-pathspecs"
+    try:
+        listed = subprocess.run(["git", "-C", str(root), mode, "-c", "core.fsmonitor=false",
+                                 "-c", f"core.hooksPath={os.devnull}", "ls-files", "-z", "--", spec],
+                                capture_output=True, check=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise OSError("git could not say which files belong to the checkout; nothing here was deleted") from exc
+    return (Path(os.fsdecode(name)) for name in listed.split(b"\0") if name)
+
+
 def _tracked(root: Path, path: Path) -> set[Path]:
     """Files under ``path`` that git tracks in a source checkout; they are never deleted."""
     if not (root / ".git").exists() or not path.resolve().is_relative_to(root.resolve()):
         return set()
+    return {(root / name).resolve() for name in _git_files(root, str(path.resolve()), literal=True)}
+
+
+def _handoff_identity(path: Path) -> tuple[int, int]:
+    info = path.lstat()
+    if not info.st_ino:
+        raise OSError(f"无法核对交接记录的文件身份 {path}")
+    return info.st_dev, info.st_ino
+
+
+def _managed_entry(parent: Path, name: str, expected: str) -> bool:
+    """Keep separately managed folders out of the enclosing inventory."""
+    if name == expected:
+        return True
+    if name.casefold() != expected.casefold():
+        return False
     try:
-        listed = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", str(path.resolve())],
-                                capture_output=True, check=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise OSError("git could not say which files belong to the checkout; nothing here was deleted") from exc
-    return {(root / name).resolve() for name in listed.decode().split("\0") if name}
+        return _handoff_identity(parent / name) == _handoff_identity(parent / expected)
+    except FileNotFoundError:
+        return False  # Distinct spelling on a case-sensitive filesystem.
+    except OSError:
+        return True  # Never collect an uncertain directory through its parent.
+
+
+def _tracked_handoffs(root: Path, folder: Path) -> set[tuple[int, int]]:
+    # Git matches the index spelling even when the volume accepts several
+    # spellings. Use a fixed pathspec, then compare physical directory entries
+    # one step at a time, without descending into another checkout or a link.
+    tracked = set()
+    parts = folder.relative_to(root).parts
+    # A user can also version .astra or handoffs as its own repository.
+    pattern = ("*", "handoffs/*", "**/.astra/handoffs/*")[min(len(parts), 2)]
+    for entry in _git_files(root, ":(top,glob,icase)" + pattern, literal=False):
+        if len(entry.parent.parts) != len(parts):
+            continue
+        current = root
+        try:
+            for requested, indexed in zip(parts, entry.parent.parts):
+                if requested != indexed and _handoff_identity(current / requested) != _handoff_identity(current / indexed):
+                    break
+                current /= requested
+            else:
+                tracked.add(_handoff_identity(folder / entry.name))
+        except FileNotFoundError:
+            continue  # The indexed entry is absent on this volume.
+    return tracked
 
 
 def _is_link(path: Path) -> bool:
@@ -173,6 +232,21 @@ def _system_link(path: Path) -> bool:
         return False
 
 
+def _sidecars(path: Path) -> tuple[Path, ...]:
+    """Never infer ownership of an orphan or follow a link next to a database."""
+    found = []
+    for suffix in _SQLITE_SIDES:
+        side = Path(f"{path}{suffix}")
+        try:
+            info = side.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or _is_link(side) or not path.is_file():
+            raise OSError(f"无法核对数据库附属文件 {side}，已保留")
+        found.append(side)
+    return tuple(found)
+
+
 def _reach(item: Item, state: Path) -> None:
     """Refuses an item reached through a link: what lies behind it may be anywhere.
 
@@ -190,8 +264,14 @@ def _reach(item: Item, state: Path) -> None:
         current = current / step
         if _is_link(current) and (inside or not _system_link(current)):
             raise OSError(f"{current} is a link; nothing is read or deleted through it")
+    # Configured database paths designate individual files, even when
+    # somebody accidentally set the variable to a containing directory.
+    if (item.sqlite or item.key in {"core-user", "core-memory", "phone-audit", "channel-chats"}) and path.is_dir():
+        raise OSError(f"{path} is a directory, expected a single file")
     if inside and not Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(home))):
         raise OSError(f"{item.path} leads outside {home}; nothing is read or deleted there")
+    if item.sqlite:
+        _sidecars(path)
 
 
 def _guard(path: Path, root: Path) -> None:
@@ -230,7 +310,8 @@ def _files(path: Path, apart: tuple[str, ...] = (), links: list[Path] | None = N
     owners = approval_owner_dir(approval_db_path()).absolute()
     for current, folders, names in _walk(path, links):
         top = current == path
-        folders[:] = [name for name in folders if name not in _SKIP_NAMES and not (top and name in apart)
+        folders[:] = [name for name in folders if name not in _SKIP_NAMES
+                      and not (top and any(_managed_entry(current, name, entry) for entry in apart))
                       and current.absolute() / name != owners]
         for name in names:
             if name in _SKIP_NAMES or name.endswith(".lock") or name.endswith(_SQLITE_SIDES):
@@ -260,7 +341,8 @@ def _personal_items(state: Path) -> list[Item]:
             Item(f"personal{suffix}", PERSONAL_LABEL + label_suffix, path, True,
                  apart=("uploads", ".astra"), personal=True, spare_keys=True),
             Item(f"phone-uploads{suffix}", "手机发来的照片和文件" + label_suffix, path / "uploads", False),
-            Item(f"personal-copies{suffix}", "个人对话改文件前留的副本" + label_suffix, path / ".astra", False),
+            Item(f"personal-copies{suffix}", "个人对话改文件前留的副本" + label_suffix,
+                 path / ".astra", False, apart=("handoffs",)),
         ]
 
     legacy = state / "personal"
@@ -320,18 +402,21 @@ def _private_personal_entries(folder: str | os.PathLike[str], names: list[str], 
     return skipped
 
 
-def _size(path: Path, apart: tuple[str, ...] = ()) -> int:
+def _size(item: Item) -> int:
     total = 0
-    for entry in _files(path, apart):
+    for entry in _files(item.path, item.apart):
         try:
-            total += entry.stat().st_size + sum(Path(f"{entry}{side}").stat().st_size
-                                                for side in _SQLITE_SIDES if Path(f"{entry}{side}").exists())
+            total += entry.stat().st_size
+            if item.sqlite or entry.suffix in _SQLITE_SUFFIXES:
+                total += sum(side.stat().st_size for side in _sidecars(entry))
         except OSError:
             pass
     return total
 
 
 def _refusal(item: Item, state: Path) -> str:
+    if item.refusal:
+        return item.refusal
     try:
         _reach(item, state)
     except OSError as exc:
@@ -339,16 +424,162 @@ def _refusal(item: Item, state: Path) -> str:
     return ""
 
 
+def _with_project_handoffs(selected: list[Item]) -> list[Item]:
+    """Take the inventory before the session headers and recall database disappear."""
+    from agent.runtime.conversation_folder import listing_folder_at
+    from agent.runtime.paths import state_dir
+    from agent.runtime.session_handoff import handoff_documents
+
+    state = state_dir()
+    roots: dict[str, set[str]] = {}
+    result = list(selected)
+
+    def remember(value: object, session: object = None) -> None:
+        if isinstance(value, str) and value and "\0" not in value and Path(value).is_absolute():
+            names = roots.setdefault(os.path.abspath(value), set())
+            if isinstance(session, str) and session:
+                names.add(session)
+
+    def refused(path: Path, reason: str) -> None:
+        result.append(Item(f"handoffs:{len(result)}", "项目中的会话交接记录", path, False,
+                           refusal=reason, handoffs=()))
+
+    try:
+        records = recorded_handoffs()
+    except OSError as exc:
+        refused(state, str(exc))
+        return result
+    for folder in records:
+        remember(str(Path(folder).parent.parent))
+
+    # The launcher sets the current project, including for a conversation
+    # without an archive. Do not infer a workspace from this process's cwd.
+    if configured := os.getenv("SANDBOX_WORKDIR", "").strip():
+        remember(os.path.abspath(os.path.expanduser(configured)))
+    for source in selected:
+        if source.key.startswith("personal-copies"):
+            remember(str(source.path.parent))
+        if source.key not in {"sessions", "recall"} or _refusal(source, state):
+            continue
+        try:
+            if source.key == "sessions":
+                if source.path.is_dir():
+                    for folder, _, names in _walk(source.path, strict=True):
+                        for name in names:
+                            if name.endswith(".header.json"):
+                                session = name.removesuffix(".header.json")
+                            elif (name.endswith(".json") and not name.endswith(".snapshot.json")
+                                  and folder.relative_to(source.path).parts in ((), ("bar",), ("minimal",))):
+                                # Before the journal/header split, the conversation
+                                # JSON itself held workspace and guidance_snapshot.
+                                session = name.removesuffix(".json")
+                            else:
+                                continue
+                            recorded, _ = listing_folder_at(folder / name, session, recall_folders=lambda: {})
+                            remember(recorded, session)
+            elif source.path.is_file():
+                uri = source.path.absolute().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    columns = {col[1] for col in db.execute("PRAGMA table_info(sessions)")}
+                    if "workspace_root" in columns:
+                        key = "source_session_key" if "source_session_key" in columns else "NULL"
+                        for root, session in db.execute(f"SELECT DISTINCT workspace_root, {key} FROM sessions"):
+                            remember(root, session)
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            refused(source.path, f"无法核对 {source.path} 里的项目目录（{type(exc).__name__}）")
+
+    groups: dict[tuple[int, int] | str, tuple[Path, set[str], dict[Path, HandoffDocument]]] = {}
+    for raw in sorted(roots):
+        root = Path(raw)
+        folder = root / ".astra" / "handoffs"
+        item = Item(f"handoffs:{len(result)}", "项目中的会话交接记录", folder, False)
+        try:
+            if os.name == "nt" and root.drive.startswith("\\\\"):
+                raise OSError(f"未检查网络目录 {root}")
+            _reach(item, state)
+            if _is_link(folder.parent) or _is_link(folder):
+                raise OSError(f"{folder} is reached through a link")
+            try:
+                identity = _handoff_identity(folder)
+            except FileNotFoundError:
+                identity = raw  # Retire missing files' receipts under their own spelling.
+            representative, sessions, owned = groups.setdefault(identity, (folder, set(), {}))
+            sessions.update(roots[raw])
+            for doc in records.get(str(folder), {}).values():
+                key = representative / doc.path.name
+                previous = owned.get(key)
+                owned[key] = replace(previous, aliases=(*previous.aliases, doc)) if previous else doc
+        except OSError as exc:
+            refused(folder, str(exc))
+
+    for folder, sessions, owned in groups.values():
+        try:
+            documents = handoff_documents(folder, sessions, owned)
+            if documents:
+                result.append(Item(f"handoffs:{len(result)}", "项目中的会话交接记录", folder, False, handoffs=documents))
+        except OSError as exc:
+            refused(folder, str(exc))
+    return result
+
+
+def _check_handoffs(item: Item, *, remove: bool = False) -> tuple[int, int, list[Path]]:
+    """Check each file again immediately before deletion, independent of any earlier plan."""
+    root = next((parent for parent in (item.path, *item.path.parents) if (parent / ".git").exists()), None)
+    tracked = _tracked_handoffs(root, item.path) if root else set()
+    kept: list[Path] = []
+    count = size = 0
+    for document in item.handoffs or ():
+        path = document.path
+        try:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                pass  # Already removed. Retire the corresponding receipt during wipe.
+            else:
+                if not info.st_ino or _is_link(path) or (info.st_dev, info.st_ino) in tracked or not document.matches():
+                    raise OSError("unverified handoff")
+                if remove:
+                    path.unlink()
+                count += 1
+                size += info.st_size
+            if remove:
+                for record in (document, *document.aliases):
+                    record.receipt.unlink(missing_ok=True)
+        except OSError:
+            kept.append(path)
+            # Remember refused legacy copies before the session index goes away.
+            # A missing signature will never authorize a later removal.
+            if remove and not document.receipt.exists():
+                document.remember()
+    return count, size, kept
+
+
+def _handoff_refusal(kept: list[Path]) -> str:
+    return "以下交接记录无法确认归属、已变更、受版本管理或无法删除，将保留 " + "、".join(map(str, kept))
+
+
 def plan() -> dict:
     """What export and wipe would take, for the person to read before choosing."""
     from agent.runtime.paths import state_dir
 
     listed = []
-    for item in items():
+    for item in _with_project_handoffs(items()):
         # Behind a link nothing is measured, exported or deleted; the wipe reports it.
         refused = _refusal(item, state_dir())
+        size = 0
+        present = not refused and item.path.exists()
+        if present and item.handoffs is not None:
+            try:
+                count, size, kept = _check_handoffs(item)
+                present = bool(count)
+                if kept:
+                    refused = _handoff_refusal(kept)
+            except OSError as exc:
+                refused, present = str(exc), False
+        elif present:
+            size = _size(item)
         listed.append({"key": item.key, "label": item.label, "path": str(item.path),
-                       "present": not refused and item.path.exists(), "bytes": 0 if refused else _size(item.path, item.apart),
+                       "present": present, "bytes": size,
                        "export": item.export, "browser": item.browser, "personal": item.personal,
                        **({"refused": refused} if refused else {})})
     return {"items": listed, "not_exported": list(NOT_EXPORTED), "kept": _kept(personal_files=False),
@@ -360,7 +591,7 @@ def _kept(*, personal_files: bool) -> list[str]:
 
 
 def _copy_sqlite(source: Path, target: Path) -> None:
-    with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=10)) as src, \
+    with closing(sqlite3.connect(source.absolute().as_uri() + "?mode=ro", uri=True, timeout=10)) as src, \
             closing(sqlite3.connect(target)) as dst:
         src.backup(dst)
 
@@ -399,7 +630,7 @@ def export(out: Path, *, now: float | None = None) -> dict:
                     relative = entry.name if entry == item.path else entry.relative_to(item.path).as_posix()
                     name = f"{ARCHIVE_ROOT}/{item.key}/{relative}"
                     source = entry
-                    if entry.suffix in _SQLITE_SUFFIXES:
+                    if item.sqlite or entry.suffix in _SQLITE_SUFFIXES:
                         source = Path(scratch) / f"{count}-{entry.name}"
                         try:
                             _copy_sqlite(entry, source)
@@ -458,7 +689,8 @@ def _outside_agent_running() -> bool:
     return any(map(still_running, noted))
 
 
-def _remove(path: Path, tracked: set[Path], *, spare_keys: bool = False) -> tuple[int, list[Path]]:
+def _remove(path: Path, tracked: set[Path], *, sidecars: tuple[Path, ...] = (), spare_keys: bool = False,
+            personal_workspace: bool = False) -> tuple[int, list[Path]]:
     """Delete ``path`` (with SQLite's side files), keeping tracked files, and key files when asked. Links inside,
     junctions included, are neither followed nor removed. Returns how many files went and the links left."""
     if _is_link(path):
@@ -467,13 +699,17 @@ def _remove(path: Path, tracked: set[Path], *, spare_keys: bool = False) -> tupl
         if path.resolve() in tracked:
             return 0, []
         path.unlink()
-        for side in _SQLITE_SIDES:
-            Path(f"{path}{side}").unlink(missing_ok=True)
+        for side in sidecars:
+            side.unlink(missing_ok=True)
         return 1, []
     if not path.is_dir():
         return 0, []
     removed, links, folders = 0, [], []
-    for current, _folders, names in _walk(path, links, strict=True):
+    for current, children, names in _walk(path, links, strict=True):
+        if personal_workspace and _managed_entry(current.parent, current.name, ".astra"):
+            # A refused document cannot be deleted indirectly via the personal
+            # workspace's .astra or --personal-files.
+            children[:] = [name for name in children if not _managed_entry(current, name, "handoffs")]
         folders.append(current)
         for name in names:
             entry = current / name
@@ -506,21 +742,55 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
         if _outside_agent_running():
             raise ValueError("外部 agent 还在干活，它不随 Astra 退出。等它做完，或打开 Astra 撤回它的任务，再清除。")
         # A folder inside another item's folder goes first, so it is counted (or fails) as itself.
-        for item in sorted(items(), key=lambda item: -len(item.path.parts)):
+        for item in sorted(_with_project_handoffs(items()), key=lambda item: -len(item.path.parts)):
             if (item.browser and not browser_data) or (item.personal and not personal_files):
                 continue
             try:
+                if item.refusal:
+                    raise OSError(item.refusal)
                 _reach(item, state_dir())
                 _guard(item.path, install.root)
-                count, links = _remove(item.path, _tracked(install.root, item.path), spare_keys=item.spare_keys)
+                if item.handoffs is not None:
+                    count, _, kept = _check_handoffs(item, remove=True)
+                    error = _handoff_refusal(kept) if kept else ""
+                else:
+                    sidecars = _sidecars(item.path) if item.sqlite else ()
+                    for side in sidecars:
+                        if _tracked(install.root, side):
+                            raise OSError(f"数据库附属文件受版本管理，已保留 {side}")
+                    count, links = _remove(item.path, _tracked(install.root, item.path), sidecars=sidecars,
+                                           spare_keys=item.spare_keys,
+                                           personal_workspace=item.key.startswith("personal"))
+                    error = _linked(links, "deleted") if links else ""
             except OSError as exc:
                 failed.append({"key": item.key, "label": item.label, "error": str(exc)})
                 continue
-            if links:
-                failed.append({"key": item.key, "label": item.label, "error": _linked(links, "deleted")})
+            if error:
+                failed.append({"key": item.key, "label": item.label, "error": error})
             if count:
                 removed.append({"key": item.key, "label": item.label, "files": count})
     return {"removed": removed, "failed": failed, "kept": _kept(personal_files=personal_files)}
+
+
+def _load_data_environment() -> None:
+    from agent.cli.environment import load_project_env
+
+    load_project_env(Path(__file__).resolve().parents[2])
+    # The backend enters its workspace after loading .env. Anchor relative
+    # data paths there too, without changing the CLI's --out or --root paths
+    # or resolving away links that _reach must validate.
+    configured = os.environ.get("SANDBOX_WORKDIR", "").strip()
+    if configured:
+        base = Path(configured).expanduser().absolute()
+        for name in (
+            "AGENT_MEMORY_PATH", "AGENT_SESSION_DIR", "AGENT_LEARNING_PATH", "AGENT_SKILLS_PATH", "AGENT_TASK_DB",
+            "AGENT_BROWSER_DB", "ASTRA_SESSION_RECALL_DB", "ASTRA_PEER_DB", "ASTRA_EVENT_DB", "ASTRA_APPROVAL_DB",
+            "ASTRA_CONTEXT_INDEX_FEEDBACK_DB", "ASTRA_CONTEXT_INDEX_VECTORS_DB", "ASTRA_GUI_HISTORY_CACHE",
+            "ASTRA_PHONE_AUDIO_DIR",
+        ):
+            value = os.getenv(name, "").strip()
+            if value and not Path(value).expanduser().is_absolute():
+                os.environ[name] = str(base / Path(value).expanduser())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -538,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
     erase.add_argument("--root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        _load_data_environment()
         if args.action == "plan":
             value = plan()
         elif args.action == "prepare-personal":

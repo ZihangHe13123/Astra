@@ -411,9 +411,9 @@
   },
   "memory": {
     "sha256": [
-      "b70d3d402cee7e04"
+      "b4d66141b6f4385a"
     ],
-    "reason": "query: a relative date next to other words now lists the memories last confirmed then first instead of hiding the others."
+    "reason": "Revise inherits the current expiration when valid_until is omitted. An explicit date or timestamp replaces it, and an empty string removes it."
   },
   "memory_correct": {
     "sha256": [
@@ -459,33 +459,33 @@
   },
   "peer_list": {
     "sha256": [
-      "0e4c047b8dcd1a94"
+      "31f864308bee1269"
     ],
-    "reason": "2026-12-23. Name results that wait to be accepted, and leave the personal thread's abilities to its own schema."
+    "reason": "2026-12-26. Explain the version that accompanies each pending decision."
   },
   "peer_list (personal thread)": {
     "sha256": [
-      "a788f48fbf6c63e1"
+      "593b13fcb52132f5"
     ],
-    "reason": "2026-12-23. Also lists conversations closed lately, which the thread can open again."
+    "reason": "2026-12-26. Read a specific delivery on demand, including after context compaction."
   },
   "peer_send": {
     "sha256": [
-      "bce1c6dd62684a98"
+      "447de5749d178b56"
     ],
-    "reason": "2026-12-23. A result can be sent back on its task; opening conversations is described only to the personal thread, which can do it."
+    "reason": "2026-12-26. Use the exact version as the task reference for a follow-up."
   },
   "peer_send (personal thread)": {
     "sha256": [
-      "262051201f9fcd42"
+      "b209c7f96d25381a"
     ],
-    "reason": "2026-12-25. Antigravity is a second coding agent outside Astra the personal thread can give work to: one more value for agent, and its name in the description."
+    "reason": "2026-12-26. Offer Codex in the personal thread and let Lyra request a read-only review on a new Codex task."
   },
   "peer_task_update": {
     "sha256": [
-      "dcb48775eaf535c5"
+      "0f2fde2c248aac3d"
     ],
-    "reason": "2026-12-23. The asking session accepts a result it has checked; completed alone is a claim."
+    "reason": "2026-12-26. Decisions on versioned work carry the complete reference the requester checked."
   },
   "plan_update": {
     "sha256": [

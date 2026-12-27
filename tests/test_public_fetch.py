@@ -127,3 +127,148 @@ def test_tls_to_a_pinned_address_still_verifies_original_hostname():
     tls = context.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="93.184.216.34")
     assert tls.server_hostname == "public.example.test"
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+
+
+def _page_tools(monkeypatch, content_type, body):
+    client = httpx.AsyncClient
+
+    async def allowed(url):
+        return ""
+
+    async def no_browser(*args):
+        pytest.fail("a recognized binary response does not need a browser")
+
+    def response(request):
+        headers = {"Content-Type": content_type} if content_type else {}
+        return httpx.Response(200, headers=headers, stream=httpx.ByteStream(body))
+
+    monkeypatch.setattr(web, "_public_url_problem", allowed)
+    monkeypatch.setattr(web, "create_browser_extract_fn", lambda: no_browser)
+    monkeypatch.setattr(web.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(response)))
+    registry = ToolRegistry()
+    web.register_web_tools(registry, None)
+    return registry
+
+
+@pytest.mark.parametrize(("content_type", "declaration", "encoding"), [
+    ("text/html", "<meta charset=gbk>", "gb18030"),
+    ("", "<META CHARSET='GB2312'>", "gb18030"),
+    ("text/html", '<meta content="text/html; charset=gbk" http-equiv="Content-Type">', "gb18030"),
+    ("text/html; charset=gb2312", "<meta charset=utf-8>", "gb18030"),
+    ("text/html; charset=utf-8", "<meta charset=gbk>", "utf-8"),
+    ("text/html", "<meta charset=gbk>", "utf-8-sig"),
+    ("text/html", "<meta charset=bad-charset>", "utf-8"),
+    ("text/html", "", "gb18030"),
+])
+def test_public_get_and_extraction_decode_chinese_before_reading_html(monkeypatch, content_type, declaration, encoding):
+    text = "朱镕基的中文资料，适合阅读。" * 12
+    padding = "<!--<meta charset=utf-8>" + " " * 2100 + "-->"
+    body = f"<html><head>{padding}{declaration}</head><body><main>{text}</main></body></html>".encode(encoding)
+    registry = _page_tools(monkeypatch, content_type, body)
+    url = "https://93.184.216.34/article"
+    fetched = asyncio.run(registry.execute("fetch_url", {"url": url}))
+    assert not fetched["error"] and text in fetched["output"]
+    extracted = asyncio.run(registry.execute("web_extract", {"urls": [url], "provider": "http"}))
+    assert not extracted["error"] and text in extracted["output"]
+
+
+@pytest.mark.parametrize(("content_type", "signature"), [
+    ("application/pdf", b"sample"), ("image/png", b"sample"), ("application/zip", b"sample"),
+    ("text/plain", b"%PDF-1.5"), ("", b"\x89PNG\r\n\x1a\n"), ("text/html", b"PK\x03\x04"),
+    ("application/octet-stream", b"sample"), ("", b"\x00\x01\x02"),
+])
+def test_binary_download_is_a_clear_nonretryable_failure_across_page_tools(monkeypatch, content_type, signature):
+    registry = _page_tools(monkeypatch, content_type, signature + b"private-payload" * 30)
+    url = "https://93.184.216.34/download"
+    for name, args in (("fetch_url", {"url": url}), ("extract_url", {"url": url}),
+                       ("web_extract", {"urls": [url], "provider": "http"})):
+        result = asyncio.run(registry.execute(name, args))
+        assert result["output"] == "" and "non-text" in result["error"].lower()
+        assert not result["retryable"] and "private-payload" not in str(result)
+
+
+@pytest.mark.parametrize(("media", "text", "encoding"), [
+    ("text/plain", "RIFF is a container format.", "utf-8"),
+    ("text/plain", "问候", "utf-16"),
+    ("application/json", '{"status":"正常"}', "utf-8"),
+    ("application/problem+json", '{"status":404}', "utf-8"),
+])
+def test_mime_detection_keeps_short_text_and_json(monkeypatch, media, text, encoding):
+    registry = _page_tools(monkeypatch, media, text.encode(encoding))
+    result = asyncio.run(registry.execute("fetch_url", {"url": "https://93.184.216.34/status"}))
+    assert not result["error"] and result["output"].endswith(text)
+
+
+@pytest.mark.parametrize("tool", ["fetch_url", "web_extract", "extract_url"])
+def test_compact_chinese_article_has_enough_static_text(monkeypatch, tool):
+    text = "自本周三起，请前往二号窗口办理业务。" * 3
+    registry = _page_tools(monkeypatch, "text/html", f"<article>{text}</article>".encode())
+    url = "https://93.184.216.34/notice"
+    args = {"web_extract": {"urls": [url], "provider": "http"},
+            "extract_url": {"url": url, "min_static_chars": 50}}.get(tool, {"url": url})
+    result = asyncio.run(registry.execute(tool, args))
+    assert not result["error"] and text in result["output"]
+
+
+@pytest.mark.parametrize("body", ["<p>加载中</p>", "<p>" + "x" * 94 + "</p>",
+                                   '<div id="root">' + "请启用脚本后再次尝试。" * 8 + "</div>"])
+def test_compact_page_still_rejects_placeholders_and_script_shells(monkeypatch, body):
+    registry = _page_tools(monkeypatch, "text/html", body.encode())
+    result = asyncio.run(registry.execute("web_extract", {"urls": ["https://93.184.216.34/short"], "provider": "http"}))
+    assert result["error"] and not result["output"]
+
+
+def test_international_host_is_consistent_for_dns_http_tls_and_redirects(monkeypatch):
+    name = "例子.测试"
+    wire = "xn--fsqu00a.xn--0zwm56d"
+    dns, requests, clients = [], [], []
+
+    def resolve(domain, port, **kwargs):
+        dns.append((domain, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    def response(req):
+        requests.append((req.url.host, req.headers["Host"], req.extensions["sni_hostname"]))
+        if len(requests) == 1:
+            return httpx.Response(302, headers={"Location": f"https://{wire}:4443/final"})
+        return httpx.Response(200, stream=httpx.ByteStream("已读".encode()))
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+            def client_for(url):
+                clients.append(url)
+                return client
+            return await fetch_page_text(client_for, f"https://{name}:4443/start", same_origin=True, timeout=2)
+
+    assert asyncio.run(read()) == "已读"
+    assert dns == [(wire, 4443)] * 2
+    assert clients == [f"https://{wire}:4443/{path}" for path in ("start", "final")]
+    assert requests == [("93.184.216.34", wire + ":4443", wire)] * 2
+
+
+def test_international_host_does_not_relax_address_or_credential_checks(monkeypatch):
+    def resolve(domain, port, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ("93.184.216.34", "127.0.0.1")]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    assert asyncio.run(web._public_url_problem("https://例子.测试/")) == "private"
+    with pytest.raises(ValueError, match="Private page"):
+        asyncio.run(resolve_page_target("https://例子.测试/"))
+    with pytest.raises(ValueError, match="credentials"):
+        asyncio.run(resolve_page_target("https://name:pass@例子.测试/"))
+
+
+def test_fetch_url_preserves_a_short_chinese_notice(monkeypatch):
+    text = "本馆周一闭馆，节假日期间照常开放。请提前预约。"
+    registry = _page_tools(monkeypatch, "text/html", f"<p>{text}</p>".encode())
+    result = asyncio.run(registry.execute("fetch_url", {"url": "https://93.184.216.34/notice"}))
+    assert not result["error"] and text in result["output"]
+
+
+def test_fetch_url_keeps_rejecting_a_short_rendering_placeholder(monkeypatch):
+    body = '<div id="root">请启用脚本查看内容，暂时不能显示完整文章。</div><script>window.__next=1</script>'
+    registry = _page_tools(monkeypatch, "text/html", body.encode())
+    result = asyncio.run(registry.execute("fetch_url", {"url": "https://93.184.216.34/app"}))
+    assert result["code"] == "no_static_text" and not result["output"]

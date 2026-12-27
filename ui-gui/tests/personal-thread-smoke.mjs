@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchElectron } from './electron-launch.mjs';
-import { inspectToday, pendingToday, seedToday } from './today-smoke.mjs';
+import { inspectEnded, inspectToday, pendingToday, seedToday } from './today-smoke.mjs';
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const folder = mkdtempSync(join(tmpdir(), 'astra-personal-thread-'));
@@ -27,6 +27,9 @@ let releaseCopy = () => {};
 const copyHeld = new Promise(done => { releaseCopy = done; });
 // The thread hands the task over and later relays the result; the project's conversation writes the file.
 const requests = [];
+let reviews = 0, releaseReview, releaseReturn;
+const reviewHeld = new Promise(done => { releaseReview = done; });
+const returnHeld = new Promise(done => { releaseReturn = done; });
 const model = createServer(async (req, res) => {
   if (req.method === 'GET') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'thread-test' }] })); return; }
   if (!req.url.endsWith('/chat/completions')) { res.writeHead(404); res.end(); return; }
@@ -39,8 +42,17 @@ const model = createServer(async (req, res) => {
   const call = (name, args) => { chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'call-' + requests.length, type: 'function', function: { name, arguments: JSON.stringify(args) } }] }); chunk({}, 'tool_calls'); };
   const say = text => { chunk({ role: 'assistant', content: text }); chunk({}, 'stop'); };
   const said = typeof last.content === 'string' ? last.content : JSON.stringify(last.content);
-  const taskId = JSON.stringify(messages).match(/reply on your task (\S+?:t-\w+)(?![\s\S]*reply on your task)/)?.[1];
-  if (user.includes("询问交付格式")) {
+  const taskId = JSON.stringify(messages).match(/reply on your task (\S+?:t-\w+#[\w.:-]+)(?![\s\S]*reply on your task)/)?.[1];
+  if (user.includes("The person asked you to review this exact delivery")) {
+    if (++reviews === 2) await reviewHeld;
+    say("REVIEWED_ON_REQUEST");
+  } else if (user.includes("task for you") && user.includes("继续补充")) {
+    say("### 1. 结论\n\n**两处来源已补齐。** SECOND_WITH_SOURCES\n\n"
+      + Array.from({length:90}, (_,i) => `- 附录第 ${i + 1} 项已经核对，保留原来的顺序。`).join("\n")
+      + "\n\n[本地文件](./appendix.md) ![附录图表](./chart.png)\n\n报告到此结束。");
+  }
+  else if (user.includes("task for you") && user.includes("请补充两个来源")) { await returnHeld; say("TOO_LATE"); }
+  else if (user.includes("询问交付格式")) {
     if (last.role === "tool") say(said.includes("Markdown") ? "FORMAT_MARKDOWN" : said.includes("JSON") ? "FORMAT_JSON" : "NO_FORMAT");
     else call("ask_user_question", { questions: [{ id:"format", question:user.includes("项目") ? "项目交哪种格式？" : "周报交哪种格式？",
       multi_select:false, options:[{label:"Markdown", description:"便于阅读"}, {label:"JSON", description:"便于处理"}] }] });
@@ -54,6 +66,9 @@ const model = createServer(async (req, res) => {
   else if (user.includes('继续那件事') && last.role !== 'tool') call('peer_send', { task_id: taskId, text: '接着做完' });
   else if (user.includes('单独做一份') && last.role !== 'tool') call('work_items', { action: 'save', title: '整理仓库', goal: '改动在自己的分支上', waiting: '合并前你要看一眼' });
   else if (last.role === 'tool') say(user.includes('task for you') ? 'HANDED_FILE_WRITTEN' : 'THREAD_HANDED_OVER');
+  else if (user.includes("请检查子代理进展")) call("peer_send", {agent:"cc", workspace:repo, text:"对子代理的结果做交叉检查"});
+  else if (user.includes("请检查运行进展")) call("peer_send", {agent:"antigravity", workspace:repo, text:"执行时间线样例"});
+  else if (user.includes("请 Codex 只读检查")) call("peer_send", { agent:"codex", read_only:true, workspace:repo, text:"核对副本里的引用" });
   else if (user.includes('task for you')) call('write_file', { path: user.includes('phone-approved') ? phoneTarget : user.includes('versioned') ? versionTarget : target, content: 'handed' });
   else if (user.includes('在新版本里交办')) call('peer_send', { workspace: project, text: '请写入 versioned.txt' });
   else if (user.includes('请手机确认')) call('peer_send', { workspace: project, text: '请写入 phone-approved.txt' });
@@ -72,6 +87,19 @@ writeFileSync(join(repo, 'a.txt'), 'half done');
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/API_KEY|TOKEN|SECRET|^AGENT_|^ASTRA_|^LLM_|^SANDBOX_|^ELECTRON_/.test(key)));
 const probe = createServer(); const freePort = await new Promise(done => probe.listen(0, '127.0.0.1', () => done(probe.address().port))); await new Promise(done => probe.close(done));
 const env = { ...cleanEnv, ASTRA_GUI_DISABLE_APPSHOT: '1', ASTRA_PHONE_PORT: String(freePort), AGENT_PROJECT_ROOT: root, AGENT_PYTHON: process.env.AGENT_PYTHON || join(root, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), ASTRA_ENV_FILE: join(folder, '.env'), ASTRA_HOME: folder, AGENT_SETTINGS_PATH: join(folder, 'settings.json'), AGENT_SESSION_DIR: join(folder, 'sessions'), AGENT_TASK_DB: join(folder, 'tasks.db'), ASTRA_APPROVAL_DB: join(folder, 'approvals.db'), ASTRA_EVENT_DB: join(folder, 'events.db'), AGENT_MEMORY_PATH: join(folder, 'memory.db'), AGENT_LEARNING_PATH: join(folder, 'learning.db'), AGENT_SKILLS_PATH: join(folder, 'skills'), AGENT_MODELS_FILE: join(folder, 'models.yaml'), AGENT_USER_MODELS_FILE: join(folder, 'missing-models.yaml'), AGENT_LOG_DIR: join(folder, 'logs'), AGENT_MCP_CONFIG: join(folder, 'missing-mcp.json'), AGENT_TOOL_POLICY: 'locked', SANDBOX_DOCKER: 'false', SANDBOX_WORKDIR: project, ASTRA_WORKSPACE: project, LEARNING_REVIEW_AUTO: '0', ASTRA_CHANNEL_CONFIG: join(folder, 'channels.json') };
+// Never use the user's CLI or Codex home. The worker runs this fixture in a real, separate project copy.
+const ccBin = join(folder, "cc-fixture");
+mkdirSync(ccBin);
+writeFileSync(join(ccBin, "hold"), "");
+env.ASTRA_CLAUDE_CODE_COMMAND = join(ccBin, "claude");
+env.CLAUDE_CONFIG_DIR = join(ccBin, "config");
+writeFileSync(env.ASTRA_CLAUDE_CODE_COMMAND, readFileSync(join(root, "tests/fixtures/cc_stream.py")), {mode:0o755});
+env.ASTRA_ANTIGRAVITY_COMMAND = join(folder, "fixture-agy");
+writeFileSync(env.ASTRA_ANTIGRAVITY_COMMAND, readFileSync(join(root, "tests/fixtures/progress_acp.py")), {mode:0o755});
+env.ASTRA_CODEX_COMMAND = join(folder, "fixture-codex");
+env.CODEX_HOME = join(folder, "fixture-codex-home");
+writeFileSync(join(folder, "timeline"), "");
+writeFileSync(env.ASTRA_CODEX_COMMAND, readFileSync(join(root, "tests/fixtures/codex_exec.py")), {mode:0o755});
 const runFile = promisify(execFile);
 async function terminate(app) {
   const child = app.process();
@@ -100,6 +128,7 @@ try {
   await page.locator('main.chat-view').waitFor();
   await expect(page.locator('.personal-entry.selected')).toHaveCount(1);
   await inspectToday(page, output, "desktop", externalTask);
+  await inspectEnded(page, output, "desktop");
   assert.equal(requests.length, 0, "Today and the task report cost no model turn");
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(750, 820));
   await page.getByRole("button", { name:"更多操作" }).click();
@@ -224,6 +253,7 @@ try {
   const surface = mobile ? "webkit" : "phone";
   const beforeInspect = requests.length;
   await inspectToday(phone, output, surface, externalTask);
+  await inspectEnded(phone, output, surface);
   assert.equal(requests.length, beforeInspect);
   await phone.reload();
   await phone.locator('main.chat-view').waitFor();
@@ -241,6 +271,136 @@ try {
   console.log("PASS paired phone reloads without pairing again, task list excludes local workspaces and reports");
   await settings.getByRole('button', {name:'关闭',exact:true}).click();
   await page.getByRole('button', {name:'Lyra',exact:true}).click();
+  // The phone keeps the exact first report open through a real review request and a desktop return.
+  const panel = p => p.locator(".task-report");
+  const old = await phone.evaluate(async () => {
+    const host = (await window.astra.bootstrap()).sessions.find(s => s.personal);
+    const task = host.info.work_items.tasks.find(t => t.title === "请写入 handed.txt");
+    return { host: host.id, branch_id: host.branchId || "main", task_id: task.task_id, version: task.version };
+  });
+  assert.ok(old.version);
+  for (const p of [page, phone]) {
+    await p.locator('.day-switch').getByRole('button', {name:/^今日/}).click();
+    await p.locator(".today-page").getByRole("button", { name: /请写入 handed\.txt/ }).click();
+    await expect(panel(p)).toContainText("第 1 版");
+  }
+  const seenBeforeReview = requests.length;
+  await panel(phone).getByRole("button", {name:"请 Lyra 复核"}).click();
+  await panel(phone).getByRole("button", {name:"取消"}).click();
+  assert.equal(requests.length, seenBeforeReview);
+  await panel(phone).getByRole("button", {name:"请 Lyra 复核"}).click();
+  await panel(phone).getByRole("button", {name:"确认请求复核"}).click();
+  await expect(panel(phone)).toContainText("已请 Lyra 复核", {timeout:15000});
+  const idle = () => page.evaluate(async () => !(await window.astra.bootstrap()).sessions.find(s => s.personal).busy);
+  await expect.poll(() => reviews, {timeout:15000}).toBe(1);
+  await expect.poll(idle).toBe(true);
+  // A review without a decision leaves the same version open for an explicit, independent retry.
+  await expect(panel(phone).getByRole("button", {name:"再次请 Lyra 复核"})).toBeEnabled();
+  await phone.screenshot({path:join(output,surface + "-review-again.png")});
+  await panel(phone).getByRole("button", {name:/请 Lyra 复核/}).click();
+  await panel(phone).getByRole("button", {name:"确认请求复核"}).click();
+  await expect.poll(() => reviews, {timeout:15000}).toBe(2);
+  console.log("PASS a new confirmation reviews the same report again when the earlier turn made no decision");
+  await panel(page).getByRole("button", {name:"退回并补充要求"}).click();
+  await panel(page).getByLabel("补充要求").fill("请补充两个来源");
+  await panel(page).getByRole("button", {name:"核对内容"}).click();
+  await expect(panel(page).locator("form")).toContainText("请补充两个来源");
+  await panel(page).getByRole("button", {name:"确认发送"}).click();
+  // While Lyra is still busy the project stops. A phone action cannot consume that unread reason.
+  const prompts = phrase => requests.filter(r => JSON.stringify(r.messages.at(-1)).includes(phrase));
+  await expect.poll(() => prompts("请补充两个来源").length, {timeout:15000}).toBe(1);
+  await page.evaluate(id => window.astra.send(id, {type:"command", cmd:"/cancel"}), worker.id);
+  releaseReturn();
+  await panel(phone).getByRole("button", {name:"当前进展"}).click();
+  await expect(panel(phone).locator(".task-state")).toContainText("已中断", {timeout:15000});
+  const supplement = async text => {
+    await panel(phone).getByRole("button", {name:"补充要求", exact:true}).click();
+    await panel(phone).getByLabel("补充要求").fill(text);
+    await panel(phone).getByRole("button", {name:"核对内容"}).click();
+    await panel(phone).getByRole("button", {name:"确认发送"}).click();
+  };
+  await supplement("UNREAD_MUST_NOT_SEND");
+  await expect(panel(phone)).toContainText("补充要求尚未发送");
+  const confirm = panel(phone).getByRole("button", {name:"确认发送"});
+  await expect(confirm).toBeEnabled();
+  await confirm.hover();
+  await expect.poll(() => confirm.evaluate(button => {
+    const style = getComputedStyle(button);
+    return style.backgroundColor === style.borderTopColor && style.color !== style.backgroundColor;
+  })).toBe(true);
+  await expect(panel(phone).locator("form")).toContainText("→ 项目对话");
+  await phone.screenshot({path:join(output,surface + "-stop-notice.png")});
+  await panel(phone).getByRole("button", {name:"取消"}).click();
+  releaseReview();
+  await expect.poll(() => prompts("the user stopped it in that conversation").filter(
+    r => JSON.stringify(r.messages.at(-1)).includes(old.task_id)).length, {timeout:15000}).toBe(1);
+  await expect.poll(idle).toBe(true);
+  await supplement("继续补充");
+  await expect(panel(phone)).toContainText("要求已发给执行方");
+  await panel(phone).getByRole("button", {name:/第 1 版/}).click();
+  await expect(panel(phone).getByRole("button", {name:/已有新版/})).toBeVisible({timeout:30000});
+  await expect.poll(() => prompts("SECOND_WITH_SOURCES").length, {timeout:15000}).toBe(1);
+  const latest = JSON.stringify(prompts("SECOND_WITH_SOURCES")[0].messages.at(-1));
+  assert.ok(latest.includes("请补充两个来源") && latest.includes("继续补充"));
+  assert.equal(prompts("UNREAD_MUST_NOT_SEND").length, 0);
+  assert.equal(reviews, 2);
+  console.log("PASS an unread stop reaches Lyra once and the next report carries both desktop and phone instructions");
+  await expect(panel(phone)).toContainText("HANDED_FILE_WRITTEN");
+  await expect(panel(phone)).not.toContainText("SECOND_WITH_SOURCES");
+  await expect(panel(phone)).toContainText("请补充两个来源");
+  await phone.screenshot({ path: join(output, surface + "-returned.png") });
+  const stale = await phone.evaluate(({host,...ref}) => window.astra.send(host,
+    {type:"delivery_action", ...ref, action:"supplement", text:"STALE_MUST_NOT_SEND", operation_id:"test-stale"}).then(()=>false,()=>true), old);
+  assert.equal(stale, true);
+  await panel(phone).getByRole("button", {name:/已有新版/}).click();
+  await expect(panel(phone)).toContainText("SECOND_WITH_SOURCES");
+  await expect(panel(phone)).toContainText("第 2 版");
+  assert.ok(!requests.some(r=>JSON.stringify(r.messages).includes("STALE_MUST_NOT_SEND")));
+  for (const p of [phone,page]) {
+    await p.getByRole("button",{name:"关闭详情"}).click();
+    await p.locator(".day-switch").getByRole("button",{name:"对话",exact:true}).click();
+  }
+  console.log("PASS phone review, desktop return, pinned earlier report and rejected stale phone operation");
+  await expect.poll(idle).toBe(true);
+  const beforeReading = requests.length;
+  for (const [screen, label] of [[page, "desktop"], [phone, surface]]) {
+    const reply = screen.locator(".message.system", {hasText: "两处来源已补齐。"}).last();
+    await expect(reply).toBeVisible();
+    await screen.screenshot({path:join(output, label + "-peer-folded.png")});
+    await expect(reply).not.toContainText("报告到此结束");
+    await expect(reply).not.toContainText("###");
+    await expect(reply).not.toContainText("**");
+    const header = reply.getByRole("button", {name:/展开.*交回结果/});
+    await expect(header).toHaveAttribute("aria-expanded", "false");
+    assert.ok((await reply.boundingBox()).height < 110, "the report fits in a compact row");
+    await header.click();
+    const close = reply.getByRole("button", {name:/收起.*交回结果/});
+    await expect(close).toHaveAttribute("aria-expanded", "true");
+    await expect(reply.getByRole("heading", {name:"1. 结论"})).toBeVisible();
+    await expect(reply).toContainText("报告到此结束");
+    await expect(reply.locator("img, iframe, a")).toHaveCount(0);
+    await expect(close).toBeInViewport();
+    assert.ok(await screen.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await screen.screenshot({path:join(output, label + "-peer-open.png")});
+    await reply.getByRole("button", {name:"查看这版交付"}).click();
+    await expect(panel(screen).locator(".task-state")).toContainText("第 2 版");
+    await expect(panel(screen)).toContainText("报告到此结束");
+    await screen.getByRole("button", {name:"关闭详情"}).click();
+    if (screen === phone) {
+      await reply.getByRole("button", {name:"收起本条消息"}).click();
+      await expect(header).toBeFocused();
+    } else await close.click();
+    await expect(header).toBeInViewport();
+    await expect(reply).not.toContainText("报告到此结束");
+    // The messages after a folded report take its place: no blank room of the old height is left in view.
+    await expect.poll(() => screen.evaluate(() => {
+      const below = [...document.querySelectorAll(".message-window > [aria-hidden]")].at(-1).getBoundingClientRect();
+      return below.height === 0 || below.top >= document.querySelector(".messages-scroll").getBoundingClientRect().bottom;
+    })).toBe(true);
+    await screen.screenshot({path:join(output, label + "-peer-refolded.png")});
+  }
+  assert.equal(requests.length, beforeReading);
+  console.log("PASS desktop and phone fold the peer report, read it in place and return without a model turn");
   await composer.fill('请手机确认这次操作'); await sendButton.click();
   const byPhone = page.locator('.managed-row', {hasText:'phone-approved.txt'}).locator('.approval');
   await expect.poll(async () => await byPhone.count() + await own.count(), {timeout:30000}).toBeGreaterThan(0);
@@ -332,6 +492,242 @@ try {
   await answer(page, "项目交哪种格式？", /JSON/, "FORMAT_JSON");
   await expect(phone.locator(".day-switch span")).toHaveCount(0);
   console.log("PASS the two questions were counted separately and answered in their original conversations");
+  if (process.platform !== "win32") {
+    await page.getByRole('button', { name:'Lyra', exact:true }).click();
+    await page.locator('.day-switch').getByRole('button', { name:'对话', exact:true }).click();
+    for (const p of [phone, page]) {
+      const input = p.getByRole("textbox", { name: "消息", exact: true });
+      await input.fill("/agents codex on");
+      const option = p.getByRole("option", { name: /启用 Codex/ });
+      const explanation = option.locator("small");
+      await expect(explanation).toContainText(/OpenAI.*放行.*禁止/);
+      assert.ok(await explanation.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "activation warning fits before selection");
+      const width = await input.evaluate(el => el.clientWidth);
+      await option.click();
+      const note = p.locator(".composer").getByRole("note");
+      await expect(note).toContainText(/放行.*禁止/);
+      await expect(input).toHaveValue("/agents codex on");
+      assert.ok(await input.evaluate(el => el.clientWidth) >= width - 1, "the notice does not squeeze the command");
+      assert.ok(await input.evaluate(el => el.getBoundingClientRect().top) >= await note.evaluate(el => el.getBoundingClientRect().bottom));
+      if (p === phone) await input.fill("");
+    }
+    await composer.press("Enter");
+    await expect.poll(() => JSON.parse(readFileSync(env.AGENT_SETTINGS_PATH,"utf8")).external_agents?.codex?.enabled).toBe(true);
+    await composer.fill("请 Codex 只读检查副本"); await sendButton.click();
+    const codexCalls = join(folder, "calls.jsonl");
+    const calls = () => existsSync(codexCalls) ? readFileSync(codexCalls, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
+    await approveUntil(() => calls().length === 1, 30000);
+    const outcome = () => page.evaluate(async () => (await window.astra.bootstrap()).sessions.find(s => s.personal).info
+      .work_items.tasks.find(t => t.agent === "codex"));
+    await expect.poll(async () => (await outcome())?.state, {timeout:30000}).toBe("to-check");
+    assert.equal(calls()[0].mode, "read-only");
+    assert.notEqual(calls()[0].cwd, repo);
+    assert.equal(readFileSync(join(calls()[0].cwd, "a.txt"), "utf8"), "committed");
+    for (const p of [page,phone]) {
+      await current(p);
+      const row = p.locator(".today-row", {hasText:"核对副本里的引用"});
+      await expect(row).toContainText("Codex · 只读复核");
+      await row.click();
+      await expect(panel(p)).toContainText("review 🚀");
+      await expect(panel(p)).toContainText("Codex · 只读复核 · 默认模型");
+      await expect(panel(p)).not.toContainText("SECRET");
+      const runs = panel(p).locator(".delivery-runs");
+      await runs.locator(":scope > summary").click();
+      await expect(runs.locator(".run-step")).toHaveCount(2);
+      await expect(runs).toContainText("退出 0");
+      await expect(runs).toContainText("这次请求未获允许");
+      await expect(panel(p).getByRole("button",{name:/打开对话/})).toHaveCount(0);
+    }
+    const remote = await phone.evaluate(task_id => window.astra.query("today_task", {task_id}), (await outcome()).task_id);
+    assert.ok(remote.read_only && !("workspace" in remote) && !JSON.stringify(remote).includes(calls()[0].session));
+    assert.ok(!/PRIVATE_FILE|SECRET_CODEX_MARKER|item_8/.test(JSON.stringify(remote)));
+    assert.equal(remote.attempts[0].progress.returned, 1);
+    await panel(phone).getByRole("button", {name:"退回并补充要求"}).click();
+    await panel(phone).getByLabel("补充要求").fill("还要检查附录");
+    await panel(phone).getByRole("button", {name:"核对内容"}).click();
+    await panel(phone).getByRole("button", {name:"确认发送"}).click();
+    await expect.poll(() => calls().length, {timeout:30000}).toBe(2);
+    const [first, second] = calls();
+    assert.equal(second.session, first.session);
+    assert.equal(second.cwd, first.cwd);
+    assert.equal(second.mode, "read-only");
+    assert.ok(second.text.includes("还要检查附录"));
+    for (const p of [page,phone]) {
+      await panel(p).getByRole("button", {name:/已有新版/}).click({timeout:30000});
+      await expect(panel(p)).toContainText("updated report");
+      await expect(panel(p).locator(".delivery-runs")).toContainText("退出 7");
+      await expect(panel(p).locator(".delivery-runs")).not.toContainText("退出 0");
+      await expect(panel(p)).toContainText("Codex · 只读复核");
+      await expect(panel(p)).toContainText("沿用原对话");
+      await panel(p).evaluate(el => Promise.all(el.closest(".details-panel").getAnimations({subtree:true})
+        .filter(a => a.timeline === document.timeline).map(a => a.finished)));
+      await p.screenshot({path:join(output, (p === phone ? surface : "desktop") + "-codex-report.png")});
+      await p.getByRole("button", {name:"关闭详情"}).click();
+      await p.locator(".day-switch").getByRole("button", {name:"对话", exact:true}).click();
+    }
+    assert.ok(!JSON.stringify(requests).includes("SECRET_CODEX_MARKER"));
+    console.log("PASS Codex runs in a copy and stays read-only when returned from the paired phone");
+
+    await composer.fill("/agents antigravity on"); await composer.press("Enter");
+    await expect.poll(() => JSON.parse(readFileSync(env.AGENT_SETTINGS_PATH,"utf8")).external_agents?.antigravity?.enabled).toBe(true);
+    await composer.fill("请检查运行进展"); await sendButton.click();
+    await approveUntil(() => existsSync(join(folder, "progress-started")), 30000);
+    const running = await page.evaluate(async () => (await window.astra.bootstrap()).sessions.find(s => s.personal)
+      .info.work_items.tasks.find(t => t.agent === "antigravity"));
+    assert.ok(running);
+    const trace = p => panel(p).locator(".delivery-runs");
+    const peek = p => p.evaluate(async task_id => (await window.astra.query("today_task", { task_id })).attempts[0].progress, running.task_id);
+    const openTrace = async p => {
+      await current(p);
+      await p.locator(".today-row", {hasText:"执行时间线样例"}).click();
+      await expect(trace(p)).toContainText("已返回 24 项");
+      await expect(trace(p)).toContainText("清单.md");
+      await expect(trace(p)).toContainText("前有进展");
+      await expect(trace(p)).not.toHaveAttribute("open","");
+      const summary = trace(p).locator(":scope > summary");
+      assert.ok(await summary.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await expect(panel(p)).not.toContainText("暂无步骤回报");
+      await summary.scrollIntoViewIfNeeded();
+      await p.screenshot({path:join(output,(p===phone?surface:"desktop")+"-timeline-collapsed.png")});
+      await summary.click();
+      await expect(trace(p).locator(".run-step")).toHaveCount(20);
+      await expect(trace(p)).toContainText("2 项并行");
+      assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    };
+    const seenRequests = requests.length;
+    await openTrace(page); await openTrace(phone);
+    const original = await peek(page);
+    assert.deepEqual(await peek(phone), original);
+    assert.equal(original.running, 2);
+    assert.ok(!JSON.stringify(original).includes("PRIVATE_TIMELINE"));
+    await phone.reload();
+    await phone.locator("main.chat-view").waitFor({timeout:20000});
+    await openTrace(phone);
+    assert.deepEqual(await peek(phone), original, "a reconnect does not advance time or counters");
+    // Drop a real poll with this detail still open. Reopening the page above exercises a different path.
+    await panel(phone).getByRole("button",{name:"补充要求",exact:true}).click();
+    const note = panel(phone).getByLabel("补充要求");
+    await note.fill("断线前还没发出的要求");
+    const missed = phone.waitForEvent("requestfailed", {timeout:12000,
+      predicate: q => q.url().endsWith("/api/invoke") && Boolean(q.postData()?.includes("today_task"))});
+    await phone.context().setOffline(true);
+    try { await missed; } finally { await phone.context().setOffline(false); }
+    await expect.poll(() => peek(phone).catch(() => null), {timeout:12000}).toEqual(original);
+    await expect(note).toHaveValue("断线前还没发出的要求");
+    await expect(trace(phone)).toHaveAttribute("open","");
+    await panel(phone).getByRole("button",{name:"取消",exact:true}).click();
+    // The desktop IPC and the phone gateway both turn a query failure into Error, even with a healthy link.
+    const failReads = async (desktopError, phoneError, check) => {
+      await app.evaluate(({ipcMain}, {id, reason}) => {
+        const handlers = ipcMain._invokeHandlers, query = handlers.get("astra:query");
+        globalThis.restoreTimelineQuery = () => handlers.set("astra:query", query);
+        handlers.set("astra:query", (event, method, params, ...rest) => {
+          if (method === "today_task" && params?.task_id === id) throw new Error(reason);
+          return query(event, method, params, ...rest);
+        });
+      }, {id:running.task_id, reason:desktopError});
+      await phone.evaluate(({id, reason}) => {
+        const request = window.fetch;
+        window.restoreTimelineFetch = () => { window.fetch = request; };
+        window.fetch = async (url, options) => {
+          if (url === "/api/invoke") {
+            const {method, args} = JSON.parse(options.body);
+            if (method === "query" && args[0] === "today_task" && args[1].task_id === id)
+              return Response.json({error:reason}, {status:400});
+          }
+          return request(url, options);
+        };
+      }, {id:running.task_id, reason:phoneError});
+      try {
+        await check();
+      } finally {
+        await phone.evaluate(() => { window.restoreTimelineFetch(); delete window.restoreTimelineFetch; });
+        await app.evaluate(() => { globalThis.restoreTimelineQuery(); delete globalThis.restoreTimelineQuery; });
+      }
+    };
+    const unsent = "刷新时还没发出的补充";
+    for (const p of [page, phone]) {
+      await panel(p).getByRole("button",{name:"补充要求",exact:true}).click();
+      await panel(p).getByLabel("补充要求").fill(unsent);
+    }
+    await failReads("Local query timed out", "个人对话尚未连接", async () => {
+      for (const p of [page, phone]) {
+        await expect(panel(p)).toContainText("正在重试",{timeout:12000});
+        await expect(panel(p).getByLabel("补充要求")).toHaveValue(unsent);
+        await expect(trace(p)).toHaveAttribute("open","");
+        await expect(trace(p)).toContainText("已返回 24 项");
+      }
+    });
+    writeFileSync(join(folder,"progress-next"),"");
+    for (const p of [page, phone]) {
+      await expect(trace(p)).toContainText("已返回 25 项",{timeout:12000});
+      await expect(panel(p)).not.toContainText("正在重试");
+      await expect(panel(p).getByLabel("补充要求")).toHaveValue(unsent);
+      await expect(trace(p)).toContainText("正在运行命令");
+      await expect(trace(p)).toHaveAttribute("open","");
+      await trace(p).locator(":scope > summary").scrollIntoViewIfNeeded();
+      await p.screenshot({path:join(output,(p===phone?surface:"desktop")+"-timeline.png")});
+    }
+    await failReads("个人对话已切换", "这项任务或交付已不可用", async () => {
+      for (const p of [page, phone]) {
+        await expect(panel(p)).toContainText("暂时无法读取",{timeout:12000});
+        await expect(trace(p)).toHaveCount(0);
+        await expect(panel(p).getByLabel("补充要求")).toHaveCount(0);
+      }
+    });
+    for (const p of [page, phone]) {
+      await panel(p).getByRole("button",{name:"刷新任务"}).click();
+      await expect(trace(p)).toContainText("已返回 25 项");
+      await expect(panel(p).getByLabel("补充要求")).toHaveCount(0);
+    }
+    console.log("PASS transient query errors keep the draft and resume polling, but a missing task or changed owner clears it");
+    assert.equal(requests.length, seenRequests);
+    writeFileSync(join(folder,"progress-end"),"");
+    for (const p of [page, phone]) {
+      await expect(panel(p)).toContainText("TIMELINE_REPORT",{timeout:20000});
+      await expect(trace(p)).toContainText("已返回 26 项");
+      await p.getByRole("button",{name:"关闭详情"}).click();
+      await p.locator(".day-switch").getByRole("button",{name:"对话",exact:true}).click();
+    }
+    assert.ok(!JSON.stringify(requests).includes("PRIVATE_TIMELINE"));
+    console.log("PASS live tool progress on desktop and paired phone, latest 20, reconnected without replay or another turn");
+
+    await composer.fill("/agents cc on"); await composer.press("Enter");
+    await expect.poll(() => JSON.parse(readFileSync(env.AGENT_SETTINGS_PATH,"utf8")).external_agents?.cc?.enabled).toBe(true);
+    await composer.fill("请检查子代理进展"); await sendButton.click();
+    await approveUntil(() => existsSync(join(ccBin,"started")), 30000);
+    const childTask = await page.evaluate(async () => (await window.astra.bootstrap()).sessions.find(s => s.personal)
+      .info.work_items.tasks.find(t => t.title.includes("对子代理的结果做交叉检查")));
+    for (const p of [page, phone]) {
+      await current(p);
+      await p.locator(".today-row",{hasText:"对子代理的结果做交叉检查"}).click();
+      const summary = trace(p).locator(":scope > summary");
+      await expect(summary).toContainText("子代理 1 · 已发起");
+      await summary.click();
+      await expect(trace(p).locator(".run-step")).toHaveCount(6);
+      await expect(trace(p)).toContainText("子代理 1 · 读取 检查.md");
+      await expect(trace(p)).toContainText("子代理 2 · 修改 检查.md");
+      await expect(trace(p)).toContainText("这次请求未获允许");
+      await expect(panel(p)).not.toContainText(/PRELIMINARY|暂无步骤回报/);
+      const live = await p.evaluate(id => window.astra.query("today_task",{task_id:id}),childTask.task_id);
+      assert.ok(!/HIDDEN_|PRIVATE_TIMELINE|PRELIMINARY/.test(JSON.stringify(live)));
+      assert.equal(live.attempts[0].progress.returned, 4);
+      await summary.scrollIntoViewIfNeeded();
+      await p.screenshot({path:join(output,(p===phone?surface:"desktop")+"-children.png")});
+    }
+    writeFileSync(join(ccBin,"go"),"");
+    for (const p of [page, phone]) {
+      await expect(panel(p)).toContainText("Final answer",{timeout:20000});
+      await expect(trace(p)).toContainText("USD 0.50");
+      await expect(trace(p)).toContainText("已返回 5 项");
+      await expect(panel(p)).not.toContainText(/HIDDEN_|PRELIMINARY/);
+      await p.getByRole("button",{name:"关闭详情"}).click();
+      await p.locator(".day-switch").getByRole("button",{name:"对话",exact:true}).click();
+    }
+    assert.equal(readFileSync(join(ccBin,"calls.jsonl"),"utf8").trim().split("\n").length,1);
+    assert.ok(!/HIDDEN_BODY|HIDDEN_ARGUMENT|PRELIMINARY/.test(JSON.stringify(requests)));
+    console.log("PASS direct Claude children stay separate and only the last background result becomes a report");
+  }
   // The person has a reply written again, and the thread goes on in that version under another identity. What it hands
   // over there is its own as before: asked for once, and the conversation doing it can be taken over.
   await page.getByRole('button', { name: 'Lyra', exact: true }).click();
@@ -355,7 +751,11 @@ try {
   await expect(earlier).toContainText('在另一个回复版本里');
   await page.screenshot({ path: join(output, 'versions-today.png') });
   await earlier.click();
-  await expect(page.locator('.task-report')).toContainText('HANDED_FILE_WRITTEN');
+  await expect(panel(page)).toContainText('SECOND_WITH_SOURCES');
+  await expect(panel(page).getByRole("button",{name:"请 Lyra 复核"})).toHaveCount(0);
+  await panel(page).getByRole("button", {name:/第 1 版/}).click();
+  await expect(panel(page)).toContainText('HANDED_FILE_WRITTEN');
+  await expect(panel(page)).toContainText("请补充两个来源");
   await page.getByRole('button', { name: '关闭详情' }).click();
   await page.locator('.day-switch').getByRole('button', { name: '对话', exact: true }).click();
   await versioned.getByRole('button', { name: '打开' }).click();
@@ -369,7 +769,9 @@ try {
   failure = error; console.error(error);
   if (app) { try { const p = await app.firstWindow(); await p.screenshot({ path: join(output, 'failure.png') }); console.error((await p.locator('body').innerText()).slice(-4000)); } catch { /* best effort */ } }
 } finally {
-  releaseCopy();
+  releaseCopy(); releaseReview(); releaseReturn();
+  writeFileSync(join(ccBin,"go"),"");
+  for (const name of ["progress-next","progress-end"]) writeFileSync(join(folder, name), "");
   await mobile?.close();
   if (app) { await Promise.race([app.close(), new Promise(done => setTimeout(done, 15000))]).catch(() => {}); await terminate(app).catch(() => {}); }
   model.close();

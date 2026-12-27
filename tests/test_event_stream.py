@@ -215,3 +215,19 @@ def test_replay_vision_preprocess_handles_missing_fields():
         "protected_local_images": 0,
         "unprotected_external_images": 0,
     }
+
+
+def test_replayed_approval_keeps_explicit_ownership_even_with_duplicate_call_ids(tmp_path):
+    path = tmp_path / "events.db"
+    stream = RuntimeEventStream(path)
+    call = stream.publish({"type": "tool_calls", "owner_task": "one",
+                           "calls": [{"id": "same", "name": "write_file", "arguments": {"content": "private"}}]})
+    for request, task in (("foreground", "one"), ("worker", "")):
+        stream.publish({"type": "tool_approval_request", "request_id": request, "call_id": "same",
+                        "tool_name": "write_file", "choices": ["once", "deny"], "owner_task": task})
+    replayed = RuntimeEventStream(path).replay(0)
+    assert replayed[0]["owner_task"] == call["owner_task"]
+    assert replayed[0]["calls"] == [{"id": "same", "name": "write_file"}]
+    assert [(event["request_id"], event["owner_task"]) for event in replayed[1:]] == [
+        ("foreground", "one"), ("worker", ""),
+    ]

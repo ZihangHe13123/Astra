@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from agent.runtime.async_io import durable_io
+from agent.runtime.context_compressor import _is_synthetic_user_turn
+from agent.runtime.message_source import PERSON_WITHIN_TURN
 from agent.runtime.memory import CORE_SCOPES, MemoryStore, current_workspace_key
 from agent.runtime.session_handoff import generate_handoff, save_handoff, _redact
 from agent.runtime.skill_curation import MAX_ITEMS, SkillCurator, format_curation
@@ -67,9 +69,9 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         if str(getattr(agent, "_source_tracking_workdir", Path.cwd)().resolve()) != pending["batch"]["workspace"]:
             raise ValueError("The skill review workspace changed. Read a fresh snapshot.")
         current = user_turn()
-        if not current or turn_key(current) == pending["turn"] or current.get("provenance") in {
-            "command_workflow", "session_wakeup", "goal_continuation", "background_completion",
-        }:
+        # Peers, wakeups and other runtime deliveries can also use the user role.
+        synthetic = _is_synthetic_user_turn(current) and current.get("provenance") not in PERSON_WITHIN_TURN
+        if not current or turn_key(current) == pending["turn"] or synthetic:
             raise ValueError("Finish the proposal and wait for the next user decision before applying")
         learned = LearnedSkills(agent.skill_store)
         with learned.locked():

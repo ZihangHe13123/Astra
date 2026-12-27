@@ -4,7 +4,7 @@ import type { SessionState } from "@astra/ui-core/session-state";
 import { maskSecrets } from "@astra/ui-core/secret-mask";
 import { withoutLocalPaths } from "../phone-view.js";
 import { RunLink } from "./background-runs.js";
-import { byItem, mergeDay, rowKey, sections, stateLabel, type Day, type LiveRequest, type Period, type TaskTarget, type TodayRow, type workCounts } from "./today-view.js";
+import { byItem, reportPreview, mergeDay, rowKey, sections, stateLabel, workerLabel, type Day, type LiveRequest, type Period, type TaskTarget, type TodayRow, type workCounts } from "./today-view.js";
 import type { WorkItems } from "./work-items.js";
 import "./today.css";
 
@@ -110,7 +110,7 @@ export function TodayPage({ visible, offline, period, setPeriod, personal, items
     const task = r.kind === "task";
     const message = !task && messages.get(r.id);
     const summary = message && r.personal ? taken(message.content.slice(0, 1000)).slice(0, 200) : r.summary;
-    const name = task ? r.agent === "cc" ? "Claude Code" : r.agent === "antigravity" ? "Antigravity" : r.title === r.with ? "项目对话" : r.with : "";
+    const name = task ? workerLabel(r) : "";
     const warning = groups.attention.includes(r);
     const Icon = warning ? AlertCircle : task ? FileText : r.state === "completed" ? Check : Clock3;
     return <div className="today-entry" key={rowKey(r)} data-state={r.state}>
@@ -120,7 +120,7 @@ export function TodayPage({ visible, offline, period, setPeriod, personal, items
         else setChosen(chosen === r.id ? undefined : r.id);
       }}>
         <Icon size={17}/><span><strong>{r.title}</strong><small>{[name, stateLabel(r), r.unread && "未读"].filter(Boolean).join(" · ")}</small>
-          {summary && <span className="today-summary">{summary}</span>}</span>
+          {summary && <span className="today-summary">{task ? reportPreview(summary) : summary}</span>}</span>
         <span className="today-end"><time>{current && r.stamp.startsWith(data?.date.slice(5).replace("-", "/") ?? "") ? r.stamp.slice(6) : r.stamp}</time>
           <small>{task ? r.delivery_id ? "查看交付" : "查看任务" : message ? "回到原文" : chosen === r.id ? "收起" : "查看摘要"}</small></span>
         <ChevronRight size={14}/>

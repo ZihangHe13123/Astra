@@ -17,9 +17,9 @@ from urllib.parse import unquote
 
 from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .learning_scope import learning_scope, scope_key
-from .skill_learning import MAX_TREE_CHARS, LearnedSkills, _digest, _now
+from .skill_learning import MAX_TREE_CHARS, LearnedSkills, _digest, _matches_version, _now, _old_text
 from .skill_provenance import library_id
-from .skills import SkillStore, SkillTooLarge
+from .skills import SkillStore, SkillTooLarge, read_skill_text
 from .sqlite_snapshot import preview_sqlite
 
 logger = logging.getLogger(__name__)
@@ -93,6 +93,12 @@ def note_use(store: SkillStore, name: str, event: str, workspace: Path | None = 
         logger.debug("Skill usage was not recorded", exc_info=True)
 
 
+def flag_matches(flag: dict, text: str) -> bool:
+    if "exact_attachments" not in flag and not flag.get("review"):
+        text = _old_text(text)
+    return hashlib.sha256(text.encode()).hexdigest() == flag["digest"]
+
+
 def mark_problem(store: SkillStore, name: str, note: str, *, file_path: str = "SKILL.md",
                  session: str = "", workspace: Path | None = None) -> str:
     name = store._validate_name(name)
@@ -106,13 +112,16 @@ def mark_problem(store: SkillStore, name: str, note: str, *, file_path: str = "S
         raise ValueError("Choose a file in the selected skill.")
     contents = store.view(name, file_path, workspace=workspace)
     issue = {"id": uuid.uuid4().hex[:12], "file": Path(file_path).as_posix(), "note": note.strip(),
-             "digest": hashlib.sha256(contents.encode()).hexdigest(), "at": _now(), "session": session}
+             "digest": hashlib.sha256(contents.encode()).hexdigest(), "exact_attachments": True,
+             "at": _now(), "session": session}
 
     def add(row: dict) -> None:
         flags = row.setdefault("flags", [])
         for flag in flags:
-            if not flag.get("review") and all(flag[key] == issue[key] for key in ("file", "note", "digest")):
+            if (not flag.get("review") and flag["file"] == issue["file"] and flag["note"] == issue["note"]
+                    and flag_matches(flag, contents)):
                 issue["id"] = flag["id"]
+                flag.update(digest=issue["digest"], exact_attachments=True)
                 return
         flags.append(issue)
 
@@ -283,7 +292,7 @@ def _user_documents(folder: Path, details: bool) -> tuple[dict[str, str], dict[s
             raise SkillTooLarge("Skill exceeds inspection budget")
         key = document.relative_to(folder).as_posix()
         if document.suffix.lower() == ".md":
-            files[key] = document.read_text(encoding="utf-8")
+            files[key] = read_skill_text(document, key)
         else:
             assets[key] = hashlib.sha256(document.read_bytes()).hexdigest()
     return files, assets
@@ -350,7 +359,7 @@ def inspect_skills(store: SkillStore, workspace: Path | None = None, tools: Coll
                 digest = _digest(files)
                 if not meta.get("digest") or not meta.get("scope") or not isinstance(meta.get("sources"), list):
                     issues.append({"kind": "incomplete_record", "file": "SKILL.md"})
-                elif digest != meta["digest"]:
+                elif not _matches_version(files, meta, digest=digest):
                     issues.append({"kind": "external_change", "file": "SKILL.md"})
             else:
                 files, assets = _user_documents(folder, details)
@@ -377,7 +386,7 @@ def inspect_skills(store: SkillStore, workspace: Path | None = None, tools: Coll
                     target = store._target(name, flag["file"])
                     if target.is_file() and target.resolve() == target.absolute():
                         body = store.view(name, flag["file"], workspace=workspace, management=management)
-                if body is None or hashlib.sha256(body.encode()).hexdigest() == flag["digest"]:
+                if body is None or flag_matches(flag, body):
                     issues.append({"kind": "flag", "file": flag["file"], "value": flag["note"], "id": flag["id"]})
             for path, body in files.items():
                 if path.lower().endswith(".md"):

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import time
 
@@ -297,10 +298,59 @@ def test_shell_that_does_not_start_is_not_reported_as_the_command_timing_out(mon
     asyncio.run(scenario())
 
 
+def test_incomplete_input_is_never_evaluated_and_the_pty_is_reset(monkeypatch):
+    class DroppedBytes(_FakeProcess):
+        def receive(self, script):
+            if "__astra_cmd=" not in script:
+                super().receive(script)
+                return
+            assert "eval" not in script
+            marker = re.findall(r"(__ASTRA_WSL_PTY_RESULT_[0-9a-f]+__:)", script)[-1]
+            self.stdout.feed_data(f"{marker}3\n".encode())
+
+    processes = _spawning(monkeypatch, DroppedBytes, _FakeProcess)
+
+    async def scenario():
+        shell = PersistentWslShell(["fake-script", "bash"], workdir=".", timeout=1, max_output_bytes=5000)
+        try:
+            with pytest.raises(RuntimeError, match="incomplete"):
+                await shell.execute("printf %s " + "a" * 10240)
+            assert processes[0].returncode is not None
+            assert (await shell.execute("pwd"))["output"] == "/workspace"
+        finally:
+            await shell.close()
+
+    asyncio.run(scenario())
+
+
 _REAL_PTY = pytest.mark.skipif(
     sys.platform != "darwin",
     reason="runs the real persistent Bash PTY; its hangup behaviour was checked on macOS only",
 )
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("script"), reason="requires script and a local Bash PTY")
+@pytest.mark.parametrize("noediting", [True, False])
+def test_long_command_crosses_a_real_terminal_without_changing_its_mode(tmp_path, noediting):
+    async def scenario():
+        bash = ["/bin/bash", "--noprofile", "--norc", *(["--noediting"] if noediting else []), "-i"]
+        args = (["script", "-q", "/dev/null", *bash] if sys.platform == "darwin"
+                else ["script", "-qfec", shlex.join(bash), "/dev/null"])
+        shell = PersistentWslShell(args, workdir=str(tmp_path), timeout=3, max_output_bytes=32_000, environment="posix")
+        (tmp_path / "inner").mkdir()
+        content = "A" * 10240 + "尾部"
+        try:
+            before = await shell.execute("cd inner && test -t 0 && stty -g")
+            assert before["exit_code"] == 0 and before["output"]
+            result = await shell.execute(f"export LONG_VALUE='{content}'; printf %s \"$LONG_VALUE\"; false")
+            assert result["exit_code"] == 1 and not result.get("shell_reset"), result.get("error")
+            assert result["output"] == content
+            after = await shell.execute('test -t 0 && test "${PWD##*/}" = inner && test -n "$LONG_VALUE" && stty -g')
+            assert after["exit_code"] == 0 and after["output"] == before["output"]
+        finally:
+            await shell.close()
+
+    asyncio.run(scenario())
 
 
 def _late_writer(started, late, delay: float) -> str:

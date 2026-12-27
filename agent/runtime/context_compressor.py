@@ -8,15 +8,16 @@ Algorithm:
   5. Sanitize orphaned tool-call / tool-result pairs
 """
 
+import copy
 import json
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from .llm import LLMClient
-from .message_source import PERSON_WITHIN_TURN
+from .message_source import PERSON_WITHIN_TURN, RUNTIME_TURN_STARTS
 from .token_estimator import estimate_value_tokens
 from .tool_execution import TOOL_RESULT_HEADER
 
@@ -26,7 +27,6 @@ _SYNTHETIC_USER_PREFIXES = (
     "[SYSTEM-DELIVERED SUBAGENT RESULT",
     "[SYSTEM-DELIVERED COMPRESSION RECAP",
     "[SYSTEM-SUPPLIED TRANSIENT INSTRUCTION]",
-    "[通知 ",
 )
 
 
@@ -40,11 +40,11 @@ def _is_synthetic_user_turn(message: dict) -> bool:
     if message.get("role") != "user":
         return False
     provenance = str(message.get("provenance") or "").strip().lower()
-    if provenance and provenance != "user":
-        return True
     metadata = message.get("metadata")
     if isinstance(metadata, dict) and metadata.get("synthetic") is True:
         return True
+    if provenance:
+        return provenance != "user"
     content = message.get("content", "")
     if isinstance(content, list):
         content = " ".join(
@@ -52,7 +52,25 @@ def _is_synthetic_user_turn(message: dict) -> bool:
             for part in content
         )
     text = str(content).lstrip()
-    return any(text.startswith(prefix) for prefix in _SYNTHETIC_USER_PREFIXES)
+    return text.startswith(_SYNTHETIC_USER_PREFIXES) or (
+        text.startswith("[通知 ") and "]: " in text.partition("\n")[0]
+    )
+
+
+def starts_compaction_turn(message: dict) -> bool:
+    """The request that initiated work, independent of who supplied it."""
+    if message.get("role") != "user":
+        return False
+    if str(message.get("provenance") or "") in RUNTIME_TURN_STARTS:
+        return True
+    meta = message.get("_meta")
+    if isinstance(meta, dict) and meta.get("type") == "reasoning_context":
+        return False
+    text = message.get("content")
+    if isinstance(text, str) and text.startswith(SUMMARY_PREFIX):
+        return False
+    return not _is_synthetic_user_turn(message)
+
 
 SUMMARY_PREFIX = (
     "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
@@ -235,6 +253,7 @@ class _Plan(NamedTuple):
     existing_summary: str | None
     summary_budget: int
     summary_input_chars: int
+    summary_input_tokens: int | None
 
 
 def from_conversation(prompt_tokens: Any = None, cached_tokens: Any = None) -> dict[str, Any]:
@@ -250,7 +269,8 @@ class PreparedCompaction:
 
     ``summary`` replaces compaction-input messages ``start`` to ``end`` of the ``size`` the
     plan was made on; ``carried`` is what later summaries build on once it is applied.
-    ``report`` is what the compaction says of the summary then.
+    ``report`` is what the compaction says of the summary then. ``split`` is the request of a
+    turn that ``end`` falls inside: it is kept in front of what stays of its work.
     """
     summary: str
     carried: str
@@ -258,6 +278,7 @@ class PreparedCompaction:
     end: int
     size: int
     report: dict[str, Any] = field(default_factory=from_conversation)
+    split: int | None = None
 
     def __post_init__(self) -> None:
         # Older versions could save an empty checkpoint. Session restore discards invalid drafts.
@@ -293,12 +314,15 @@ class ContextCompressor:
 
     async def compress(self, messages: list[dict], max_prompt_tokens: int,
                        force: bool = False, *, preserve_on_failure: bool = False,
-                       replay: dict | None = None) -> list[dict]:
+                       replay: dict | None = None,
+                       fallback_fits: Callable[[list[dict]], bool] | None = None) -> list[dict]:
         """Compress messages by summarizing middle turns. Returns new message list.
 
         ``replay`` is the conversation's last sent request extended to now
         (``AgentContext.summary_replay``); the summary is asked for after it, so the
         provider's cached prefix covers most of the summary request.
+        When the model could not summarize, ``fallback_fits`` checks the proposed
+        truncation before it can replace any history or publish a compaction.
         """
         if force:
             self._failure_cooldown_until = 0.0
@@ -313,17 +337,24 @@ class ContextCompressor:
         compress_start, compress_end, split_turn_start = plan.start, plan.end, plan.split
         turns, turn_prefix = plan.turns, plan.turn_prefix
         summary_budget, summary_input_chars = plan.summary_budget, plan.summary_input_chars
+        summary_input_tokens = plan.summary_input_tokens
         trigger = "manual" if force else "auto"
         self._dispatch_pre_compact(source_messages, plan, trigger)
 
         # Publish the new summary only after both the history and any split turn succeed.
         body = self._previous_summary or "No prior history."
-        if turns:
-            body = await self._generate_summary(
-                turns, max_tokens=summary_budget, max_input_chars=summary_input_chars, replay=replay,
+        whole = False
+        if turns or (turn_prefix and replay is not None):
+            written = await self._generate_summary(
+                turns, max_tokens=summary_budget, max_input_chars=summary_input_chars,
+                max_input_tokens=summary_input_tokens, replay=replay, inside_turn=bool(turn_prefix),
             )
+            # Asked for after the conversation itself, one summary covers the start of a split turn too.
+            whole = self.summary_report.get("source") == "conversation"
+            if turns or whole:
+                body = written
         earlier = body if turns and body else self._previous_summary
-        if body and turn_prefix:
+        if body and turn_prefix and not whole:
             old = None
             if not turns and self._previous_summary:
                 body, old = _separate_turn_prefix(body)
@@ -331,12 +362,15 @@ class ContextCompressor:
                 turn_prefix,
                 max_tokens=max(64, summary_budget // 2),
                 max_input_chars=max(256, summary_input_chars // 2),
+                max_input_tokens=None if summary_input_tokens is None else summary_input_tokens // 2,
                 old=old,
             )
             body = body + _SPLIT_TURN_SEPARATOR + prefix_summary if prefix_summary else None
-            # The start of a turn too long to keep whole is always summarized from a transcript.
-            self.summary_report = ({**self.summary_report, "turn_excerpt": True} if turns
-                                   else {"source": "excerpt", "reason": "turn"})
+            if not self.summary_report:
+                # No summary of the conversation itself was asked for: there was no request to repeat,
+                # or a summary failed a moment ago.
+                self.summary_report = {"source": "excerpt", "reason": "changed" if replay is None else "failed"}
+        fallback = not body
         if not body:
             if not force or preserve_on_failure:
                 logger.info("Summary unavailable; preserving history")
@@ -358,10 +392,13 @@ class ContextCompressor:
             body = "\n\n".join(parts)
             self.summary_report = {"source": "none"}
 
-        self._previous_summary = body
         summary = f"{SUMMARY_PREFIX}\n{body}"
-        return self._assemble(source_messages, compress_start, compress_end, split_turn_start, summary,
-                              max_prompt_tokens=max_prompt_tokens, trigger=trigger)
+        compressed = self._assemble(
+            source_messages, compress_start, compress_end, split_turn_start, summary,
+            max_prompt_tokens=max_prompt_tokens, trigger=trigger, carried=body,
+            fallback_fits=fallback_fits if fallback else None,
+        )
+        return messages if compressed is None else compressed
 
     def planned_gain(self, messages: list[dict], max_prompt_tokens: int) -> int:
         """About how many tokens a compaction of ``messages`` would take off, from its plan alone.
@@ -390,29 +427,25 @@ class ContextCompressor:
         Only from ``replay`` (the conversation's last request repeated, read from the provider's
         cache): a transcript would be read whole at the full price, which is what writing it ahead
         is meant to save. Nothing of this compressor changes until ``apply_prepared``. None when
-        there is nothing to summarize, the history ends inside a turn, or the replay is not used;
-        the log says which.
+        there is nothing to summarize or the replay is not used; the log says which.
         """
         if time.monotonic() < self._failure_cooldown_until:
             logger.info("Idle summary not written: a summary failed less than %d s ago", _SUMMARY_FAILURE_COOLDOWN)
             return None
         source_messages = self._without_recaps(messages)
         plan = self._plan(source_messages, max_prompt_tokens)
-        if plan is None or not plan.turns:
+        if plan is None or not (plan.turns or plan.turn_prefix):
             logger.info("Idle summary not written: nothing to summarize before the part kept word for word")
-            return None
-        if plan.split is not None:
-            logger.info("Idle summary not written: the part kept word for word starts inside the last turn")
             return None
         draft = ContextCompressor(self.llm, self.tail_token_budget, self.summary_max_tokens)
         draft._previous_summary = self._previous_summary or plan.existing_summary
         body = await draft._generate_summary(plan.turns, max_tokens=plan.summary_budget,
                                              max_input_chars=plan.summary_input_chars,
-                                             replay=replay, replay_only=True)
+                                             replay=replay, replay_only=True, inside_turn=plan.split is not None)
         if not body:
             return None
         return PreparedCompaction(f"{SUMMARY_PREFIX}\n{body}", body, plan.start, plan.end, len(source_messages),
-                                  draft.summary_report)
+                                  draft.summary_report, plan.split)
 
     def apply_prepared(self, prepared: PreparedCompaction, messages: list[dict],
                        max_prompt_tokens: int) -> list[dict] | None:
@@ -424,13 +457,14 @@ class ContextCompressor:
         source_messages = self._without_recaps(messages)
         if len(source_messages) < prepared.size or self._protect_head_size(source_messages) != prepared.start:
             return None
-        plan = _Plan(prepared.start, prepared.end, None, source_messages[prepared.start:prepared.end], [],
-                     None, 0, 0)
+        split = prepared.split
+        plan = _Plan(prepared.start, prepared.end, split,
+                     source_messages[prepared.start:prepared.end if split is None else split],
+                     [] if split is None else source_messages[split:prepared.end], None, 0, 0, None)
         self._dispatch_pre_compact(source_messages, plan, "idle")
-        self._previous_summary = prepared.carried
         self._failure_cooldown_until = 0.0
-        return self._assemble(source_messages, prepared.start, prepared.end, None, prepared.summary,
-                              max_prompt_tokens=max_prompt_tokens, trigger="idle")
+        return self._assemble(source_messages, prepared.start, prepared.end, split, prepared.summary,
+                              max_prompt_tokens=max_prompt_tokens, trigger="idle", carried=prepared.carried)
 
     def _without_recaps(self, messages: list[dict]) -> list[dict]:
         # A recap is a request-local attention aid, not durable conversation
@@ -472,7 +506,8 @@ class ContextCompressor:
         return _Plan(compress_start, compress_end, split_turn_start, turns, turn_prefix,
                      summary_body if summary_idx is not None else None,
                      self._summary_output_budget(max_prompt_tokens),
-                     self._summary_input_chars_budget(max_prompt_tokens))
+                     self._summary_input_chars_budget(max_prompt_tokens),
+                     max_prompt_tokens // 2 if max_prompt_tokens > 0 else None)
 
     def _dispatch_pre_compact(self, source_messages: list[dict], plan: _Plan, trigger: str) -> None:
         n = len(source_messages)
@@ -490,7 +525,8 @@ class ContextCompressor:
 
     def _assemble(self, source_messages: list[dict], compress_start: int, compress_end: int,
                   split_turn_start: int | None, summary: str, *, max_prompt_tokens: int,
-                  trigger: str) -> list[dict]:
+                  trigger: str, carried: str,
+                  fallback_fits: Callable[[list[dict]], bool] | None = None) -> list[dict] | None:
         """Phases 3 and 4: the summary in place of the summarized messages, then cleanup."""
         n = len(source_messages)
         compressed = [msg.copy() for msg in source_messages[:compress_start]]
@@ -510,7 +546,10 @@ class ContextCompressor:
         for i in range(compress_end, n):
             compressed.append(source_messages[i].copy())
 
-        # Phase 4: Truncate large tool call args + sanitize tool pairs
+        # Truncation edits nested function arguments. A rejected fallback
+        # must leave the original calls untouched, including those in the tail.
+        if fallback_fits is not None:
+            compressed = copy.deepcopy(compressed)
         compressed = self._truncate_tool_args(compressed)
         compressed = self._sanitize_tool_pairs(compressed)
 
@@ -526,6 +565,11 @@ class ContextCompressor:
         if recap:
             compressed.append(recap)
 
+        if fallback_fits is not None and not fallback_fits(compressed):
+            logger.info("Truncation would not recover the request budget; preserving history")
+            self.summary_report = {}
+            return None
+        self._previous_summary = carried
         self.compression_count += 1
         if self.hooks is not None:
             self.hooks.dispatch_post_compact({
@@ -675,24 +719,26 @@ class ContextCompressor:
         """Return the retained-tail boundary and an optional split-turn start.
 
         A huge active turn may be split only at a complete message/tool group.
-        Its user request and early work receive a second dedicated summary.
+        Its early work is summarized and its user request is kept, so both the
+        request and what follows the cut count against the budget. Sizes are
+        estimated tokens, not characters: one character of Chinese is about a
+        token, and it takes about four of English.
         """
-        budget_tokens = (tail_budget_tokens if tail_budget_tokens is not None
-                         else self.tail_token_budget)
-        budget = budget_tokens * _CHARS_PER_TOKEN
+        budget = tail_budget_tokens if tail_budget_tokens is not None else self.tail_token_budget
         accumulated = 0
         latest_user = next(
             (i for i in range(len(messages) - 1, start - 1, -1)
-             if messages[i].get("role") == "user"
-             and not _is_synthetic_user_turn(messages[i])),
+             if starts_compaction_turn(messages[i])),
             start,
         )
+        request = estimate_value_tokens(messages[latest_user])
         for i in range(len(messages) - 1, start - 1, -1):
-            accumulated += self._msg_char_len(messages[i])
-            if accumulated >= budget and i > start:
+            accumulated += estimate_value_tokens(messages[i])
+            if i > start and accumulated + (request if i > latest_user else 0) >= budget:
                 aligned = self._align_tail_boundary(messages, i)
-                if aligned > latest_user:
+                if aligned > latest_user + 1:
                     return aligned, latest_user
+                # Nothing of the latest turn but its request comes before the cut.
                 return min(aligned, latest_user), None
         # Even when the configured tail budget can hold everything, a forced
         # or message-count compaction may still be needed. Compact only the
@@ -710,25 +756,16 @@ class ContextCompressor:
             return check
         return idx
 
-    @staticmethod
-    def _msg_char_len(msg: dict) -> int:
-        content = msg.get("content", "") or ""
-        if isinstance(content, str):
-            return len(content)
-        if isinstance(content, list):
-            return sum(len(p.get("text", "")) if isinstance(p, dict) else len(str(p)) for p in content)
-        return len(str(content))
-
     # ------------------------------------------------------------------
     # Active task extraction
     # ------------------------------------------------------------------
 
     @staticmethod
     def _extract_active_task_state(turns: list[dict]) -> str:
-        """Anchor the tool chain at the latest real user turn, even a one-character reply."""
+        """Anchor the tool chain at the latest initiating request, even a one-character reply."""
         for last_user_idx in range(len(turns) - 1, -1, -1):
             message = turns[last_user_idx]
-            if message.get("role") == "user" and not _is_synthetic_user_turn(message):
+            if starts_compaction_turn(message):
                 break
         else:
             return ""
@@ -737,7 +774,9 @@ class ContextCompressor:
         if isinstance(content, list):
             content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
         request = " ".join(str(content).split())[:300]
-        parts = ["User request: " + (request or "[no text]")]
+        source = str(message.get("provenance") or "")
+        label = f"Current task ({source})" if source in RUNTIME_TURN_STARTS else "User request"
+        parts = [label + ": " + (request or "[no text]")]
 
         # Collect tool results after the user request
         for msg in turns[last_user_idx + 1:]:
@@ -766,9 +805,16 @@ class ContextCompressor:
         *,
         max_tokens: int | None = None,
         max_input_chars: int | None = None,
+        max_input_tokens: int | None = None,
         replay: dict | None = None,
         replay_only: bool = False,
+        inside_turn: bool = False,
     ) -> str | None:
+        """The summary of ``turns``, asked for after the conversation itself when ``replay`` can be used.
+
+        With ``inside_turn`` the part being replaced ends inside the latest turn: a summary written
+        from the replay covers the start of that turn too, one from a transcript only ``turns``.
+        """
         # Check cooldown
         if time.monotonic() < self._failure_cooldown_until:
             return None
@@ -776,15 +822,16 @@ class ContextCompressor:
         output_tokens = self.summary_max_tokens if max_tokens is None else max_tokens
         self.summary_report = {"source": "excerpt", "reason": "changed"}
         if replay is not None:
-            summary = await self._summary_from_replay(replay, output_tokens, replay_only=replay_only)
+            summary = await self._summary_from_replay(replay, output_tokens, replay_only=replay_only,
+                                                      inside_turn=inside_turn)
             if summary is not None:
                 return _model_summary(summary)
-        if replay_only:
+        if replay_only or not turns:
             return None
 
         # The transcript may omit the start of a long tool chain. Include its request
         # as historical context, never as an instruction overriding the retained tail.
-        content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
+        content = self._format_turns_for_summary(turns, max_chars=max_input_chars, max_tokens=max_input_tokens)
         state = _cap_live_state(self._extract_active_task_state(turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
         prompt = "Create a structured checkpoint summary for continuity.\n\n"
         if self._previous_summary:
@@ -811,7 +858,7 @@ class ContextCompressor:
             return None
 
     async def _summary_from_replay(self, replay: dict, max_tokens: int, *,
-                                   replay_only: bool = False) -> str | None:
+                                   replay_only: bool = False, inside_turn: bool = False) -> str | None:
         """Ask for the summary right after the conversation itself, as last sent.
 
         The request repeats the last request byte for byte (system, tools, history),
@@ -840,12 +887,17 @@ class ContextCompressor:
             "Resolved Questions. "
             if self._previous_summary else ""
         )
+        started = (
+            "That part includes the earlier work on the latest user request: record what was done and "
+            "found for it, with the exact values the rest of the work needs. The request itself stays. "
+            if inside_turn else ""
+        )
         instruction = (
             "[Context checkpoint request from the runtime, not from the user]\n"
             "The older part of the conversation above is about to be replaced by a checkpoint "
             "summary that you write now; the most recent messages stay as they are. Do not call "
             "any tool and do not continue the task: reply with the summary only. "
-            f"{carry}Preserve enough detail for continuity. CRITICAL: '## Active Task' must "
+            f"{started}{carry}Preserve enough detail for continuity. CRITICAL: '## Active Task' must "
             "reflect the most recent unfulfilled request.\n\n"
             f"Use this exact structure:\n\n{_TEMPLATE}"
         )
@@ -903,10 +955,11 @@ class ContextCompressor:
         *,
         max_tokens: int,
         max_input_chars: int,
+        max_input_tokens: int | None = None,
         old: str | None = None,
     ) -> str | None:
-        """Summarize only the discarded prefix of an oversized active turn."""
-        content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
+        """Summarize only the discarded prefix of an oversized active turn, from a transcript."""
+        content = self._format_turns_for_summary(turns, max_chars=max_input_chars, max_tokens=max_input_tokens)
         merge_instruction = (
             "An earlier compaction already summarized the start of this turn; that summary comes first "
             "and the messages continue from where it ends. Write one summary that covers both and replaces it. "
@@ -938,6 +991,7 @@ class ContextCompressor:
         turns: list[dict],
         *,
         max_chars: int | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         lines = []
         for msg in turns:
@@ -972,11 +1026,13 @@ class ContextCompressor:
                     lines.append(f"[assistant] called: {name} {_format_call_arguments(arguments)}")
             else:
                 if _is_synthetic_user_turn(msg) and msg.get("provenance") not in PERSON_WITHIN_TURN:
-                    role = "runtime"
+                    source = msg.get("provenance")
+                    role = f"runtime task ({source})" if source in RUNTIME_TURN_STARTS else "runtime"
                 lines.append(f"[{role}] " + _head_tail(content, 800))
         char_budget = _SUMMARY_INPUT_CHARS_CEILING if max_chars is None else max(0, max_chars)
         text = "\n".join(lines)
-        if len(text) <= char_budget:
+        token_budget = float("inf") if max_tokens is None else max(0, max_tokens)
+        if len(text) <= char_budget and (max_tokens is None or estimate_value_tokens(text) <= token_budget):
             return text
         # Cap the summary prompt itself: an unbounded turn list can overflow
         # the model window before summarization even starts (the LLM then
@@ -984,14 +1040,18 @@ class ContextCompressor:
         # Keep the newest lines — they are most relevant to the active task,
         # and iterative compaction already carries older history in the
         # previous summary.
+        # Characters bound the call's cost, tokens what a small window holds:
+        # four characters of English to a token, but only one of Chinese.
         kept: list[str] = []
-        used = 0
+        used = tokens = 0
         for line in reversed(lines):
             cost = len(line) + 1
-            if used + cost > char_budget:
+            line_tokens = estimate_value_tokens(line) + 1
+            if used + cost > char_budget or tokens + line_tokens > token_budget:
                 break
             kept.append(line)
             used += cost
+            tokens += line_tokens
         kept.reverse()
         omitted = len(lines) - len(kept)
         return (

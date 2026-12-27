@@ -9,7 +9,7 @@ import time
 from agent.cli.followup_preferences import assistance_level, followup_disabled
 from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
 
-from .delivery import MAX_AGE, THREAD_BUSY_SECONDS, JobDelivery, push_message
+from .delivery import THREAD_BUSY_SECONDS, JobDelivery, push_message
 from .store import THREAD_TARGET, JobStore
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ def read(store: JobStore, run_id: str) -> None:
         mark_viewed(db, run_id, time.time())
 
 
-async def deliver(delivery: JobDelivery, push: dict, now: float, quiet: float | None) -> int:
+async def deliver(delivery: JobDelivery, push: dict, now: float, quiet: float | None, expires_at: float) -> int:
     store = delivery.store
     run_id, target = push["run_id"], push["target"]
     # Thread and desktop retries keep the same due time so the thread runs first.
@@ -92,13 +92,13 @@ async def deliver(delivery: JobDelivery, push: dict, now: float, quiet: float | 
         return await finish("failed", "personal only")
     if followup_disabled(push["spec"]):
         return await finish("failed", "followups disabled")
-    if not push["spec"].get("assistance") and await asyncio.to_thread(
-            store.followup_closed, push["spec"]["followup_id"], run_id):
-        return await finish("failed", "followup closed")
-    if now - push["created_at"] > MAX_AGE:
+    if not push["spec"].get("assistance") and (blocker := await asyncio.to_thread(store.followup_blocker, push)):
+        return await finish("failed", blocker)
+    if now > expires_at:
         return await finish("failed", "expired")
     if quiet is not None:
-        return await finish("pending", "quiet hours", quiet)
+        await asyncio.to_thread(store.defer_push, run_id, target, quiet, now)
+        return 0
     if target == THREAD_TARGET and not delivery.thread:
         return await finish("pending", "waiting for personal host", retry_at)
     idle = delivery.idle_personal if target == THREAD_TARGET and push["spec"].get("assistance") else None
@@ -112,10 +112,11 @@ async def deliver(delivery: JobDelivery, push: dict, now: float, quiet: float | 
         started = time.monotonic()
         intro = await prepare(store, run_id, now, idle)
         now += time.monotonic() - started
-        if now - push["created_at"] > MAX_AGE:
+        if now > expires_at:
             return await finish("failed", "expired")
         if quiet := quiet_until(await asyncio.to_thread(quiet_hours, store.home), now):
-            return await finish("pending", "quiet hours", quiet)
+            await asyncio.to_thread(store.defer_push, run_id, target, quiet, now)
+            return 0
         if idle() is None:
             return await finish("pending", "waiting for personal thread", retry_at)
     try:

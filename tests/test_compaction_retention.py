@@ -67,7 +67,7 @@ def recap(messages):
 def test_short_request_overrides_an_older_request_in_the_retained_tail(latest):
     earlier = "已经验收通过，可以把这次的改动提交并推送到远端 main。"
     history = [user("检查项目"), assistant("检查完毕。"), user(earlier), assistant("收到。"), user(latest)]
-    messages = compress(ContextCompressor(SummaryLLM(), tail_token_budget=6), history)
+    messages = compress(ContextCompressor(SummaryLLM(), tail_token_budget=20), history)
     assert messages[-4:-1] == history[-3:]
     assert f"User request: {latest}\n" in recap(messages)
     assert earlier not in recap(messages)

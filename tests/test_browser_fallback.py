@@ -14,6 +14,8 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from agent.runtime.browser_session import (
     BackendCapabilities,
     BrowserMode,
@@ -156,6 +158,19 @@ class TestFallbackLadder:
         assert "cdp rung" in out
         assert "B" * 100 in out
         assert len(backend.navigate_calls) == 1
+
+    def test_short_static_result_is_useful_when_no_interactive_rung_exists(self, tmp_path):
+        reg, _ = self._make_registry(StaticOnlyBackend("任务已完成。"), tmp_path)
+        for _ in range(2):
+            result = run(reg.execute("browser_extract", {"url": "https://example.org/status"}))
+            assert not result.get("error") and result["output"] == "任务已完成。"
+
+    @pytest.mark.parametrize("reply", ["", "  ", "[Browser Error] no page", "[CDP Error] no page",
+                                       "  [Extract Error] timed out"])
+    def test_empty_or_failed_static_extract_cannot_be_returned_as_content(self, tmp_path, reply):
+        reg, _ = self._make_registry(StaticOnlyBackend(reply), tmp_path)
+        result = run(reg.execute("browser_extract", {"url": "https://example.org/status"}))
+        assert result["error"] and not result["output"]
 
     def test_static_and_cdp_fail_escalates_to_screenshot(self, tmp_path):
         """Static too short + CDP too short → screenshot."""
@@ -423,3 +438,26 @@ def test_browser_connect_rejects_remote_before_discovery_and_closes_tab(tmp_path
         assert not session.tabs and not session.current_tab_id
     discover.assert_not_awaited()
     targets.assert_not_awaited()
+
+
+def test_navigation_error_does_not_extract_a_previous_page_or_screenshot(tmp_path, monkeypatch):
+    from agent.runtime import cdp_backend as cdp
+
+    async def scenario():
+        monkeypatch.setattr(cdp, "interactive_dependency_available", lambda: True)
+        backend = cdp.CdpBrowserBackend("/unused")
+        conn = cdp.CdpConnection("/unused", page_ws_url="ws://fixture")
+        conn.send = AsyncMock(return_value={"errorText": "net::ERR_NAME_NOT_RESOLVED"})
+        backend.extract = AsyncMock(return_value="")
+        backend.ensure_connection = AsyncMock(return_value=conn)
+        backend.interactive_state = AsyncMock(return_value=("https://other.test/", "old", "previous page" * 50))
+        backend.interactive_screenshot = AsyncMock(return_value="/unused.png")
+        registry = ToolRegistry()
+        register_browser_tools(registry, manager=BrowserSessionManager(path=tmp_path / "browser.db"), backend=backend)
+        for name in ["browser_open", "browser_extract"]:
+            result = await registry.execute(name, {"url": "https://93.184.216.34/page"})
+            assert "ERR_NAME_NOT_RESOLVED" in result["error"] and not result["output"]
+        backend.interactive_state.assert_not_awaited()
+        backend.interactive_screenshot.assert_not_awaited()
+
+    run(scenario())

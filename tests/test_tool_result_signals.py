@@ -250,7 +250,7 @@ def test_a_used_up_limit_refuses_one_more_call_and_says_the_next_ends_the_turn()
     registry = _limited_registry(saved, [])
     agent = ReActAgent("agent", llm, registry, max_iterations=6)
     # Keep the tool offered so the test reaches the execution limit itself.
-    agent._available_tool_schemas = lambda *_args: registry.to_openai_tools()
+    agent._available_tool_schemas = lambda *_args, apply=True: registry.to_openai_tools()
 
     events = _turn(agent, None)
 

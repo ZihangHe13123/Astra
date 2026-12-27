@@ -160,7 +160,8 @@ def test_replacement_after_open(bundle):
             v.decode()
 
 
-def test_admission_atomic_busy_dedup_and_cleanup(bundle, tmp_path):
+@pytest.mark.parametrize("selected", [False, True])
+def test_admission_atomic_busy_dedup_and_cleanup(bundle, tmp_path, selected):
     import asyncio
 
     async def run():
@@ -203,6 +204,11 @@ def test_admission_atomic_busy_dedup_and_cleanup(bundle, tmp_path):
             appshot_session_id="session",
             appshot_broker_id="broker",
         )
+        if selected:
+            ordinary = tmp_path / "selected picture.png"
+            ordinary.write_bytes(b"png")
+            command["text"] += f'\n"{ordinary}"'
+            command["image_paths"] = [str(ordinary)]
         await lock.acquire()
         await intake.submit(command)
         lock.release()
@@ -212,6 +218,12 @@ def test_admission_atomic_busy_dedup_and_cleanup(bundle, tmp_path):
         await intake.submit(command)
         assert events[-1]["type"] == "message_accepted"
         assert len(launched) == 1
+        blocks = launched[0].content
+        assert blocks[0].data["text"] == command["text"]
+        assert sum(b.type == "image_url" for b in blocks) == (2 if selected else 1)
+        if selected:
+            assert blocks[1].data["source_path"] == str(ordinary.resolve())
+            ordinary.unlink()
         for path in bundle[0].iterdir():
             path.unlink()
         await intake.submit(command)

@@ -249,3 +249,17 @@ def test_only_the_closing_run_can_send_after_quiet_hours(store):
     saved, desktop = deliver(store, later+1800)
     assert saved == ["【跟进：耳机价格】\n最终消息"] and len(desktop) == 1
     assert {(p["state"], p["detail"]) for p in store.jobs.pushes(r1["id"])} == {("failed", "followup closed")}
+
+
+def test_research_waits_out_long_quiet_hours_before_its_age_limit(store):
+    ident = research_item(store, waiting=True)
+    run = claim_check(store, ident)
+    set_quiet_hours(store.jobs.home, {"start": "10:00", "end": "23:00"})
+    store.jobs.finish(run["id"], "completed", output="新消息", meta='{"answered":true}', now=NOW)
+    store.jobs.deliver_pending(now=NOW)
+    fire(store)
+    assert deliver(store, NOW) == ([], [])
+    end = NOW + 13 * 3600
+    saved, desktop = deliver(store_at(store.jobs.home), end)
+    assert saved == ["【跟进：耳机价格】\n新消息"] and len(desktop) == 1
+    assert deliver(store, end + 60) == ([], [])

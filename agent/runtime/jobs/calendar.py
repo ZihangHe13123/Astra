@@ -135,4 +135,7 @@ def quiet_until(window: dict | None, now: float, tz: str = "") -> float | None:
     if not inside:
         return None
     day = local.date() if minute < end else local.date() + timedelta(days=1)
-    return datetime(day.year, day.month, day.day, end // 60, end % 60, tzinfo=local.tzinfo).timestamp()
+    # During a repeated hour the first occurrence of the end can already
+    # be in the past. Defer to the end in the same occurrence as now.
+    return datetime(day.year, day.month, day.day, end // 60, end % 60,
+                    tzinfo=local.tzinfo, fold=local.fold if minute < end else 0).timestamp()

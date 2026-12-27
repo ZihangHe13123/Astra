@@ -38,8 +38,8 @@ def note(**entry):
 def out(**message):
     print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
 
-def update(kind, **more):
-    out(method="session/update", params=dict(sessionId=session, update=dict(sessionUpdate=kind, **more)))
+def update(event, **more):
+    out(method="session/update", params=dict(sessionId=session, update=dict(sessionUpdate=event, **more)))
 
 def say(text, message=None, kind="agent_message_chunk"):
     update(kind, content=dict(type="text", text=text), **(dict(messageId=message) if message else {}))
@@ -69,6 +69,16 @@ def prompt(number, text):
     say("I will ", "a")
     say("look first.", "a")
     update("tool_call", toolCallId="t1", title="Read a.txt", status="pending")
+    if flag("timeline"):
+        update("tool_call_update", toolCallId="t1", kind="read", status="in_progress",
+               rawInput=dict(path="/private/SECRET_GROUP/检查.md"), content=[dict(text="SECRET_BODY")])
+        update("tool_call", toolCallId="SECRET_TOOL_ID", kind="execute", status="in_progress",
+               rawInput=dict(command="do SECRET_COMMAND"), title="SECRET_TITLE")
+        update("tool_call_update", toolCallId="t1", status="completed", rawOutput="SECRET_BODY")
+        update("tool_call_update", toolCallId="t1", status="completed")
+        out(method="session/update", params=dict(sessionId="unrelated",
+            update=dict(sessionUpdate="tool_call", kind="delete", toolCallId="unrelated")))
+        print("SECRET_BROKEN_STREAM", flush=True)
     if "ASK" in text:
         choices = [dict(optionId="yes", name="Allow", kind="allow_once"), dict(optionId="never", name="Never", kind="reject_always")]
         if "ASKED ODDLY" not in text:
@@ -82,6 +92,8 @@ def prompt(number, text):
         while not flag("go") and time.monotonic() < deadline:
             time.sleep(0.05)
     if "DIE" in text and not flag("well"):
+        if flag("timeline"):
+            print("SECRET_BODY in stderr", file=sys.stderr, flush=True)
         os._exit(3)
     if "QUOTA" in text and not flag("well"):
         say("Half of it.", "b")
@@ -131,6 +143,7 @@ for line in sys.stdin:
             continue
         if method == "session/load":
             say("OLD ANSWER TOLD AGAIN", "old")
+            update("tool_call", toolCallId="replayed", kind="delete", status="completed")
         out(id=number, result=options())
     elif method == "session/set_config_option":
         if params["value"] == "gpt":
@@ -157,8 +170,8 @@ def install_agy(folder):
 
 
 class AgyDesk(Desk):
-    def __init__(self, tmp_path):
-        super().__init__(tmp_path)
+    def __init__(self, tmp_path, versioned):
+        super().__init__(tmp_path, versioned)
         self.command = install_agy(self.bin)
 
     def start(self, **changes):
@@ -180,16 +193,16 @@ class AgyDesk(Desk):
     def give(self, text, **where):
         """Start a worker, hand it this and return the answer once the worker has left."""
         peer_id = self.start(**({"model": where.pop("model")} if "model" in where else {}))
-        task_id = self.asker.send(text, **(where or {"to": peer_id}))["task_id"]
+        task_id = (self.follow_up(text, **where) if where else self.asker.send(text, to=peer_id))["task_id"]
         answer = self.answer()
         assert answer["task_id"] == task_id
         self.ended(peer_id)
         return answer
 
 
-@pytest.fixture
-def desk(tmp_path, monkeypatch):
-    desk = AgyDesk(tmp_path)
+@pytest.fixture(params=[False, True], ids=["legacy", "deliveries"])
+def desk(tmp_path, monkeypatch, request):
+    desk = AgyDesk(tmp_path, request.param)
     monkeypatch.setenv("ASTRA_ANTIGRAVITY_COMMAND", str(desk.command))
     yield desk
     desk.go()
@@ -222,7 +235,7 @@ def test_work_is_done_sent_back_done_again_and_accepted_in_one_conversation(desk
     assert first["body"] == "Done, turn 1\n\n[0m 0s · denied operations: none]"
     task_id = first["task_id"]
     assert desk.give("Second thing.", task_id=task_id)["body"].startswith("Done, turn 2\n")
-    assert desk.asker.update(task_id, "accepted", "Looked at the diff.")["state"] == "accepted"
+    assert desk.asker.update(task_id, "accepted", "Looked at the diff.", version=desk.version(task_id))["state"] == "accepted"
 
     started = [call for call in desk.calls() if "args" in call]
     assert [call["args"] for call in started] == [["acp", "--sandbox"]] * 2
@@ -344,7 +357,7 @@ def test_the_conversation_is_found_again_after_everything_was_killed(desk):
     task_id = killed_with_its_worker(desk)
     desk.start()
     assert desk.answer()["note"] == STOPPED
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     assert desk.answer()["body"].startswith("Done, turn 2\n") and len(desk.sent("session/new")) == 1
     assert desk.prompts()[1] == f"{TOLD}\n\nSLOW thing.\n\nGo on.\n\n{RULES}\n"
 
@@ -356,7 +369,7 @@ def test_the_conversation_is_kept_through_a_second_failure_that_never_reached_it
         desk.flag("nologin")
         desk.start()
         assert desk.answer()["note"] == STOPPED
-        desk.asker.send("Two.", task_id=task_id)
+        desk.follow_up("Two.", task_id=task_id)
         again = desk.answer()
         eventually(lambda: not desk.processes())
     else:
@@ -388,7 +401,7 @@ def test_after_the_worker_is_killed_the_run_goes_on_and_nothing_starts_beside_it
     eventually(lambda: not still_running(peer["agent_process"]))
     desk.start()
     assert desk.answer()["note"] == STOPPED
-    desk.asker.send("And more.", task_id=task_id)
+    desk.follow_up("And more.", task_id=task_id)
     assert desk.answer()["body"].startswith("Done, turn 2\n") and len(desk.sent("session/new")) == 1
     assert desk.prompts()[1] == f"{TOLD}\n\nAnd more.\n"  # it had ended well, so it knows the rest
 
@@ -415,7 +428,7 @@ def test_withdrawing_the_task_stops_the_agent_what_it_started_and_the_worker(des
     task_id = desk.asker.send("SLOW thing.", to=peer_id)["task_id"]
     desk.slow()
     agy, mark = process_mark(desk.calls()[0]["pid"]), desk.peer(peer_id)["agent_process"]
-    desk.asker.update(task_id, "canceled", "Not needed.")
+    desk.asker.update(task_id, "canceled", "Not needed.", version=desk.version(task_id))
     eventually(lambda: not still_running(agy) and not still_running(mark), 6)
     desk.ended(peer_id)
     assert not desk.processes()
@@ -539,5 +552,77 @@ def test_where_a_message_begins(desk, chunks, reply):
 def test_the_language_settings_of_the_computer_change_nothing(desk):
     replies(desk, ["agent_message_chunk", "好的 é", "b"])
     environment = {**external_agents.allowed_environment(os.environ), "LC_ALL": "en_US.ISO8859-1"}
-    code, [named, result] = direct(desk, text="中文 é", env=environment)
+    code, [named, step, result] = direct(desk, text="中文 é", env=environment)
+    assert step["type"] == "step" and step["status"] == "requested"
     assert (code, named, result["result"]) == (0, {"session": "agy-1"}, "好的 é") and desk.prompts() == ["中文 é"]
+
+
+@pytest.mark.parametrize("failure, reason", [
+    ("sys.stderr.write('z' * 200000 + '\\n'); sys.exit('fatal: invalid config.json at line 3')", "invalid config.json at line 3"),
+    ("print('Please update this version'); sys.exit(1)", "Please update this version"),
+    ("os.kill(os.getpid(), 9)", "signal 9"),
+])
+def test_acp_startup_diagnostic_reaches_the_mailbox(desk, failure, reason):
+    desk.command.write_text(f"#!{sys.executable}\nimport os, sys\n{failure}\n")
+    stopped = desk.give("Review")
+    assert stopped["note"] == STOPPED and reason in stopped["body"]
+    assert (desk.records / "001.stderr").stat().st_size < 10_000
+
+
+def test_acp_failure_after_a_tool_does_not_copy_its_diagnostics(desk):
+    desk.flag("timeline")
+    stopped = desk.give("DIE")
+    assert stopped["note"] == STOPPED and "exit code 3" in stopped["body"]
+    assert "SECRET_" not in stopped["body"]
+    assert all(b"SECRET_" not in f.read_bytes() for f in desk.records.iterdir() if f.is_file())
+
+
+def test_progress_is_scoped_to_one_prompt_and_does_not_change_the_agent_outcome(desk, monkeypatch):
+    from agent.cli import sessions
+    from agent.ui.queries import query
+    from agent.ui.today import task_detail
+
+    home = desk.mailbox.parent
+    agent = "antigravity_123456789abc"
+    desk.records = home / "external-agents" / agent
+    monkeypatch.setenv("ASTRA_HOME", str(home))
+    monkeypatch.setenv("ASTRA_PEER_DB", str(desk.mailbox))
+    monkeypatch.setattr(sessions, "SESSION_DIR", desk.root / "sessions")
+    desk.flag("timeline")
+    desk.flag("loadonly")
+    peer = desk.start(identity=agent)
+    task = desk.asker.send("First. ASK SLOW", to=peer)["task_id"]
+    desk.slow()
+    request = {"method": "today_task", "params": {"task_id": task}}
+    if desk.thread:
+        live = query(request)["attempts"][0]["progress"]
+        assert (live["returned"], live["running"], live["denied"]) == (1, 1, 1)
+        assert live["current"]["category"] == "command"
+        assert [s["file"] for s in live["steps"] if "file" in s] == ["检查.md"]
+        assert query(request)["attempts"][0]["progress"] == live
+        assert "progress" not in task_detail(home, task)["attempts"][0]
+    desk.go()
+    answer = desk.answer()
+    desk.ended(peer)
+    assert answer["state"] == "completed" and answer["body"].startswith("Done, turn 1\n")
+    assert answer["body"].endswith("denied operations: Run command(git push)]")
+    assert desk.start(identity=agent) == peer
+    desk.follow_up("Second.", task_id=task)
+    assert desk.answer()["body"].startswith("Done, turn 2\n")
+    desk.ended(peer)
+    assert len(desk.prompts()) == 2 and len(desk.sent("session/new")) == len(desk.sent("session/load")) == 1
+    assert desk.peer(peer)["agent_session"] == "agy-1"
+    for name in ("001", "002"):
+        raw = (desk.records / f"{name}.stdout").read_text()
+        assert "SECRET_" not in raw + (desk.records / f"{name}.stderr").read_text()
+        assert any(json.loads(line).get("type") == "step" for line in raw.splitlines())
+    assert "SECRET_" not in json.dumps(query(request)) + json.dumps(desk.prompts())
+    if desk.thread:
+        second = query(request)["attempts"]
+        assert len(second) == 1 and second[0]["progress"]["returned"] == 1
+        assert second[0]["progress"]["denied"] == 0 and len(second[0]["progress"]["steps"]) == 2
+        request["params"]["delivery_id"] = answer["message_id"]
+        [first] = query(request)["attempts"]
+        assert first["progress"]["denied"] == 1 and first["progress"]["running"] == 0
+        assert first["denials"] == ["Run command(git push)"] and first["cost"] is None
+        assert first["progress"]["last_at"] == live["last_at"]

@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -58,7 +59,7 @@ def channels(tmp_path):
     path = sessions / f"{CHANNEL}.json"
     processes = []
 
-    def start(label, *, name="desktop", weixin=True, priority=False, bootstrap=None):
+    def start(label, *, name="desktop", weixin=True, priority=False, bootstrap=None, extra_env=None):
         root = tmp_path / label
         root.mkdir()
         env = {
@@ -71,6 +72,7 @@ def channels(tmp_path):
         }
         if priority:
             env["ASTRA_CHANNEL_HOST"] = "1"
+        env.update(extra_env or {})
         proc, events, seen, wait = _start_question_protocol_backend(
             root, model.server_port, name, workdir=workspace, env_overrides=env, bootstrap_code=bootstrap,
         )
@@ -113,6 +115,24 @@ def _session_bytes(path):
 
 def _online(wait):
     wait(lambda e: e.get("type") == "weixin_status" and e.get("state") == "online", timeout=25)
+
+
+@pytest.mark.parametrize("surface", ["gui", "tui"])
+def test_busy_qq_listener_keeps_wechat_receiving_in_the_backend(channels, tmp_path, surface):
+    start, say, path = channels
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        config = tmp_path / "channels.json"
+        settings = json.loads(config.read_text())
+        settings["qq"] = {"port": occupied.getsockname()[1], "allow_users": ["123"]}
+        config.write_text(json.dumps(settings))
+        _, _, _, wait = start("receiver", priority=surface == "gui",
+                              extra_env={"ASTRA_UI_SURFACE": surface, "ASTRA_QQ_ENABLED": "1"})
+        online = wait(lambda e: e.get("type") == "weixin_status" and e.get("state") == "online", timeout=25)
+        assert online["owner"] and not online.get("error")
+        say("only QQ is unavailable", host="receiver")
+        assert _saved_users(path) == ["only QQ is unavailable"]
 
 
 def test_desktop_startup_refuses_the_channel_hosts_conversation(channels):

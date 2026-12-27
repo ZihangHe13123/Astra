@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime.agent_team import AgentTeamRuntime, AgentTeamStore
 from agent.runtime.task_store import TaskStore
 from agent.runtime.tools import delegate
@@ -159,6 +160,7 @@ def test_interrupted_episode_keeps_last_observed_counter(tmp_path):
     team, agent = make_team(store)
     episode = store.start_episode(agent["id"], start_turn=7, model="test-model")
     store.update_episode(episode["id"], end_turn=10)
+    simulate_backend_exit(store.path)
     store.recover_interrupted()
     record = store.get_team(team["id"])["episodes"][0]
     assert record["turns_used"] == 3

@@ -39,6 +39,12 @@ CLAUDE_CACHE_PROVIDERS = frozenset({"claude-code", "anthropic-api"})
 # uncached reads, not measured optima.
 TURN_OVERSHOOT = 1 / 3
 WORTHWHILE_GAIN = 1 / 4
+# What a line at the window's edge leaves free, as a part of the window, so that a summary can still
+# be asked for by repeating the whole conversation: the instruction after it, and what the step that
+# crossed the line added. At the step sizes of 1,033 live requests (2026-12, median 4.9k tokens, 90th
+# percentile 17.6k) it holds about five in six conversations that cross a 272K window's line; at the
+# edge itself none fitted, and every summary was written from a transcript.
+SUMMARY_REQUEST_ROOM = 1 / 16
 
 
 def prompt_cache_seconds(provider: str) -> int | None:
@@ -53,8 +59,8 @@ def prompt_token_budget(context_limit: int, max_tokens: int, *, model: str = "",
     """Return the token threshold at which proactive compression begins.
 
     GPT models and the Codex provider use the model window minus the output
-    reserve, without the additional 50% proactive threshold used by other
-    models. Claude Code models stop at CLAUDE_CODE_COMPACT_TOKENS when half their
+    reserve and SUMMARY_REQUEST_ROOM, without the additional 50% proactive
+    threshold used by other models. Claude Code models stop at CLAUDE_CODE_COMPACT_TOKENS when half their
     window is more; Claude API models keep the half. A model's own
     auto_compact_token_limit replaces all three rules, except that on Claude Code
     (where it comes from the claude_code_compact_tokens setting, for every model
@@ -72,7 +78,7 @@ def prompt_token_budget(context_limit: int, max_tokens: int, *, model: str = "",
         return min(completion_safe, configured)
     model_id = model.strip().lower().rsplit("::", 1)[-1].rsplit("/", 1)[-1]
     if provider == "openai-codex" or model_id.startswith(("gpt-", "chatgpt-")):
-        return completion_safe
+        return max(1, completion_safe - int(limit * SUMMARY_REQUEST_ROOM))
     compression_threshold = max(1, limit // 2)
     if provider == "claude-code":
         compression_threshold = min(compression_threshold, CLAUDE_CODE_COMPACT_TOKENS)

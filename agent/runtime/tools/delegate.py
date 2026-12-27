@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 
 from ..deepseek import is_deepseek_model
 from ..delegate_worktree import finalize_worktree as _finalize_detached_worktree, native_git, verify_worker_checkout
+from ..git_readonly import prepare_worktree_git
 from ..execution_limits import (
     DELEGATE_FOREGROUND_MAX_MS, POLL_MAX_MS, WORKER_TIMEOUT_DEFAULT_SECONDS, WORKER_TIMEOUT_MAX_SECONDS, validate_wait_ms,
 )
@@ -40,7 +41,7 @@ from ..subagent_resume import (
     restore_conversation, tool_outcome_unknown,
 )
 from ..llm import LLMClient
-from ..tool_failure import ToolFailure
+from ..tool_failure import COMPLETE_TOOL_REASONS, OUTPUT_LIMIT_REASONS, ToolArgumentError, ToolFailure, validate_tool_call
 from ..agent_team import (
     ACTIVE_AGENT_STATUSES,
     EPISODE_KINDS,
@@ -125,7 +126,6 @@ DELEGATE_FINALIZE_RETRY_PROMPT = """Your prior final response was invalid becaus
 # their larger native budget.
 _INVESTIGATE_TOKEN_FLOOR_DEFAULT = 16_384
 _INVESTIGATE_TOKEN_FLOOR_LIMIT = 131_072
-_OUTPUT_LIMIT_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 
 DELEGATE_EMPTY_FINALIZE_RETRY_PROMPT = """Your prior final response contained no visible report. Return a concise plain-text report now from the supplied evidence. Do not continue investigating, emit hidden-only reasoning, or request tools. If the evidence is incomplete, state the limitation explicitly."""
 
@@ -1152,6 +1152,30 @@ def _finalization_messages(
     ]
 
 
+def _worker_tool_batch(raw: dict[str, Any], calls: list[dict]) -> dict[str, dict] | ToolFailure:
+    """Validate the complete batch before recording an intent or dispatching a tool."""
+    if not calls:
+        return {}
+    finish = str(raw.get("finish_reason") or "").lower()
+    limited = finish in OUTPUT_LIMIT_REASONS or raw.get("tool_call_state") == "incomplete"
+    if "finish_reason" in raw and not limited and finish not in COMPLETE_TOOL_REASONS:
+        return ToolFailure("incomplete_response",
+                           "Subagent received no successful completion signal. Its tools were not executed.", False)
+    parsed: dict[str, dict] = {}
+    seen: set[str] = set()
+    try:
+        for call in calls:
+            if not isinstance(call, dict):
+                raise ToolArgumentError("invalid tool call")
+            arguments = validate_tool_call(call, seen, output_limited=limited)
+            parsed[call["id"]] = arguments
+    except ToolArgumentError:
+        code = "tool_call_truncated" if limited else "invalid_arguments"
+        reason = "truncated" if limited else "malformed"
+        return ToolFailure(code, f"Subagent received a {reason} tool batch. Its tools were not executed.", False)
+    return parsed
+
+
 def _response_diagnostics(raw: dict[str, Any]) -> dict[str, Any]:
     """Keep non-sensitive response metadata without persisting hidden reasoning."""
     usage = raw.get("usage")
@@ -1256,9 +1280,10 @@ def _worker_llm(
         # runtime instead of pretending a per-request model switch is possible.
         return active
     concurrency = _delegate_concurrency()
-    key = (active.config, concurrency, resolved, reasoning_effort)
+    # Equal effective limits can still have different defaults on the next switch.
+    key = (active.config, active.config.timeout_inputs(), concurrency, resolved, reasoning_effort)
     if cache.get("key") != key:
-        config = replace(active.config, max_concurrent_requests=concurrency)
+        config = active.config.for_new_provider(max_concurrent_requests=concurrency)
         if resolved:
             config = replace(config, model=resolved)
         if reasoning_effort:
@@ -1555,11 +1580,11 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
     from agent.sandbox.native_linux import wsl_delegate_git
 
     distro = base.execution_policy().distro if native and os.name == "nt" else ""
-    command, env = ["git", "-C", str(root)], None
+    command, env = [], {}
     if distro:
         wsl_delegate_git(root, distro, ())  # Verify configured filters before creating the checkout parent.
-    elif native:
-        command, env = native_git(root)
+    else:
+        command, env = native_git(root) if native else prepare_worktree_git(root)
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / (re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or uuid.uuid4().hex[:12])
     if name and path.exists():
@@ -2040,7 +2065,7 @@ def register_delegate_tools(
                 return False
             output_limited = (
                 response_diagnostics["finish_reason"].lower()
-                in _OUTPUT_LIMIT_REASONS
+                in OUTPUT_LIMIT_REASONS
             )
             if content.strip() and output_limited:
                 _log(
@@ -2373,15 +2398,20 @@ def register_delegate_tools(
                     _log("stderr", "[error] Empty LLM response.")
                     break
                 content = str(raw.get("content", "") or "")
-                tool_calls_raw = raw.get("tool_calls", []) or []
+                tool_calls_raw = [
+                    sub_registry.normalize_empty_call(call) if isinstance(call, dict) else call
+                    for call in raw.get("tool_calls") or []
+                ]
+                response_diagnostics = _response_diagnostics(raw)
                 if conversation is not None:
-                    for index, call in enumerate(tool_calls_raw):
-                        call["id"] = call.get("id") or f"call_{index}"
-                    if len({call["id"] for call in tool_calls_raw}) != len(tool_calls_raw):
-                        raise ConversationCorrupt("provider returned duplicate tool call IDs")
                     for message in messages:
                         message.pop("api_content", None)
-                response_diagnostics = _response_diagnostics(raw)
+                parsed_calls = _worker_tool_batch(raw, tool_calls_raw)
+                if isinstance(parsed_calls, ToolFailure):
+                    error_code, terminal_error = parsed_calls.code, parsed_calls.message
+                    worker_status = WorkerStatus.FAILED
+                    _log("stderr", f"[error] {terminal_error}")
+                    break
                 response_turn = turns if conversation is not None else turns + 1
                 if content.strip():
                     _log("stdout", f"[assistant turn {response_turn}]\n{content.strip()}")
@@ -2435,7 +2465,7 @@ def register_delegate_tools(
                     not finalizing
                     and not tool_calls_raw
                     and response_diagnostics["finish_reason"].lower()
-                    in _OUTPUT_LIMIT_REASONS
+                    in OUTPUT_LIMIT_REASONS
                 ):
                     if content.strip():
                         draft = content.strip()
@@ -2514,8 +2544,9 @@ def register_delegate_tools(
                         tc: dict[str, Any],
                         *,
                         slots: asyncio.Semaphore = tool_slots,
+                        arguments: dict[str, dict] = parsed_calls,
                         turn: int = turns,
-                    ) -> tuple[str, str, str, str, dict]:
+                    ) -> tuple[str, str, str, str, dict, dict | None]:
                         nonlocal write_blocked
                         tc_id = tc.get("id", "")
                         tc_name = tc.get("name", "")
@@ -2529,19 +2560,16 @@ def register_delegate_tools(
                             unavailable = _json.dumps({
                                 "error": f"Tool '{tc_name}' is not available in {spec.worker_type} mode"
                             })
-                            return tc_id, tc_name, unavailable, unavailable, {}
+                            return tc_id, tc_name, unavailable, unavailable, {}, None
                         tool_def = sub_registry.get(tc_name)
                         tool_risk = recovery_tool_risk(sub_registry, tc_name, tc_args_raw)
-                        if conversation is not None and write_blocked and tool_risk != "read":
+                        if write_blocked and tool_risk != "read":
                             denied = _json.dumps({
                                 "error": "recovery_write_blocked",
                                 "output": "A previous operation may already have executed. Only read tools are allowed; inspect and report to lead.",
                             })
-                            return tc_id, tc_name, denied, denied, {}
-                        try:
-                            tc_args: dict = _json.loads(tc_args_raw) if isinstance(tc_args_raw, str) else tc_args_raw
-                        except _json.JSONDecodeError:
-                            tc_args = {}
+                            return tc_id, tc_name, denied, denied, {}, None
+                        tc_args = arguments[tc_id]
 
                         source = None
                         try:
@@ -2597,7 +2625,7 @@ def register_delegate_tools(
                         except Exception as exc:
                             tool_result = {"error": str(exc)}
 
-                        if conversation is not None and tool_risk != "read" and tool_outcome_unknown(tool_result):
+                        if tool_risk != "read" and tool_outcome_unknown(tool_result):
                             write_blocked = True
                             tool_result = {**tool_result, "outcome_unknown": True, "recovery_write_blocked": True}
 
@@ -2609,11 +2637,14 @@ def register_delegate_tools(
                         output, saved_output, metadata = _worker_tool_result(
                             tool_result, sub_registry, tool_def, conversation is not None, source,
                         )
-                        return tc_id, tc_name, output, saved_output, metadata
+                        # Only a successful call can introduce regional guidance.
+                        completed_args = tc_args if isinstance(tool_result, dict) and not tool_result.get("error") else None
+                        return tc_id, tc_name, output, saved_output, metadata, completed_args
 
-                    async def record_tool_result(result: tuple[str, str, str, str, dict], *, turn: int = turns,
-                                                 calls: tuple[dict, ...] = tuple(tool_calls_raw)) -> None:
-                        tc_id, tc_name, output, saved_output, metadata = result
+                    async def record_tool_result(
+                        result: tuple[str, str, str, str, dict, dict | None], *, turn: int = turns,
+                    ) -> None:
+                        tc_id, tc_name, output, saved_output, metadata, completed_args = result
                         durable_output = saved_output if conversation is not None else output
                         evidence_fragments.append(
                             f"[{tc_name}]\n{durable_output[:_FINALIZATION_EVIDENCE_ITEM_CHARS]}"
@@ -2623,9 +2654,9 @@ def register_delegate_tools(
                         fact = metadata.pop("_review_fact", None)
                         message = {"role": "tool", "tool_call_id": tc_id, "content": durable_output, **metadata}
                         review_history._review_returns.note(message, fact)
-                        call = next((item for item in calls if item["id"] == tc_id), {})
-                        message, output, saved_output = guidance.decorate_result(
-                            message, output, saved_output, call.get("arguments", "{}"))
+                        if completed_args is not None:
+                            message, output, saved_output = guidance.decorate_result(
+                                message, output, saved_output, tc_name, completed_args)
                         if conversation is not None and saved_output != output:
                             message["api_content"] = output
                         messages.append(message)
@@ -4503,7 +4534,7 @@ def register_delegate_tools(
                 fork_turns=str(spawn_spec.get("fork_turns") or _DEFAULT_FORK_TURNS),
                 tools=spawn_spec.get("tools"),
                 model=str(spawn_spec.get("model") or ""),
-                reasoning_effort="",
+                reasoning_effort=str(spawn_spec.get("reasoning_effort") or ""),
                 timeout=resolved_timeout,
                 isolation=str(spawn_spec.get("isolation") or "shared"),
                 # A worker in a worktree goes on in its own one, found again by its name.
@@ -4535,6 +4566,7 @@ def register_delegate_tools(
                     fork_turns=str(spawn_spec.get("fork_turns") or _DEFAULT_FORK_TURNS),
                     tools=spawn_spec.get("tools"),
                     model=str(spawn_spec.get("model") or ""),
+                    reasoning_effort=validated_spec.reasoning_effort,
                     timeout=resolved_timeout,
                     isolation=normalized_isolation,
                     workspace_root=validated_spec.workspace_root,

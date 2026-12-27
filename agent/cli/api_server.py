@@ -511,10 +511,13 @@ def _context_for_session(session_id: str | None) -> AgentContext:
     """Build or load an isolated API context from the parked agent context."""
     if _agent is None:
         raise RuntimeError("Agent not initialized")
-    if session_id is not None:
+    path = api_session_path(session_id) if session_id is not None else None
+    if session_id is not None and path is not None:
         cached = _sessions.get(session_id)
         if cached is not None:
-            return cached
+            if cached.matches_saved_head(path):
+                return cached
+            _sessions.pop(session_id)
 
     template = _agent.context
     context = AgentContext(
@@ -538,8 +541,8 @@ def _context_for_session(session_id: str | None) -> AgentContext:
         hooks=getattr(_agent.tools, "hooks", None),
     )
 
-    if session_id is not None:
-        context.set_session(str(api_session_path(session_id)))
+    if session_id is not None and path is not None:
+        context.set_session(str(path))
         context.load()
         rebind_system_context(context, "api")
         _sessions[session_id] = context
@@ -653,6 +656,12 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
                 if session_id is not None and not write_conflicted:
                     context.save()
             finally:
+                # The conflict can arise inside reply_stream or on the final
+                # flush above. Retain the conflict copy; only a new client
+                # request may load the current journal and start another turn.
+                if (session_id is not None and (write_conflicted or context.session_write_conflicted)
+                        and _sessions.get(session_id) is context):
+                    _sessions.pop(session_id)
                 (
                     _agent.memory_store,
                     _agent.memory_router,

@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { initialSession, projectEvent } from "@astra/ui-core/session-state";
-import { byItem, liveRequests, mergeDay, sections, stateLabel, workCounts, type TodayRow } from "../src/renderer/today-view.js";
+import { reportPreview, byItem, liveRequests, mergeDay, sections, stateLabel, workCounts, workerLabel, type TodayRow } from "../src/renderer/today-view.js";
 
 function row(id: string, state: string, fields: Partial<TodayRow> = {}): TodayRow {
   return { id, kind: "task", title: id, state, time: 0, stamp: "", summary:"", ...fields };
 }
+
+test("each Codex task shows its original access, and missing access is not guessed", () => {
+  const task = row("review", "working", {agent:"codex", with:"codex"});
+  assert.equal(workerLabel(task), "Codex");
+  assert.equal(workerLabel({...task, read_only:true}), "Codex · 只读复核");
+  assert.equal(workerLabel({...task, read_only:false}), "Codex · 副本可写");
+  assert.equal(workerLabel({...task, agent:"cc"}), "Claude Code");
+  assert.equal(workerLabel({...task, agent:"antigravity"}), "Antigravity");
+  assert.equal(workerLabel({...task, agent:"", with:"reader"}), "reader");
+});
 
 test("count original requests, keep two questions distinct and drop obsolete branch and channel replicas", () => {
   const worker = { ...initialSession("worker"), status:"ready", session:"one", branchId:"b" };
@@ -73,4 +83,9 @@ test("a question from the previous session and an ambiguous handoff cannot acqui
   const requests = liveRequests([projectEvent(peers,{...question,session_id:"active"})],{});
   assert.equal(requests[0].task, undefined);
   assert.equal(requests[0].source, "active");
+});
+
+test("a delivery preview reads as a sentence without changing counts, globs or file names", () => {
+  assert.equal(reportPreview("**检查**：230/230 通过，改了 `docs/附录.md`"), "检查：230/230 通过，改了 docs/附录.md");
+  assert.equal(reportPreview("src/**/*.ts 和 **未完"), "src/**/*.ts 和 **未完");
 });

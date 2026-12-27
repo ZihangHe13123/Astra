@@ -14,7 +14,7 @@ from typing import NoReturn
 from collections.abc import Callable
 
 from agent.runtime.jobs.calendar import quiet_hours, set_quiet_hours, zone
-from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, ONE_SHOT_GRACE, JobStore, finite
+from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, JobStore, finite
 from agent.runtime.paths import state_dir
 
 
@@ -309,8 +309,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                               attachments=args.attach, workdir=args.workdir or workdir or Path.cwd(), next_at=next_at,
                               interval_seconds=period, calendar=calendar, trigger=trigger, notify=args.notify,
                               targets=[target for target in args.targets.split(",") if target.strip()],
-                              grace_seconds=args.catch_up if args.catch_up is not None
-                              else 3600 if calendar else min(period / 2, 3600) if period else ONE_SHOT_GRACE,
+                              grace_seconds=args.catch_up,
                               kind="reminder" if args.reminder else "check", model=model, web=args.web, mail=args.mail,
                               read_calendar=args.read_calendar,
                               idle_seconds=args.idle, timeout_seconds=args.timeout, max_iterations=args.iterations,
@@ -370,21 +369,21 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
         else:
             from agent.runtime.jobs.scheduler import tick
 
-            from agent.runtime.jobs.triggers import LOOK_SECONDS, TriggerWatcher
+            from agent.runtime.jobs.triggers import TriggerWatcher
 
             if args.action == "serve":
                 poll = finite(args.poll, 1, 60, "Poll interval")
                 print(json.dumps({"scheduler": "serving", "home": str(store.home)}, ensure_ascii=False), flush=True)
                 watcher = TriggerWatcher(store)
-                next_look = 0.0
-                while True:
-                    if time.monotonic() >= next_look:
-                        watcher.look()
-                        next_look = time.monotonic() + LOOK_SECONDS
-                    result = tick(store)
-                    if result["executed"] or result["recovered_unknown"] or result["delivered"]:
-                        print(json.dumps(result, ensure_ascii=False), flush=True)
-                    time.sleep(poll)
+                watcher.start()
+                try:
+                    while True:
+                        result = tick(store)
+                        if result["executed"] or result["recovered_unknown"] or result["delivered"]:
+                            print(json.dumps(result, ensure_ascii=False), flush=True)
+                        watcher.wait(poll)
+                finally:
+                    watcher.close()
             if args.action == "tick":
                 TriggerWatcher(store).look()
             value = tick(store, manual_job=args.id if args.action == "run" else "")

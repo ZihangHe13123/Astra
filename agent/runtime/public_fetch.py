@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from contextvars import ContextVar
+from html.parser import HTMLParser
 import ipaddress
+import re
 import socket
 import ssl
 import zlib
@@ -15,6 +18,67 @@ from .tools.approval import normalized_origin
 private_url_origins: ContextVar[frozenset[str]] = ContextVar("private_url_origins", default=frozenset())
 MAX_PAGE_BYTES = 8 * 1024 * 1024
 MAX_REDIRECTS = 5
+_CHARSET = re.compile(r"""(?:^|;)\s*charset\s*=\s*['"]?([a-z0-9_.-]+)""", re.I)
+_TEXT_APPLICATIONS = {
+    "application/json", "application/xml", "application/javascript", "application/x-javascript",
+    "application/x-ndjson", "application/ld+json", "application/yaml", "application/x-yaml",
+    "application/x-www-form-urlencoded", "application/toml",
+}
+
+
+class NonTextPage(ValueError):
+    """The page reader received a file rather than readable text."""
+
+
+class _MetaCharset(HTMLParser):
+    charset = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "meta" or self.charset:
+            return
+        values = dict(attrs)
+        self.charset = (values.get("charset") or "").strip()
+        if not self.charset and (values.get("http-equiv") or "").strip().lower() == "content-type":
+            if match := _CHARSET.search(values.get("content") or ""):
+                self.charset = match[1]
+
+
+def _decode_page(body: bytes, content_type: str) -> str:
+    media = content_type.partition(";")[0].strip().lower()
+    if media and not (media.startswith("text/") or media in _TEXT_APPLICATIONS or media.endswith(("+json", "+xml"))):
+        label = media if re.fullmatch(r"[a-z0-9.+-]{1,32}/[a-z0-9.+-]{1,64}", media) else "binary"
+        raise NonTextPage(f"Non-text response ({label})")
+    if (body.startswith((b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
+                         b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b"))
+            or (body.startswith(b"RIFF") and body[8:12] in {b"WEBP", b"WAVE", b"AVI "})):
+        raise NonTextPage("Non-text response (binary file signature)")
+    # A byte-order mark takes precedence over transport and HTML declarations.
+    for marks, name in (((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE), "utf-32"),
+                        ((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE), "utf-16"),
+                        ((codecs.BOM_UTF8,), "utf-8-sig")):
+        if body.startswith(marks):
+            return body.decode(name, errors="replace")
+    prefix = body[:4096]
+    if match := _CHARSET.search(content_type):
+        charset = match[1]
+    elif media in {"", "text/html", "application/xhtml+xml"} and b"<meta" in prefix.lower():
+        parser = _MetaCharset()
+        parser.feed(prefix.decode("latin-1"))
+        charset = parser.charset
+    else:
+        charset = ""
+    if b"\x00" in prefix and not charset.lower().startswith(("utf-16", "utf-32")):
+        raise NonTextPage("Non-text response (binary content)")
+    if charset:
+        try:
+            codec = codecs.lookup(charset).name
+            return body.decode("gb18030" if codec in {"gbk", "gb2312"} else codec, errors="replace")
+        except (LookupError, ValueError):
+            pass
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body.decode("gb18030", errors="replace")
 
 
 class PageTLSContext(ssl.SSLContext):
@@ -43,9 +107,23 @@ class PageTLSContext(ssl.SSLContext):
                                 server_hostname=server_hostname, session=session)
 
 
+def page_wire_url(url: str) -> str:
+    """Use the policy's ASCII host spelling for DNS, HTTP Host and TLS, including on redirects."""
+    parsed = urlsplit(url)
+    if not parsed.hostname or parsed.hostname.isascii():
+        return url
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid page URL (HTTP(S), without credentials, required)")
+    from .approval_policy import hostname
+
+    host = hostname(parsed.hostname)
+    authority = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return parsed._replace(netloc=authority).geturl()
+
+
 async def resolve_page_target(url: str, *, public_only: bool = False) -> tuple[str, str]:
     """Return a validated address and original HTTP Host. Connect to this address, without resolving again."""
-    parsed = urlsplit(url)
+    parsed = urlsplit(page_wire_url(url))
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Invalid page URL (HTTP(S), without credentials, required)")
     host = parsed.hostname.rstrip(".").lower()
@@ -82,7 +160,8 @@ async def fetch_page_text(client: Any, url: str, *, timeout: float, same_origin:
     """Check every hop, pin DNS, preserve TLS/Host, and bound decoded response bytes."""
     import httpx
 
-    original = normalized_origin(url)
+    wire_url = page_wire_url(url)
+    original = normalized_origin(wire_url)
     async with asyncio.timeout(timeout):
         from .approval_policy import url_boundary
         for hop in range(MAX_REDIRECTS + 1):
@@ -91,21 +170,22 @@ async def fetch_page_text(client: Any, url: str, *, timeout: float, same_origin:
                 address, authority = await resolve_page_target(url, public_only=True)
             else:
                 address, authority = await resolve_page_target(url)
-            target = httpx.URL(url).copy_with(host=address)
+            target = httpx.URL(wire_url).copy_with(host=address)
             # httpcore uses sni_hostname for TLS and certificate validation; the TCP/CONNECT target
             # remains the pinned IP, including when using a configured HTTP proxy.
-            active_client: Any = client(url) if callable(client) else client
+            active_client: Any = client(wire_url) if callable(client) else client
             url_boundary(url)
             async with active_client.stream("GET", target, timeout=timeout, follow_redirects=False,
                                      headers={"Host": authority, "Accept-Encoding": "identity"},
-                                     extensions={"sni_hostname": urlsplit(url).hostname}) as response:
+                                     extensions={"sni_hostname": urlsplit(wire_url).hostname}) as response:
                 if response.status_code in {301, 302, 303, 307, 308}:
                     location = response.headers.get("location")
                     if not location:
                         raise ValueError("Redirect response has no Location")
                     destination = urljoin(url, location)
                     url_boundary(destination)
-                    if same_origin and normalized_origin(destination) != original:
+                    wire_url = page_wire_url(destination)
+                    if same_origin and normalized_origin(wire_url) != original:
                         raise ValueError(f"Cross-origin redirect blocked before request: {url} -> {destination}")
                     if hop == MAX_REDIRECTS:
                         raise ValueError("Too many page redirects")
@@ -128,5 +208,5 @@ async def fetch_page_text(client: Any, url: str, *, timeout: float, same_origin:
                     chunks.append(chunk)
                 if decoder is not None and not decoder.eof:
                     raise ValueError("Incomplete compressed page response")
-                return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
+                return _decode_page(b"".join(chunks), response.headers.get("content-type", ""))
     raise ValueError("No page response")

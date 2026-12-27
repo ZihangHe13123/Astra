@@ -5,12 +5,24 @@ import AstraAppshotCore
 public final class AppshotHotKeyToken {
   public let chord: AppshotChord
   private let cancellation: () -> Void
+  private let available: () -> Bool
   private let lock = NSLock()
   private var cancelled = false
 
-  public init(chord: AppshotChord, cancellation: @escaping () -> Void) {
+  public convenience init(chord: AppshotChord, cancellation: @escaping () -> Void) {
+    self.init(chord: chord, available: { true }, cancellation: cancellation)
+  }
+
+  fileprivate init(chord: AppshotChord, available: @escaping () -> Bool, cancellation: @escaping () -> Void) {
     self.chord = chord
+    self.available = available
     self.cancellation = cancellation
+  }
+
+  var isRegistered: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return !cancelled && available()
   }
 
   deinit { cancel() }
@@ -87,7 +99,7 @@ protocol AppshotCarbonAPI: AnyObject {
     reference: inout EventHandlerRef?
   ) -> OSStatus
   func register(
-    chord: AppshotChord, identifier: UInt32,
+    chord: AppshotChord, keyCode: UInt32, identifier: UInt32,
     reference: inout EventHotKeyRef?
   ) -> OSStatus
   func unregister(_ reference: EventHotKeyRef)
@@ -111,11 +123,11 @@ private final class SystemAppshotCarbonAPI: AppshotCarbonAPI {
   }
 
   func register(
-    chord: AppshotChord, identifier: UInt32,
+    chord: AppshotChord, keyCode: UInt32, identifier: UInt32,
     reference: inout EventHotKeyRef?
   ) -> OSStatus {
     RegisterEventHotKey(
-      chord.virtualKeyCode, chord.carbonModifiers,
+      keyCode, chord.carbonModifiers,
       EventHotKeyID(signature: CarbonAppshotHotKeyRegistrar.signature, id: identifier),
       GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &reference)
   }
@@ -128,14 +140,42 @@ public final class CarbonAppshotHotKeyRegistrar: AppshotHotKeyRegistering {
   fileprivate static let signature: OSType = 0x4150_5348  // APSH
   private static let shared = CarbonHotKeyEventRouter(api: SystemAppshotCarbonAPI())
   private let router: CarbonHotKeyEventRouter
+  private let keyboardLayout: KeyboardLayout.Reader
+  private let observe: (@escaping () -> Void) -> (() -> Void)
 
-  public init() { router = Self.shared }
-  init(api: AppshotCarbonAPI) { router = CarbonHotKeyEventRouter(api: api) }
+  public init() {
+    router = Self.shared
+    keyboardLayout = KeyboardLayout.current
+    observe = { refresh in
+      let center = DistributedNotificationCenter.default()
+      let token = center.addObserver(
+        forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+        object: nil, queue: .main
+      ) { _ in
+        // Leave the TIS notification callback before refreshing the read gate.
+        DispatchQueue.main.async { refresh() }
+      }
+      return { center.removeObserver(token) }
+    }
+  }
+
+  init(api: AppshotCarbonAPI, keyboardLayout: @escaping KeyboardLayout.Reader,
+       observe: @escaping (@escaping () -> Void) -> (() -> Void) = { _ in {} }) {
+    router = CarbonHotKeyEventRouter(api: api)
+    self.keyboardLayout = keyboardLayout
+    self.observe = observe
+  }
 
   public func register(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
     -> AppshotHotKeyToken
   {
-    try router.register(chord, handler: handler)
+    let binding = AppshotLayoutBinding(chord, router: router, read: keyboardLayout, handler: handler)
+    try binding.refresh()
+    let stop = observe { [weak binding] in try? binding?.refresh() }
+    return AppshotHotKeyToken(chord: chord, available: { binding.isRegistered }) {
+      stop()
+      binding.cancel()
+    }
   }
 
   public func unregister(_ token: AppshotHotKeyToken) { token.cancel() }
@@ -143,6 +183,71 @@ public final class CarbonAppshotHotKeyRegistrar: AppshotHotKeyRegistering {
   // Deterministic dispatch seam exercises the same path as Carbon, without registration.
   func dispatch(identifier: UInt32, pressed: Bool) {
     router.dispatch(identifier: identifier, pressed: pressed)
+  }
+}
+
+/// A saved chord names a character. Its Carbon registration names a physical key.
+/// Retire the old registration even if no safe replacement is currently available.
+private final class AppshotLayoutBinding {
+  private let chord: AppshotChord
+  private let router: CarbonHotKeyEventRouter
+  private let read: KeyboardLayout.Reader
+  private let handler: AppshotCaptureHandler
+  private let lock = NSLock()
+  private var active: AppshotHotKeyToken?
+  private var code: UInt32?
+  private var cancelled = false
+
+  init(_ chord: AppshotChord, router: CarbonHotKeyEventRouter, read: @escaping KeyboardLayout.Reader,
+       handler: @escaping AppshotCaptureHandler) {
+    self.chord = chord
+    self.router = router
+    self.read = read
+    self.handler = handler
+  }
+
+  var isRegistered: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return active != nil && !cancelled
+  }
+
+  private func resolve() -> UInt32? {
+    KeyboardLayout.shortcut(String(chord.key), command: chord.modifiers.contains(.command),
+                            shift: chord.modifiers.contains(.shift), read: read).map(UInt32.init)
+  }
+
+  func refresh() throws {
+    // Reading TIS can run callbacks. Never hold a registration lock across it.
+    let mapped = resolve()
+    lock.lock()
+    defer { lock.unlock() }
+    guard !cancelled, active == nil || mapped != code else { return }
+    active?.cancel()
+    active = nil
+    code = nil
+    guard let mapped else { throw AppshotError.hotKeyRegistrationFailed }
+    active = try router.register(chord, keyCode: mapped) { [weak self] finish in
+      guard let self, self.isCurrent(mapped) else { finish(); return }
+      self.handler(finish)
+    }
+    code = mapped
+  }
+
+  private func isCurrent(_ expected: UInt32) -> Bool {
+    guard resolve() == expected else { return false }
+    lock.lock()
+    defer { lock.unlock() }
+    return !cancelled && code == expected
+  }
+
+  func cancel() {
+    lock.lock()
+    cancelled = true
+    let prior = active
+    active = nil
+    lock.unlock()
+    prior?.cancel()
   }
 }
 
@@ -161,7 +266,7 @@ private final class CarbonHotKeyEventRouter {
     if let eventHandler { api.removeHandler(eventHandler) }
   }
 
-  func register(_ chord: AppshotChord, handler: @escaping AppshotCaptureHandler) throws
+  func register(_ chord: AppshotChord, keyCode: UInt32, handler: @escaping AppshotCaptureHandler) throws
     -> AppshotHotKeyToken
   {
     lock.lock()
@@ -184,7 +289,7 @@ private final class CarbonHotKeyEventRouter {
     let identifier = nextID
     nextID &+= 1
     var reference: EventHotKeyRef?
-    let result = api.register(chord: chord, identifier: identifier, reference: &reference)
+    let result = api.register(chord: chord, keyCode: keyCode, identifier: identifier, reference: &reference)
     if result == eventHotKeyExistsErr { throw AppshotError.shortcutConflict }
     guard result == noErr, let reference else { throw AppshotError.hotKeyRegistrationFailed }
     entries[identifier] = handler
@@ -236,6 +341,7 @@ public final class AppshotShortcutController {
   private var token: AppshotHotKeyToken?
   private var handler: AppshotCaptureHandler?
   public private(set) var settings: AppshotSettings
+  var isRegistered: Bool { token?.isRegistered == true }
   public let loadWarning: AppshotSettingsWarning?
 
   public init(registrar: AppshotHotKeyRegistering, store: AppshotSettingsStoring) throws {
@@ -318,16 +424,5 @@ extension AppshotChord {
       case .command: result |= UInt32(cmdKey)
       }
     }
-  }
-
-  fileprivate var virtualKeyCode: UInt32 {
-    let codes: [Character: UInt32] = [
-      "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7,
-      "C": 8, "V": 9, "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15,
-      "Y": 16, "T": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22,
-      "5": 23, "9": 25, "7": 26, "8": 28, "0": 29, "O": 31, "U": 32,
-      "I": 34, "P": 35, "L": 37, "J": 38, "K": 40, "N": 45, "M": 46,
-    ]
-    return codes[key]!
   }
 }

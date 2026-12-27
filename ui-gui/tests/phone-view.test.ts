@@ -55,3 +55,10 @@ test("a task list, a live update and an opened report leave for the phone by the
   const next = [1766600000.5, "task:mac:t-1", "2026-12-25"];
   assert.deepEqual(phoneView({ next, rows: [{ delivery_id: null, unread: true }] }), { next, rows: [{ delivery_id: null, unread: true }] });
 });
+
+test("phone run records preserve the count of denied operations without forwarding commands", () => {
+  const run = {denials:["Bash(echo PRIVATE_ARG)", "Read(/private/notes.md)"], status:"completed"};
+  const [view] = phoneView({attempts:[run]}).attempts;
+  assert.deepEqual(view.denials, ["这次请求未获允许", "这次请求未获允许"]);
+  assert.equal(run.denials[0], "Bash(echo PRIVATE_ARG)");
+});

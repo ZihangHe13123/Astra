@@ -87,7 +87,8 @@ def test_overdue_one_shot_reminder_runs_once_after_restart(tmp_path, late):
 @pytest.mark.parametrize(("kind", "options", "late", "missed"), [
     ("reminder", {"grace_seconds": 10}, 60, 1),
     ("check", {}, 6 * 60, 1),
-    ("reminder", {"interval_seconds": 3600}, 3 * 86400 + 600, 73),
+    ("reminder", {"interval_seconds": 3600, "grace_seconds": 300}, 3 * 86400 + 600, 73),
+    ("reminder", {"interval_seconds": 3600}, 3 * 86400 + 1801, 73),
 ])
 def test_overdue_checks_repeats_and_custom_windows_still_skip(tmp_path, kind, options, late, missed):
     store = JobStore(tmp_path / "home")

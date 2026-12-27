@@ -195,3 +195,17 @@ def test_only_a_question_without_a_topic_is_bounded_by_its_window():
     old = FRIDAY.timestamp() - 40 * 86400
     assert not plan.window_only and plan.allows(old) and not plan.contains(old)
     assert not plan.allows(FRIDAY.timestamp() + 1)
+
+
+@pytest.mark.parametrize("query", [
+    "2024年12月25日我们聊了什么", "2024-12-25我们聊了什么", "2024年12月25日到12月26日我们聊了什么",
+    "2024年12月25日到2024-12-26我们聊了什么", "2024-12-25到26号我们聊了什么",
+])
+def test_a_date_touching_chinese_words_only_returns_conversations_from_the_named_window(world, query):
+    days = (FRIDAY.date() - datetime(2024, 12, 25).date()).days
+    world.say((days + 1, "前一天打扫阁楼"), (days, "当天收到了明信片"), (days - 1, "隔天领取了照片"),
+              (days - 2, "之后整理资料"), (0, "今天准备搬家"))
+    expected = {"当天收到了明信片"}
+    if "到" in query:
+        expected.add("隔天领取了照片")
+    assert set(world.ask(query)) == expected

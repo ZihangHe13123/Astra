@@ -14,7 +14,7 @@ from agent.runtime.jobs.calendar import WEEKDAYS, calendar_schedule, describe, l
 from agent.runtime.jobs.monitor import source_settings, updated_source
 from agent.runtime.jobs.webhooks import configured_event, event_filter
 from agent.runtime.jobs.store import (
-    DEFAULT_TARGETS, NOTIFY_POLICIES, ONE_SHOT_GRACE, PUSH_TARGETS, JobStore, always_catch_up, normalize_trigger,
+    DEFAULT_TARGETS, NOTIFY_POLICIES, PUSH_TARGETS, JobStore, always_catch_up, normalize_trigger,
 )
 from agent.runtime.message_source import PERSON_WITHIN_TURN
 from agent.runtime.peer_link import PERSONAL_NAME
@@ -525,9 +525,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 next_at=schedule.get("at"), interval_seconds=interval,
                 calendar=schedule.get("calendar"), trigger=schedule.get("trigger"), notify=notify or "always",
                 targets=DEFAULT_TARGETS if targets is None else targets, attachments=attachments,
-                # The same catch-up windows as `astra jobs add`, unless the person chose one.
-                grace_seconds=grace if grace is not None else
-                3600 if schedule.get("calendar") else min(interval / 2, 3600) if interval else ONE_SHOT_GRACE,
+                grace_seconds=grace,
                 kind="check" if check else "reminder", model="",
                 web=bool(web) if check else False, mail=bool(mail) if check else False,
                 read_calendar=bool(read_calendar) if check else False,

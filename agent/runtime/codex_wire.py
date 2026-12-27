@@ -5,6 +5,7 @@ import hashlib
 import json
 
 from .llm import LLMResponseError
+from .utf8_text import utf8_text, utf8_values
 
 STATE_KEY = "_provider_state"
 
@@ -26,12 +27,17 @@ def signature(message: dict) -> str:
     for tc in message.get("tool_calls") or []:
         call = _call(tc)
         try:
-            call["arguments"] = json.loads(call["arguments"])
+            # An explicitly blank field accepted for a no-argument tool
+            # is stored as {} by the registry before the next request.
+            call["arguments"] = json.loads(call["arguments"]) if call["arguments"].strip() else {}
         except (ValueError, TypeError):
             pass
         calls.append(call)
     value = {"content": message.get("content") or "", "calls": calls}
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    # Parsing a JSON argument may uncover an escaped filesystem byte.
+    # Escape at the JSON boundary to keep it distinct from a literal backslash.
+    payload = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8", errors="backslashreplace")).hexdigest()
 
 
 def _content(value, *, assistant: bool = False) -> list[dict]:
@@ -97,7 +103,15 @@ def input_items(messages: list[dict], *, account: str, model: str) -> tuple[str,
     return "\n\n".join(instructions), items
 
 
-def completed_response(response: dict, *, account: str, model: str) -> dict:
+def normalize_usage(raw: dict) -> dict:
+    prompt, completion = int(raw.get("input_tokens") or 0), int(raw.get("output_tokens") or 0)
+    cached = (raw.get("input_tokens_details") or {}).get("cached_tokens")
+    # Not reported is unknown. A reported zero is a miss.
+    cache = {} if cached is None else {"prompt_cache_hit_tokens": int(cached), "prompt_cache_miss_tokens": max(0, prompt - int(cached))}
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, **cache}
+
+
+def completed_response(response: dict, *, account: str, model: str, tools: list[dict] | None = None) -> dict:
     """Validate the entire completed batch before returning anything executable."""
     if response.get("status") != "completed":
         raise LLMResponseError("incomplete_response", "Codex response did not complete.")
@@ -106,7 +120,7 @@ def completed_response(response: dict, *, account: str, model: str) -> dict:
     for item in response.get("output") or []:
         kind = item.get("type")
         if kind == "reasoning":
-            summary = [p for p in item.get("summary", []) if p.get("type") == "summary_text"]
+            summary = utf8_values([p for p in item.get("summary", []) if p.get("type") == "summary_text"])
             summaries.extend(str(p.get("text") or "") for p in summary)
             if item.get("encrypted_content"):
                 skeleton.append({"type": kind, "encrypted_content": item["encrypted_content"], "summary": summary})
@@ -114,6 +128,8 @@ def completed_response(response: dict, *, account: str, model: str) -> dict:
             if item.get("status", "completed") != "completed":
                 raise LLMResponseError("incomplete_response", "Codex assistant message is incomplete.")
             text = "".join(str(p.get("text") or p.get("refusal") or "") for p in item.get("content", []))
+            # Build the ranges against the same visible text we replay.
+            text = utf8_text(text)
             phase = item.get("phase") or "final_answer"
             if phase not in {"commentary", "final_answer"}:
                 raise LLMResponseError("incomplete_response", "Unrecognized Codex assistant phase.")
@@ -124,7 +140,15 @@ def completed_response(response: dict, *, account: str, model: str) -> dict:
             if not call_id or call_id in ids or not name or item.get("status", "completed") != "completed":
                 raise LLMResponseError("conflicting_tool_identity", "Missing, duplicate or incomplete Codex tool identity.")
             try:
-                if not isinstance(arguments, str) or not isinstance(json.loads(arguments), dict):
+                if isinstance(arguments, str) and not arguments.strip():
+                    # Preserve the original wire value until stream consistency
+                    # and the actual callable's signature have both been checked.
+                    from .tools.registry import ToolRegistry
+
+                    declared = next((t for t in tools or [] if t.get("type") == "function" and t.get("name") == name), {})
+                    if not ToolRegistry.accepts_empty_arguments(declared.get("parameters")):
+                        raise ValueError
+                elif not isinstance(arguments, str) or not isinstance(json.loads(arguments), dict):
                     raise ValueError
             except ValueError as exc:
                 raise LLMResponseError("invalid_tool_arguments", "Codex tool arguments are not a complete JSON object.") from exc
@@ -136,16 +160,12 @@ def completed_response(response: dict, *, account: str, model: str) -> dict:
     if not content.strip() and not calls:
         raise LLMResponseError("reasoning_only_response" if summaries else "empty_response", "Codex returned no answer or tool call.")
     raw = response.get("usage") or {}
-    prompt, completion = int(raw.get("input_tokens") or 0), int(raw.get("output_tokens") or 0)
-    cached = (raw.get("input_tokens_details") or {}).get("cached_tokens")
-    # Not reported is unknown; a reported 0 is a miss.
-    cache = {} if cached is None else {"prompt_cache_hit_tokens": int(cached), "prompt_cache_miss_tokens": max(0, prompt - int(cached))}
     return {"content": content, "tool_calls": calls, "reasoning_content": "\n\n".join(summaries),
             "finish_reason": "tool_calls" if calls else "stop", "tool_call_state": "complete",
             STATE_KEY: {"provider": "openai-codex", "account": account_scope(account), "model": model,
                         "signature": signature({"content": content, "tool_calls": calls}), "items": skeleton,
                         "reasoning_tokens": int((raw.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)},
-            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, **cache}}
+            "usage": normalize_usage(raw)}
 
 
 class OutputStream:

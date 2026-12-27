@@ -477,26 +477,28 @@ def test_backend_builds_image_message_content(tmp_path):
     assert blocks[1].data["url"].startswith("data:image/png;base64,")
 
 
-def test_backend_extracts_quoted_image_path_from_text(tmp_path):
+def test_backend_preserves_selected_quoted_image_path_in_text(tmp_path):
     image = tmp_path / "sample image.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    blocks = build_user_message_content(f'"{image}" 分析这张图', max_bytes=100)
+    text = f'"{image}" 分析这张图'
+    blocks = build_user_message_content(text, max_bytes=100, image_paths=[str(image)])
 
     assert blocks[0].type == "text"
-    assert blocks[0].data["text"] == " 分析这张图"
+    assert blocks[0].data["text"] == text
     assert blocks[1].type == "image_url"
     assert blocks[1].data["url"].startswith("data:image/png;base64,")
 
 
-def test_backend_extracts_unquoted_image_path_from_text(tmp_path):
+def test_backend_preserves_selected_unquoted_image_path_in_text(tmp_path):
     image = tmp_path / "sample.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    blocks = build_user_message_content(f"Analyze this image: {image}", max_bytes=100)
+    text = f"Analyze this image: {image}"
+    blocks = build_user_message_content(text, max_bytes=100, image_paths=[str(image)])
 
     assert blocks[0].type == "text"
-    assert blocks[0].data["text"] == "Analyze this image: "
+    assert blocks[0].data["text"] == text
     assert blocks[1].type == "image_url"
 
 
@@ -506,10 +508,11 @@ def test_backend_extracts_multiple_pasted_image_paths_as_attachments(tmp_path):
     first.write_bytes(b"\x89PNG\r\n\x1a\n")
     second.write_bytes(b"\xff\xd8\xff")
 
-    blocks = build_user_message_content(f'"{first}"\n"{second}"\n分析这两张图', max_bytes=100)
+    text = f'"{first}"\n"{second}"\n分析这两张图'
+    blocks = build_user_message_content(text, max_bytes=100, image_paths=[str(first), str(second)])
 
     assert blocks[0].type == "text"
-    assert blocks[0].data["text"] == "\n\n分析这两张图"
+    assert blocks[0].data["text"] == text
     assert [block.type for block in blocks[1:]] == ["image_url", "image_url"]
     assert blocks[1].data["source_path"].endswith("first.png")
     assert blocks[2].data["source_path"].endswith("second.jpg")
@@ -528,7 +531,7 @@ def test_backend_extracts_concatenated_windows_image_paths(monkeypatch, tmp_path
 
     blocks = build_user_message_content(f"{first_win}{second_win}", max_bytes=100)
 
-    assert blocks[0].data["text"] == "Describe this image."
+    assert blocks[0].data["text"] == f"{first_win}{second_win}"
     assert [block.type for block in blocks[1:]] == ["image_url", "image_url"]
     assert blocks[1].data["source_path"].endswith("first.png")
     assert blocks[2].data["source_path"].endswith("second.png")
@@ -2532,7 +2535,8 @@ def test_git_runner_uses_blocking_subprocess_for_unicode_cwd(monkeypatch, tmp_pa
     assert captured["args"] == [
         "git", "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
         "-c", "submodule.recurse=false", "-c", "log.showSignature=false", "-c", "format.pretty=medium",
-        "-c", "status.submoduleSummary=false", "status", "--ignore-submodules=dirty",
+        "-c", "status.submoduleSummary=false", "-c", "core.quotepath=false",
+        "status", "--ignore-submodules=dirty",
     ]
     assert str(captured["kwargs"]["cwd"]) == str(unicode_cwd)
     assert captured["kwargs"]["env"]["GIT_OPTIONAL_LOCKS"] == "0"
@@ -10299,6 +10303,32 @@ def test_repeated_identical_read_image_occurrences_are_idempotent_or_newly_charg
     assert all(count <= 12 for count in image_counts)
     assert max(image_counts) == expected_max_images
     assert not any(event.get("code") == "vision_preprocess_failed" for event in events)
+
+
+def test_a_later_image_read_with_the_same_provider_id_keeps_its_own_attachment(tmp_path):
+    sources = [_write_react_pattern_png(tmp_path / f"{i}.png", size)
+               for i, size in enumerate(((16, 16), (24, 32)))]
+
+    class Images(CapturingVisionLLM):
+        async def chat_stream(self, messages, tools):
+            self.calls.append(messages)
+            if len(self.calls) <= len(sources):
+                yield {"type": "tool_calls", "content": "", "usage": None, "calls": [
+                    {"id": "reused", "name": "read_image",
+                     "arguments": json.dumps({"path": str(sources[len(self.calls) - 1])})},
+                ]}
+            else:
+                yield {"type": "done", "content": "both", "usage": None}
+
+    registry = ToolRegistry()
+    register_image_tools(registry, workdir=str(tmp_path))
+    llm = Images(policy=VisionPreprocessPolicy())
+    agent = ReActAgent("agent", llm, registry, max_iterations=4)
+    run(_collect_stream(agent.reply_stream(Msg(content=[ContentBlock.text("compare the two files")]))))
+    images = [[part["image_url"]["url"] for m in prompt if isinstance(m.get("content"), list)
+               for part in m["content"] if part.get("type") == "image_url"] for prompt in llm.calls]
+    assert [len(items) for items in images] == [0, 1, 2]
+    assert images[2][0] == images[1][0] != images[2][1]
 
 
 def test_provider_prompt_image_count_and_bytes_are_revalidated_before_stream(tmp_path):

@@ -268,7 +268,8 @@ def tick(store: JobStore, *, manual_job: str = "", now: float | None = None, max
                 # Retain the single scheduler owner and per-job occurrence
                 # locks. Only model-free reminders may run beside a check.
                 for _ in range(100):
-                    notice = store.claim_due(now=now, reminders_only=True, last_interaction=interaction)
+                    notice = store.claim_due(now=now, reminders_only=True, last_interaction=interaction,
+                                             track_waiting=True)
                     if notice is None:
                         break
                     execute(store, notice)
@@ -277,7 +278,7 @@ def tick(store: JobStore, *, manual_job: str = "", now: float | None = None, max
                 delivered += store.deliver_pending(now=now)
 
             for _ in range(1 if manual_job else min(100, max(1, max_runs))):
-                run = store.claim_due(now=now, manual_job=manual_job, last_interaction=interaction,
+                run = store.claim_due(now=now, manual_job=manual_job, last_interaction=interaction, track_waiting=True,
                                       over_budget=not manual_job and budget_exceeded())
                 if run is None:
                     break

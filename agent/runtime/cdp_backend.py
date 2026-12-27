@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from .process_env import browser_child_environment, hidden_process_creationflags
-from .browser_session import BackendCapabilities
+from .browser_session import BackendCapabilities, BrowserNavigationError
 
 logger = logging.getLogger(__name__)
 
@@ -459,6 +459,9 @@ class CdpConnection:
         self._stderr_drain_task: asyncio.Task | None = None
         self._started = False
         self._event_waiters: dict[str, list[asyncio.Future]] = {}
+        self._action_lock = asyncio.Lock()
+        self._dialogs: list[dict] | None = None
+        self._dialog_tasks: set[asyncio.Task] = set()
         self._page_ws_url = page_ws_url
         self._browser_ws_url = browser_ws_url
         self._target_id = target_id
@@ -905,6 +908,8 @@ class CdpConnection:
                         else:
                             future.set_result(msg.get("result", {}))
                 method = msg.get("method")
+                if method == "Page.javascriptDialogOpening" and self._dialogs is not None:
+                    self._opened_dialog(msg.get("params") or {})
                 if method and method in self._event_waiters:
                     waiters = self._event_waiters.pop(method)
                     for waiter in waiters:
@@ -918,6 +923,31 @@ class CdpConnection:
             self._pending.clear()
         finally:
             self._started = False
+
+    def _opened_dialog(self, params: dict) -> None:
+        """Resolve a script dialog without blocking the reader that receives its acknowledgement."""
+        assert self._dialogs is not None
+        kind = str(params.get("type") or "unknown")
+        message = str(params.get("message") or "")
+        receipt: dict[str, Any] = {"type": kind, "message": message[:2048], "action": "unconfirmed"}
+        if len(message) > 2048:
+            receipt["truncated"] = True
+        if len(self._dialogs) < 8:
+            self._dialogs.append(receipt)
+
+        async def respond():
+            # A click is not consent to a follow-up confirmation, text prompt
+            # or departure with unsaved changes. Only alert has no choice.
+            accept = kind == "alert"
+            try:
+                await self.send("Page.handleJavaScriptDialog", {"accept": accept})
+            except Exception:
+                return  # Never repeat an uncertain dialog response.
+            receipt["action"] = "accepted" if accept else "dismissed"
+
+        task = asyncio.create_task(respond())
+        self._dialog_tasks.add(task)
+        task.add_done_callback(self._dialog_tasks.discard)
 
     def _event_future(self, method: str) -> asyncio.Future:
         future = asyncio.get_running_loop().create_future()
@@ -951,15 +981,20 @@ class CdpConnection:
     async def navigate(self, url: str, *, wait_ms: int = 2000) -> str:
         """Navigate to a URL and wait for the page to settle."""
         loaded = self._event_future("Page.loadEventFired")
-        result = await self.send("Page.navigate", {"url": url})
         try:
-            await asyncio.wait_for(loaded, timeout=max(0.1, wait_ms / 1000.0))
-        except asyncio.TimeoutError:
-            waiters = self._event_waiters.get("Page.loadEventFired", [])
-            if loaded in waiters:
+            result = await self.send("Page.navigate", {"url": url})
+            if error := result.get("errorText"):
+                raise BrowserNavigationError(f"Page.navigate failed: {error}")
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(loaded, timeout=max(0.1, wait_ms / 1000.0))
+            return result.get("frameId", "")
+        finally:
+            loaded.cancel()
+            waiters = self._event_waiters.get("Page.loadEventFired")
+            if waiters and loaded in waiters:
                 waiters.remove(loaded)
-        frame_id = result.get("frameId", "")
-        return frame_id
+                if not waiters:
+                    self._event_waiters.pop("Page.loadEventFired", None)
 
     async def evaluate(self, expression: str) -> Any:
         """Execute JavaScript and return the result value."""
@@ -987,6 +1022,30 @@ class CdpConnection:
         """Run our bounded helper in one named isolated world, never retry writes."""
         params = dict(args)  # Capture request-local approval before the first await.
         writing = operation in {"click", "type", "fill", "check", "select"}
+        if not writing:
+            return await self._run_page_operation(operation, params, writing=False)
+        # A dialog carries no command ID. Keep one write per page in flight,
+        # and never answer dialogs from an idle or handed-off browser.
+        async with self._action_lock:
+            dialogs: list[dict] = []
+            self._dialogs = dialogs
+            try:
+                result = await self._run_page_operation(operation, params, writing=True)
+                self._dialogs = None
+                if self._dialog_tasks:
+                    await asyncio.wait(self._dialog_tasks, timeout=0.25)
+                if dialogs:
+                    result["dialogs"] = dialogs
+                return result
+            finally:
+                self._dialogs = None
+                pending = tuple(self._dialog_tasks)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_page_operation(self, operation: str, params: dict[str, Any], *, writing: bool) -> dict[str, Any]:
         before_url = ""
         dispatched = False
         try:
@@ -1193,6 +1252,8 @@ class CdpBrowserBackend:
         self._host_headed = False
         self._host_profile_dir = ""
         self._connections: dict[str, CdpConnection] = {}
+        # Targets attached with connect_existing do not belong to our managed Chrome.
+        self._attached_tabs: set[str] = set()
         self._connection_lock = asyncio.Lock()
 
     @property
@@ -1360,8 +1421,13 @@ class CdpBrowserBackend:
             raise RuntimeError("websockets is required for interactive browser tools")
         key = tab_id or "default"
         async with self._connection_lock:
+            if key in self._attached_tabs:
+                existing = self._connections[key]
+                if not existing.is_connected:
+                    raise RuntimeError("Attached browser connection lost; reconnect to the original tab")
+                return existing
             if self._host is not None and not self._host.is_connected:
-                await self._shutdown_host_locked()
+                await self._shutdown_host_locked(keep_attached=True)
             if self._host is None:
                 self._host = CdpConnection(
                     self._chrome_path,
@@ -1407,24 +1473,28 @@ class CdpBrowserBackend:
                         wait_ms=500,
                     )
                 return
-            target_id = conn.target_id
-            await conn.close()
-            if self._host is not None and self._host.is_connected:
-                with suppress(Exception):
-                    await self._host.close_target(target_id)
+            await self._close_page_locked(key, conn)
 
-    async def _shutdown_host_locked(self) -> None:
-        """Close every page and the one shared Chrome process. Lock must be held."""
+    async def _close_page_locked(self, key: str, conn: CdpConnection) -> None:
+        if key in self._attached_tabs:
+            self._attached_tabs.remove(key)
+            await conn.close()  # Detach only. Never close a user's target through another host.
+            return
+        target_id = conn.target_id
+        await conn.close()
+        if self._host is not None and self._host.is_connected:
+            with suppress(Exception):
+                await self._host.close_target(target_id)
+
+    async def _shutdown_host_locked(self, *, keep_attached: bool = False) -> None:
+        """Close the managed Chrome and, on full shutdown, detach external pages."""
         host = self._host
-        for conn in set(self._connections.values()):
-            if conn is host:
+        for key, conn in list(self._connections.items()):
+            if keep_attached and key in self._attached_tabs:
                 continue
-            target_id = conn.target_id
-            await conn.close()
-            if host is not None and host.is_connected:
-                with suppress(Exception):
-                    await host.close_target(target_id)
-        self._connections.clear()
+            self._connections.pop(key)
+            if conn is not host:
+                await self._close_page_locked(key, conn)
         self._host_tab_id = ""
         if host is not None:
             await host.close()
@@ -1504,6 +1574,7 @@ class CdpBrowserBackend:
             )
             await conn.start()
             self._connections[key] = conn
+            self._attached_tabs.add(key)
 
         lines = [
             f"Connected to existing Chrome on {host}:{port}",
@@ -1642,9 +1713,15 @@ class CdpBrowserBackend:
     async def interactive_handoff(
         self, *, tab_id: str, url: str, profile_dir: str = ""
     ) -> str:
-        """Migrate all logical tabs once into one managed visible Chrome."""
+        """Keep attached tabs in place. Only migrate tabs owned by the managed browser."""
+        tab_id = tab_id or "default"
+        if tab_id in self._attached_tabs:
+            existing = await self.ensure_connection(tab_id)
+            return f"Existing Chrome tab is ready at {await existing.get_url() or url}"
         urls: dict[str, str] = {}
         for key, connection in list(self._connections.items()):
+            if key in self._attached_tabs:
+                continue
             try:
                 urls[key] = await connection.get_url()
             except Exception:
@@ -1653,7 +1730,8 @@ class CdpBrowserBackend:
         if not self._host_headed or (
             profile_dir and self._host_profile_dir != profile_dir
         ):
-            await self.close_connection()
+            async with self._connection_lock:
+                await self._shutdown_host_locked(keep_attached=True)
             for key, current_url in urls.items():
                 await self.ensure_connection(
                     key,

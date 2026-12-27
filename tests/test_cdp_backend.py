@@ -936,3 +936,107 @@ def test_existing_debugger_checks_returned_endpoint(host, endpoint, expected, mo
     else:
         assert result.startswith("[Browser]")
         connect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["attached", "mixed", "lost"])
+def test_attached_handoff_never_replaces_a_live_target(monkeypatch, mode):
+    from agent.runtime import cdp_backend
+
+    pages = []
+    url = "https://example.test/account"
+
+    class Page:
+        def __init__(self, *args, target_id="", **kwargs):
+            self.target_id = target_id or "managed"
+            self.is_connected = False
+            self.url = url
+            pages.append(self)
+
+        async def start(self):
+            self.is_connected = True
+
+        async def close(self):
+            self.is_connected = False
+
+        async def navigate(self, address, **kwargs):
+            self.url = address
+
+        async def get_url(self):
+            return self.url
+
+        async def create_page(self, address):
+            page = Page()
+            await page.start()
+            await page.navigate(address)
+            return page
+
+    monkeypatch.setattr(cdp_backend, "CdpConnection", Page)
+    monkeypatch.setattr(cdp_backend, "interactive_dependency_available", lambda: True)
+    monkeypatch.setattr(cdp_backend, "list_existing_targets", mock.AsyncMock(return_value=[{
+        "id": "personal", "url": url, "title": "account", "ws_url": "ws://127.0.0.1:9222/devtools/page/personal"
+    }]))
+
+    async def scenario():
+        backend = CdpBrowserBackend("/unused")
+        try:
+            await backend.connect_existing(port=9222, tab_id="user")
+            original = pages[0]
+            if mode == "mixed":
+                managed = await backend.ensure_connection("owned", url="https://managed.test/")
+                await backend.interactive_handoff(tab_id="owned", url="https://managed.test/")
+                assert not managed.is_connected
+            before = list(pages)
+            await backend.interactive_handoff(tab_id="user", url=url, profile_dir="different")
+            original.url = "https://example.test/after-user-input"
+            if mode == "lost":
+                await original.close()
+                with pytest.raises(RuntimeError, match="reconnect"):
+                    await backend.interactive_resume(tab_id="user", url=url)
+            else:
+                resumed = await backend.interactive_resume(tab_id="user", url=url)
+                assert original.url in resumed and original.is_connected
+                assert backend._connections["user"] is original
+            assert pages == before
+        finally:
+            await backend.close_connection()
+        assert not any(p.is_connected for p in pages)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["denied", "disconnected", "cancelled", "loaded", "timeout"])
+def test_navigation_reports_the_result_and_unsubscribes(monkeypatch, outcome):
+    async def scenario():
+        connection = CdpConnection("/unused", page_ws_url="ws://fixture")
+        waiting = []
+
+        async def send(method, params):
+            assert method == "Page.navigate"
+            waiter, = connection._event_waiters["Page.loadEventFired"]
+            waiting.append(waiter)
+            if outcome == "denied":
+                return {"frameId": "stale", "errorText": "net::ERR_NAME_NOT_RESOLVED"}
+            if outcome == "disconnected":
+                raise ConnectionError("socket unavailable")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            if outcome == "loaded":
+                waiter.set_result({})
+            return {"frameId": "current"}
+
+        monkeypatch.setattr(connection, "send", send)
+        operation = connection.navigate("https://example.test", wait_ms=1)
+        if outcome == "denied":
+            with pytest.raises(RuntimeError, match="net::ERR_NAME_NOT_RESOLVED"):
+                await operation
+        elif outcome == "disconnected":
+            with pytest.raises(ConnectionError):
+                await operation
+        elif outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+        else:
+            assert await operation == "current"
+        assert waiting[0].done() and not connection._event_waiters.get("Page.loadEventFired")
+
+    run(scenario())

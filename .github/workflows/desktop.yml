@@ -65,6 +65,14 @@ jobs:
           npm --prefix ui-core test
           npm --prefix ui-gui test
           uv run --no-sync python -m pytest -q tests/test_gui_protocol.py tests/test_gui_history_index.py tests/test_history_append_index.py tests/test_gui_session_log.py tests/test_file_change_time.py tests/test_instance_lock.py tests/test_conversation_branches.py tests/test_response_versions.py tests/test_gui_response_branches.py tests/test_backend_peer_branches.py tests/test_gui_reasoning_history.py tests/test_gui_change_navigation.py
+      - name: JSON line framing under the desktop's own Node runtime
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+        run: |
+          electron="$(cd ui-gui && node -p 'require("electron")' | tr -d '\r')"
+          (cd ui-core && "$electron" --import tsx --test tests/backend-lines.test.ts)
+          (cd ui-gui && "$electron" --import tsx --test --test-name-pattern="Unicode line separators" tests/backend-connection.test.ts tests/query-client.test.ts)
+          (cd ui-tui && "$electron" --import tsx --test --test-name-pattern="Unicode line separators" src/app-lifecycle-render.test.tsx)
       - name: Desktop doctor
         run: uv run --no-sync python astra.py doctor --json
       - name: Electron and Python loopback acceptance

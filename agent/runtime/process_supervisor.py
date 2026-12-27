@@ -214,15 +214,18 @@ async def _run(spec_path: Path) -> int:
         await asyncio.wait((task,), timeout=0.1)
 
     if cancelled:
+        output_still_held = False
         try:
             await task
-        except asyncio.CancelledError:
-            pass
+        except asyncio.CancelledError as exc:
+            output_still_held = getattr(exc, "output_still_held", False)
         result = {
             "output": "",
             "error": "[Cancelled] Process cancelled by user",
             "exit_code": -1,
         }
+        if output_still_held:
+            result["output_still_held"] = True
         status = "cancelled"
     else:
         try:

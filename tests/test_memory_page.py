@@ -97,3 +97,147 @@ def test_the_command_line_reports_each_change_as_json(home, tmp_path):
     bad = subprocess.run([sys.executable, "-m", "agent.ui.memory_page", "forget", "nope"],
                          cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
     assert bad.returncode == 1 and json.loads(bad.stdout.strip().splitlines()[-1])["ok"] is False
+
+
+def test_accept_notice_follows_the_persisted_outcome_including_a_new_revision(home):
+    store = MemoryStore()
+
+    def suggest(content):
+        [pid] = store.record_store.add_proposals([
+            ({"action": "remember", "kind": "preference", "summary": "包管理器", "content": content,
+              "scope": "global", "reason": "preference"}, [])
+        ], model="fixture")
+        return str(pid)
+
+    first = suggest("用 yarn")
+    assert "已保存" in apply("accept", [first])
+    [saved] = memory_overview()["saved"]
+    assert saved["content"] == "用 yarn"
+    assert "已有相同记忆" in apply("accept", [suggest("用 yarn")])
+    assert [record["id"] for record in memory_overview()["saved"]] == [saved["id"]]
+
+    changed = suggest("用 pnpm")
+    notice = apply("accept", [changed])
+    assert "待确认" in notice and "已保存" not in notice
+    view = memory_overview()
+    assert [(record["id"], record["content"]) for record in view["saved"]] == [(saved["id"], "用 yarn")]
+    assert [(p["id"], p["action"]) for p in view["proposals"]] == [(int(changed), "revise")]
+    assert "已保存" in apply("accept", [view["proposals"][0]["decision"]])
+    assert memory_overview()["proposals"] == []
+    assert [record["content"] for record in memory_overview()["saved"]] == ["用 pnpm"]
+
+    [stale] = store.record_store.add_proposals([
+        ({"action": "revise", "memory_id": saved["id"], "content": "用 npm"}, [])
+    ], model="fixture")
+    [outdated] = memory_overview()["proposals"]
+    assert outdated["id"] == stale
+    for _ in range(2):
+        notice = apply("accept", [outdated["decision"]])
+        assert "已失效" in notice and "已保存" not in notice
+        assert memory_overview()["proposals"] == []
+        assert [record["content"] for record in memory_overview()["saved"]] == ["用 pnpm"]
+
+
+def test_page_cannot_apply_an_outdated_standing_suggestion_or_report_it_as_saved(home):
+    store = MemoryStore()
+    record, _ = store.remember(kind="preference", summary="Use a table")
+    [pending] = store.record_store.add_proposals([
+        ({"action": "standing", "memory_id": record.record_id, "standing": "notes",
+          "previous_standing": "", "previous_standing_at": "", "previous": record.content}, []),
+    ], model="fixture")
+    [shown] = memory_overview()["proposals"]
+    assert shown["id"] == pending
+    pinned = MemoryStore().set_standing(record.record_id, "critical", source="user")
+    notice = apply("accept", [str(pending)])
+    assert "已失效" in notice and "已保存" not in notice
+    assert MemoryStore().record_store.get(record.record_id) == pinned
+    assert not memory_overview()["proposals"]
+
+
+@pytest.mark.parametrize("decision", ["accept", "dismiss"])
+def test_stale_memory_card_cannot_decide_a_later_revision_under_the_same_id(home, decision):
+    store = MemoryStore()
+    old, _ = store.remember(kind="preference", summary="Reports", content="Use -S")
+    store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "scope": "global", "summary": "Reports",
+          "content": "Use -s"}, []),
+    ], model="fixture")
+    [a] = memory_overview()["proposals"]
+    [b] = memory_overview(history=True)["proposals"]
+    assert a == b and a["action"] == "remember"
+    assert "待确认" in apply("accept", [a["decision"]])
+    [updated] = memory_overview()["proposals"]
+    assert updated["action"] == "revise" and updated["id"] == b["id"]
+    stale = apply(decision, [b["decision"]])
+    assert "已失效" in stale and "已保存" not in stale and "已忽略" not in stale
+    assert MemoryStore().record_store.list_records() == [old]
+    assert memory_overview()["proposals"] == [updated]
+    # Even an older page that sends only the number cannot decide a new revision.
+    assert "已失效" in apply(decision, [str(b["id"])])
+    assert memory_overview()["proposals"] == [updated]
+    result = apply(decision, [updated["decision"]])
+    [stored] = MemoryStore().record_store.list_records(status="active")
+    assert stored.content == ("Use -s" if decision == "accept" else "Use -S")
+    assert ("已保存" if decision == "accept" else "已忽略") in result
+    assert not memory_overview()["proposals"]
+
+
+def test_pending_revision_shows_the_full_difference_even_after_the_summary_limit(home):
+    store = MemoryStore()
+    common = "identical until the final option " * 12
+    old, _ = store.remember(kind="preference", summary="Flags", content=common + "-S")
+    store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "scope": "global", "summary": "Flags",
+          "content": common + "-s"}, []),
+    ], model="fixture")
+    [proposal] = memory_overview()["proposals"]
+    assert "待确认" in apply("accept", [proposal["decision"]])
+    [revision] = memory_overview()["proposals"]
+    assert revision["previous"] == old.content and revision["content"] == common + "-s"
+    assert MemoryStore().record_store.list_records() == [old]
+
+
+def test_page_does_not_bind_a_new_revision_to_an_earlier_record_list(home, monkeypatch):
+    store = MemoryStore()
+    common = "shared notes " * 40
+    store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "scope": "global", "summary": "Flags",
+          "content": common + "-s"}, []),
+    ], model="fixture")
+    [first] = memory_overview()["proposals"]
+    repository = type(store.record_store)
+    read = repository.proposals
+    changed = False
+
+    def transition(repo, **kwargs):
+        nonlocal changed
+        if not changed:
+            changed = True
+            MemoryStore().remember(kind="preference", summary="Flags", content=common + "-S")
+            assert "待确认" in apply("accept", [first["decision"]])
+        return read(repo, **kwargs)
+
+    with monkeypatch.context() as concurrent:
+        concurrent.setattr(repository, "proposals", transition)
+        [shown] = memory_overview()["proposals"]
+    [current] = memory_overview()["proposals"]
+    assert changed and current["previous"] == common + "-S"
+    if shown["decision"] == current["decision"]:
+        assert shown["previous"] == current["previous"]
+    else:
+        assert "已失效" in apply("accept", [shown["decision"]])
+    assert [row.content for row in store.record_store.list_records()] == [common + "-S"]
+
+
+def test_changed_proposal_text_invalidates_an_earlier_choice_even_if_the_action_stays(home):
+    store = MemoryStore()
+    draft = {"action": "remember", "kind": "preference", "scope": "global",
+             "summary": "Format", "content": "Original"}
+    [pid] = store.record_store.add_proposals([(draft, [])], model="fixture")
+    [before] = memory_overview()["proposals"]
+    MemoryStore().record_store.update_pending_proposal(pid, {**draft, "content": "New preference"})
+    assert "已失效" in apply("accept", [before["decision"]])
+    [after] = memory_overview()["proposals"]
+    assert after["content"] == "New preference" and not MemoryStore().record_store.list_records()
+    assert "已保存" in apply("accept", [after["decision"]])
+    assert [r.content for r in MemoryStore().record_store.list_records()] == ["New preference"]

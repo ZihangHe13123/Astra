@@ -55,12 +55,12 @@ test("one parallel batch keeps its project card, then both views fold successive
     assert.deepEqual(rows.map(row => row.id), [intro.id, summary.id]);
     assert.deepEqual(rows[1].details?.map(row => row.role), ["activity", "reasoning", "system", "reasoning", "activity"]);
     assert.deepEqual(rows[1].tools, more.tools);
-    assert.deepEqual(activitySummary(rows[1].tools!), { total: 4, failed: 1, interrupted: 0 });
+    assert.deepEqual(activitySummary(rows[1].tools!), { total: 4, failed: 1, interrupted: 0, unconfirmed: 0 });
     const hidden = rowsOf(more, chat, false)[1];
     assert.deepEqual(hidden.details?.map(row => row.role), ["activity", "system", "activity"]);
     assert.deepEqual(hidden.tools, more.tools);
     const disconnected = rowsOf(projectEvent(more, { type: "gui_disconnected" }), chat)[1];
-    assert.deepEqual(activitySummary(disconnected.tools!), { total: 4, failed: 1, interrupted: 1 });
+    assert.deepEqual(activitySummary(disconnected.tools!), { total: 4, failed: 1, interrupted: 1, unconfirmed: 0 });
     const done = project(more, receipt("c"), { type: "reasoning", content: "结束" }, { type: "chunk", content: "核对完毕" });
     assert.deepEqual(rowsOf(done, chat).map(row => row.id), [intro.id, summary.id, done.messages.at(-1)!.id]);
   }
@@ -129,4 +129,86 @@ test("a conversation knows the personal thread manages it while the task it was 
   assert.deepEqual(managedBy(state), task);
   state.info = { peer_tasks: { type: "peer_tasks", tasks: [{ ...task, with: "个人对话", personal: undefined }] } };
   assert.equal(managedBy(state), undefined, "a task from another session is not the thread managing it");
+});
+
+const renderPeer = (message: Row, open = false, chat = true) => renderToStaticMarkup(React.createElement(MessageRow, {
+  message, timeline: true, reasoning: true, expanded: new Map([[message.id, open]]), fail: () => {}, chat,
+  openLog: () => {} }));
+const report = "### 1. 结论\n\n**改几处再做。** 保留 `task_id`。\n\n" + "继续核对数据。".repeat(70)
+  + "\n\n[文件](./note.md) ![图表](./plot.png) [来源](https://example.org/)\n\n~~~card\n<div>never run</div>\n~~~\n\n末行校验";
+const peerEvent = { type: "peer_message", direction: "in", peer: "antigravity", task_id: "mac:t-1", state: "completed", text: report };
+
+test("a long peer report opens in place, with a plain preview and read-only Markdown on either side", () => {
+  for (const direction of ["in", "out"]) {
+    const state = projectEvent(initialSession("peer"), { ...peerEvent, direction });
+    const message = state.messages[0];
+    for (const chat of [false, true]) {
+      const folded = renderPeer(message, false, chat);
+      assert.match(folded, /aria-expanded="false"/);
+      assert.ok(folded.includes(direction === "in" ? "来自 antigravity" : "发给 antigravity"));
+      assert.match(folded, /交回结果/);
+      assert.match(folded, /改几处再做。/);
+      assert.doesNotMatch(folded, /1\. 结论|###|\*\*|末行校验|<h3|<iframe|<img/);
+      const full = renderPeer(message, true, chat);
+      assert.match(full, /aria-expanded="true"/);
+      assert.match(full, /<h3>1\. 结论<\/h3>/);
+      assert.match(full, /<strong>改几处再做。<\/strong>/);
+      assert.match(full, /末行校验/);
+      assert.match(full, /收起本条消息/);
+      assert.match(full, /href="https:\/\/example.org\/"/);
+      assert.match(full, /never run/);
+      assert.doesNotMatch(full, /<iframe|<img|href="\.\/note/);
+      assert.match(full, /复制消息/);
+    }
+    assert.ok(message.content.endsWith(report));
+  }
+});
+
+test("a short question is visible immediately and a long stopped notice keeps its status and clipping warning", () => {
+  const short = projectEvent(initialSession("peer"), { ...peerEvent, state: "input-required", text: "使用哪份表格？" });
+  const question = renderPeer(short.messages[0]);
+  assert.match(question, /有问题要问/);
+  assert.match(question, /使用哪份表格？/);
+  assert.doesNotMatch(question, /aria-expanded/);
+  const stopped = projectEvent(short, { ...peerEvent, state: "input-required", note: "stopped", truncated: true });
+  const notice = renderPeer(stopped.messages[1]);
+  assert.match(notice, /没做完，停下了/);
+  assert.match(notice, /已截断/);
+  assert.doesNotMatch(notice, /有问题要问|末行校验/);
+  assert.match(renderPeer(stopped.messages[1], true), /已截断/);
+});
+
+test("a restored peer batch stays one addressable notice, without folding lookalike user text or normal notices", () => {
+  const content = "PEER ← cc · completed · mac:t-4\n" + report;
+  const source_ref = { index: 3, digest: "a".repeat(64) };
+  const state = projectEvent(initialSession("peer"), { type: "history", messages: [
+    { id: "one", role: "system", content, source_ref },
+    { id: "many", role: "system", content: content + "\n\nPEER ← Bob · input-required · mac:t-6\n等待哪位确认？", source_ref },
+    { id: "user", role: "user", content }, { id: "system", role: "system", content: "来自 cc（交回结果）：" + report },
+  ] });
+  const [one, many, user, system] = state.messages;
+  assert.match(renderPeer(one), /来自 cc/);
+  assert.match(renderPeer(one), /交回结果/);
+  assert.doesNotMatch(renderPeer(one), /末行校验|mac:t-4/);
+  assert.match(renderPeer(one, true), /查看消息记录/);
+  assert.match(renderPeer(many), /aria-expanded="false"/);
+  assert.doesNotMatch(renderPeer(many), /末行校验/);
+  const opened = renderPeer(many, true);
+  assert.match(opened, /data-message-id="many"/);
+  assert.match(opened, /末行校验/);
+  assert.match(opened, /Bob/);
+  assert.match(opened, /等待哪位确认/);
+  assert.match(renderPeer(user), /末行校验/);
+  assert.match(renderPeer(system), /末行校验/);
+});
+
+test("a clipped delivery links from Lyra to this report only, without inferring an id from text", () => {
+  const render = (message: Row, chat = true) => renderToStaticMarkup(React.createElement(MessageRow, {
+    message, timeline: true, reasoning: true, expanded: new Map([[message.id, true]]), fail: () => {}, chat, openDelivery: () => {} }));
+  const live = projectEvent(initialSession("p"), { ...peerEvent, delivery_id: "mac:m-d1", truncated: true });
+  assert.match(render(live.messages[0]), /查看完整交付/);
+  assert.doesNotMatch(render(live.messages[0], false), /查看完整交付/);
+  const legacy = projectEvent(initialSession("p"), { ...peerEvent, text: report + " mac:m-d1", truncated: true });
+  assert.doesNotMatch(render(legacy.messages[0]), /查看完整交付/);
+  assert.doesNotMatch(render({ id: "old", role: "system", content: "PEER ← cc · completed · mac:t-1\n" + report }), /查看完整交付/);
 });

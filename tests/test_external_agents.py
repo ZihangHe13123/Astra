@@ -82,7 +82,7 @@ def eventually(check, seconds=15.0):
 class Desk:
     """The session that asks, and what it needs to have an outside agent work for it."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, versioned=False):
         self.root = tmp_path
         self.bin = tmp_path / "bin"
         self.copy = tmp_path / "copy"
@@ -94,9 +94,18 @@ class Desk:
         self.command.chmod(0o755)
         self.mailbox = tmp_path / "state" / "peers.db"
         self.asker = PeerLink(self.mailbox)
-        self.asker.join("personal", "个人对话")
+        self.thread = tmp_path / "sessions/personal.json" if versioned else None
+        self.asker.join("personal", "个人对话", path=self.thread)
         self.marks = {}
         self.answers = []
+
+    def version(self, task_id):
+        """Read the same current reference an initiating client gets from peer_list."""
+        rows = self.asker.tasks() + self.asker.unchecked()
+        return next(r.get("version", "") for r in rows if r["task_id"] == task_id)
+
+    def follow_up(self, text, *, task_id):
+        return self.asker.send(text, task_id=task_id, version=self.version(task_id))
 
     def start(self, **changes):
         options = {"mailbox": self.mailbox, "identity": "agent_1", "name": "修测试", "agent": "cc", "model": "opus",
@@ -152,9 +161,9 @@ class Desk:
         return [int(r[0]) for r in rows if len(r) == 3 and str(self.root) in r[2] and not r[1].startswith("Z")]
 
 
-@pytest.fixture
-def desk(tmp_path, monkeypatch):
-    desk = Desk(tmp_path)
+@pytest.fixture(params=[False, True], ids=["legacy", "deliveries"])
+def desk(tmp_path, monkeypatch, request):
+    desk = Desk(tmp_path, request.param)
     monkeypatch.setenv("ASTRA_CLAUDE_CODE_COMMAND", str(desk.command))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "config"))
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
@@ -181,17 +190,17 @@ def test_work_is_done_sent_back_done_again_and_accepted_in_one_conversation(desk
     assert (closed["agent"], closed["model"], closed["workspace"]) == ("cc", "opus", str(desk.copy.resolve()))
 
     assert desk.start() == peer_id
-    desk.asker.send("Also the other one.", task_id=task_id)
+    desk.follow_up("Also the other one.", task_id=task_id)
     assert desk.answer()["body"] == "Done, turn 2\n\n[1m 1s · $0.25 · denied operations: none]"  # of this run alone
-    assert desk.asker.update(task_id, "accepted", "Looked at the diff.")["state"] == "accepted"
+    assert desk.asker.update(task_id, "accepted", "Looked at the diff.", version=desk.version(task_id))["state"] == "accepted"
     desk.ended(peer_id)
 
     one, two = desk.calls()
     settings = one["args"][one["args"].index("--settings") + 1]
     assert list(json.loads(settings)) == ["claudeMdExcludes"]
     common = ["-p", "--model", "opus", "--permission-mode", "auto", "--settings", settings]
-    assert one["args"] == [*common, "--session-id", one["session"], "--output-format", "json"]
-    assert two["args"] == [*common, "--resume", one["session"], "--output-format", "json"]
+    assert one["args"] == [*common, "--session-id", one["session"], "--output-format", "stream-json", "--verbose"]
+    assert two["args"] == [*common, "--resume", one["session"], "--output-format", "stream-json", "--verbose"]
     assert one["text"].startswith(f"{TOLD}\n\nFix the test. DENY\n") and "Do not commit, merge or push" in one["text"]
     assert two["text"] == f"{TOLD}\n\nAlso the other one.\n"  # what the conversation knows is not repeated
     assert one["cwd"] == two["cwd"] == str(desk.copy.resolve())
@@ -224,7 +233,7 @@ def test_the_result_waits_while_the_asker_is_closed(desk):
     desk.go()
     desk.ended(peer_id)
     again = PeerLink(desk.mailbox)
-    again.join("personal", "个人对话")
+    again.join("personal", "个人对话", path=desk.thread)
     [result] = again.claim_inbox()
     assert result["state"] == "completed" and result["body"].startswith("Done, turn 1")
 
@@ -234,8 +243,8 @@ def test_what_is_said_during_a_run_is_done_before_the_result_is_reported(desk):
     task_id = desk.asker.send("SLOW work", to=peer_id)["task_id"]
     desk.slow()
     other = desk.asker.send("Another matter", to=peer_id)["task_id"]
-    desk.asker.send("Mind the docs too.", task_id=task_id)
-    desk.asker.send("And the changelog.", task_id=task_id)
+    desk.follow_up("Mind the docs too.", task_id=task_id)
+    desk.follow_up("And the changelog.", task_id=task_id)
     desk.go()
     first, second = desk.answer(), desk.answer()
     assert (first["task_id"], first["state"], second["task_id"], second["state"]) == (task_id, "completed", other, "completed")
@@ -251,7 +260,7 @@ def test_a_failure_on_what_was_added_passes_the_earlier_report_on(desk):
     peer_id = desk.start()
     task_id = desk.asker.send("SLOW work", to=peer_id)["task_id"]
     desk.slow()
-    desk.asker.send("FAIL on this", task_id=task_id)
+    desk.follow_up("FAIL on this", task_id=task_id)
     desk.go()
     stopped = desk.answer()
     assert stopped["note"] == STOPPED and "Usage limit reached" in stopped["body"] and "Done, turn 1" in stopped["body"]
@@ -270,7 +279,7 @@ def test_a_run_that_failed_is_unfinished_and_goes_on_in_its_conversation(desk, t
     desk.ended(peer_id)
     assert len(desk.calls()) == 1  # not repeated by itself
     desk.start()
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     result = desk.answer()
     assert result["state"] == "completed" and f" · {next_cost} · " in result["body"]
     one, two = desk.calls()
@@ -286,7 +295,7 @@ def test_a_run_that_never_began_a_conversation_starts_one_the_next_time(desk):
     desk.ended(peer_id)
     (desk.bin / "login").touch()
     desk.start()
-    desk.asker.send("Logged in now.", task_id=task_id)
+    desk.follow_up("Logged in now.", task_id=task_id)
     assert desk.answer()["state"] == "completed"
     two = desk.calls()[1]
     assert not two["resumed"] and two["session"] != noted
@@ -301,12 +310,12 @@ def test_a_lost_conversation_is_unfinished_and_then_starts_again_with_the_whole_
     [saved] = (desk.root / "config").rglob("*.jsonl")
     saved.unlink()
     desk.start()
-    desk.asker.send("Second part", task_id=task_id)
+    desk.follow_up("Second part", task_id=task_id)
     stopped = desk.answer()
     assert stopped["note"] == STOPPED and "no longer has the conversation" in stopped["body"]
     desk.ended(peer_id)
     desk.start()
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     result = desk.answer()
     assert result["state"] == "completed" and " · $0.25 · " in result["body"]  # the new conversation counts from zero
     one, two, three = desk.calls()
@@ -320,7 +329,8 @@ def test_after_the_worker_is_killed_nothing_starts_until_its_agent_has_ended(des
     task_id = desk.asker.send("SLOW work", to=peer_id)["task_id"]
     desk.slow()
     worker, mark = desk.peer(peer_id)["pid"], desk.peer(peer_id)["agent_process"]
-    assert int(mark.split()[0]) == desk.calls()[0]["pid"]
+    cli = desk.calls()[0]["pid"]
+    assert int(mark.split()[0]) == os.getpgid(cli) != cli  # cc_run leads the group the CLI runs in
     os.kill(worker, signal.SIGKILL)
     eventually(lambda: not still_running(desk.marks[worker]))
     assert still_running(mark)
@@ -335,7 +345,7 @@ def test_after_the_worker_is_killed_nothing_starts_until_its_agent_has_ended(des
     desk.start()
     stopped = desk.answer()
     assert (stopped["task_id"], stopped["state"], stopped["note"]) == (task_id, "input-required", STOPPED)
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     body = desk.answer()["body"]
     assert body.startswith("Done, turn 2") and " · $0.25 · " in body  # the killed worker's agent had left its result
     one, two = desk.calls()
@@ -360,7 +370,7 @@ def test_withdrawing_the_task_stops_the_agent_and_the_worker(desk):
     child = process_mark(int((desk.bin / "child").read_text()))
     mark = desk.peer(peer_id)["agent_process"]
     assert still_running(mark) and still_running(child)
-    desk.asker.update(task_id, "canceled", "Not needed.")
+    desk.asker.update(task_id, "canceled", "Not needed.", version=desk.version(task_id))
     eventually(lambda: not still_running(mark), 6)
     desk.ended(peer_id)
     assert not still_running(child) and not desk.peer(peer_id)["agent_process"]
@@ -439,7 +449,7 @@ def test_a_reply_too_long_for_the_mailbox_names_the_whole_one(desk):
     body = desk.answer()["body"]
     whole = desk.records.resolve() / "001.stdout"
     assert len(body) == MAX_TEXT and str(whole) in body and body.endswith("denied operations: none]")
-    assert len(json.loads(whole.read_text())["result"]) == 30_000
+    assert len(json.loads(whole.read_text().splitlines()[-1])["result"]) == 30_000
 
 
 def test_a_second_worker_for_the_same_agent_or_folder_is_refused(desk):
@@ -479,7 +489,7 @@ def test_a_task_that_begins_like_one_of_the_agents_own_commands_is_given_as_word
     assert desk.answer()["state"] == "completed"
     desk.ended(peer_id)
     desk.start()
-    desk.asker.send("/compact the table", task_id=task_id)
+    desk.follow_up("/compact the table", task_id=task_id)
     assert desk.answer()["state"] == "completed"
     assert not any(call["text"].startswith("/") for call in desk.calls())
 
@@ -487,12 +497,13 @@ def test_a_task_that_begins_like_one_of_the_agents_own_commands_is_given_as_word
 def test_rework_is_given_again_when_the_agent_was_killed_with_its_worker_before_taking_it_in(desk):
     peer_id, task_id = begun(desk)
     desk.start()
-    desk.asker.send("DEAF rework", task_id=task_id)
+    desk.follow_up("DEAF rework", task_id=task_id)
     desk.slow()
     peer = desk.peer(peer_id)
     os.kill(peer["pid"], signal.SIGKILL)
-    os.kill(int(peer["agent_process"].split()[0]), signal.SIGKILL)
-    eventually(lambda: not still_running(desk.marks[peer["pid"]]))
+    # Kill the real CLI too, before it read the request. The adapter then observes EOF and exits.
+    os.kill(desk.calls()[-1]["pid"], signal.SIGKILL)
+    eventually(lambda: not still_running(desk.marks[peer["pid"]]) and not still_running(peer["agent_process"]))
     (desk.bin / "hears").touch()
     assert goes_on(desk, task_id, stopped=True) == f"{TOLD}\n\nDEAF rework\n\nGo on.\n"
 
@@ -506,7 +517,7 @@ def test_a_command_that_cannot_run_gives_the_task_back(desk):
     desk.ended(peer_id)
     desk.command.write_text(FAKE.format(python=sys.executable))
     desk.start()
-    desk.asker.send("Go on.", task_id=stopped["task_id"])
+    desk.follow_up("Go on.", task_id=stopped["task_id"])
     assert desk.answer()["state"] == "completed"
     assert [desk.calls()[-1]["text"].count(part) for part in ("work\n", "Go on.")] == [1, 1]
 
@@ -546,14 +557,14 @@ def test_rework_claimed_but_never_given_to_the_agent_is_not_lost(desk):
     desk.ended(peer_id)
 
     worker = desk.start_patched(peer_id, STOPPED_EARLY)
-    desk.asker.send("REWORK: rename the helper", task_id=task_id)
+    desk.follow_up("REWORK: rename the helper", task_id=task_id)
     stopped = desk.answer()
     assert stopped["note"] == STOPPED and "told to stop" in stopped["body"]
     worker.wait(15)
     assert len(desk.calls()) == 1  # the agent never ran in this round
 
     desk.start()
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     assert desk.answer()["state"] == "completed"
     last = desk.calls()[-1]
     assert last["resumed"]
@@ -575,7 +586,7 @@ def goes_on(desk, task_id, stopped=False):
     desk.start()
     if stopped:
         assert desk.answer()["note"] == STOPPED
-    desk.asker.send("Go on.", task_id=task_id)
+    desk.follow_up("Go on.", task_id=task_id)
     assert desk.answer()["state"] == "completed"
     last = desk.calls()[-1]
     assert last["resumed"]
@@ -595,7 +606,7 @@ w.PeerLink.save_agent = patched
 def test_rework_is_not_lost_when_the_agents_process_cannot_be_noted(desk):
     peer_id, task_id = begun(desk)
     worker = desk.start_patched(peer_id, BUSY_MAILBOX)
-    desk.asker.send("REWORK", task_id=task_id)
+    desk.follow_up("REWORK", task_id=task_id)
     stopped = desk.answer()
     assert stopped["note"] == STOPPED and "database is locked" in stopped["body"]
     assert worker.wait(15) == 1 and len(desk.calls()) == 1
@@ -605,7 +616,7 @@ def test_rework_is_not_lost_when_the_agents_process_cannot_be_noted(desk):
 def test_rework_the_agent_was_stopped_before_taking_in_is_given_again(desk):
     peer_id, task_id = begun(desk)
     desk.start()
-    desk.asker.send("DEAF rework", task_id=task_id)
+    desk.follow_up("DEAF rework", task_id=task_id)
     desk.slow()
     os.kill(desk.peer(peer_id)["pid"], signal.SIGTERM)
     assert "told to stop" in desk.answer()["body"]
@@ -617,7 +628,7 @@ def test_rework_the_agent_was_stopped_before_taking_in_is_given_again(desk):
 def test_rework_the_agent_had_taken_in_when_it_was_stopped_is_not_repeated(desk):
     peer_id, task_id = begun(desk)
     desk.start()
-    desk.asker.send("SLOW rework", task_id=task_id)
+    desk.follow_up("SLOW rework", task_id=task_id)
     desk.slow()
     os.kill(desk.peer(peer_id)["pid"], signal.SIGTERM)
     assert "told to stop" in desk.answer()["body"]
@@ -628,7 +639,7 @@ def test_rework_the_agent_had_taken_in_when_it_was_stopped_is_not_repeated(desk)
 def test_rework_refused_with_a_complete_error_result_is_given_again(desk):
     peer_id, task_id = begun(desk)
     desk.start()
-    desk.asker.send("EXPIRED rework", task_id=task_id)
+    desk.follow_up("EXPIRED rework", task_id=task_id)
     assert "Please run /login" in desk.answer()["body"]
     desk.ended(peer_id)
     (desk.bin / "login").touch()
@@ -643,7 +654,7 @@ w.process_mark = lambda pid: os.kill(os.getpid(), signal.SIGKILL)
 def test_rework_is_done_by_the_next_worker_when_this_one_was_killed_before_the_agent_began(desk):
     peer_id, task_id = begun(desk)
     worker = desk.start_patched(peer_id, KILLED_EARLY)
-    desk.asker.send("REWORK", task_id=task_id)
+    desk.follow_up("REWORK", task_id=task_id)
     assert worker.wait(15) == -signal.SIGKILL and len(desk.calls()) == 1
     desk.start()
     result = desk.answer()
@@ -658,3 +669,128 @@ def test_a_conversation_whose_cost_is_counted_from_zero_again_has_no_negative_co
     runs = [external_agents.Outcome(ok=True, session=session, cost=cost)
             for session, cost in (("a", 2.0), ("b", 9.0), ("a", 0.5), ("a", 0.0), ("a", 0.75))]
     assert [own_cost(run, runs[:n]) for n, run in enumerate(runs)] == [2.0, 9.0, 0.5, 0.0, 0.25]
+
+
+def test_withdrawal_before_attempt_registration_allows_next_task(desk):
+    peer = desk.start()
+    desk.asker.send("prepare", to=peer)
+    desk.answer()
+    desk.ended(peer)
+    worker = desk.start_patched(peer, """
+new_run = w.Worker.new_run
+def pause_once(self, text):
+    path = new_run(self, text)
+    here = w.Path(self.options.command).parent
+    if not (here / 'paused').exists():
+        (here / 'paused').touch()
+        deadline = w.time.monotonic() + 15
+        while not (here / 'go').exists() and w.time.monotonic() < deadline:
+            w.time.sleep(0.02)
+    return path
+w.Worker.new_run = pause_once
+""")
+    try:
+        task = desk.asker.send("withdraw this", to=peer)
+        eventually((desk.bin / "paused").exists)
+        other = desk.asker.send("work B", to=peer)
+        desk.asker.update(task["task_id"], "canceled", "not needed", version=task.get("version", ""))
+    finally:
+        desk.go()
+        code = worker.wait(25)
+    assert code == 0
+    [result] = desk.asker.claim_inbox()
+    assert (result["task_id"], result["state"]) == (other["task_id"], "completed")
+    assert len(desk.calls()) == 2 and "work B" in desk.calls()[-1]["text"]
+    assert "withdraw this" not in desk.calls()[-1]["text"]
+
+
+def test_late_result_after_false_loss_of_worker_heartbeat(desk):
+    peer = desk.start()
+    task = desk.asker.send("SLOW work", to=peer)["task_id"]
+    desk.slow()
+    with contextlib.closing(sqlite3.connect(desk.mailbox)) as db, db:
+        db.execute("UPDATE peers SET heartbeat_at=0 WHERE peer_id=?", (peer,))
+    assert desk.asker.reclaim([task])
+    assert desk.answer()["note"] == STOPPED
+    desk.go()
+    desk.ended(peer)
+    [result] = desk.asker.claim_inbox()
+    assert (result["state"], result["task_id"]) == ("completed", task)
+    with contextlib.closing(sqlite3.connect(desk.mailbox)) as db:
+        attempts = db.execute("SELECT status,delivery_id FROM peer_attempts WHERE task_id=?", (task,)).fetchall()
+        assert attempts == ([("completed", result["message_id"])] if desk.thread else [])
+    assert len(desk.calls()) == 1
+
+
+@pytest.mark.parametrize("state, blocked, may_stop", [
+    ("S", True, True), ("Z", False, False), ("X", False, False),
+    ("reused", False, False), ("missing", False, False), ("unreadable", True, False),
+])
+def test_external_agent_mark_differentiates_ended_and_uninspectable_processes(
+    tmp_path, monkeypatch, state, blocked, may_stop,
+):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from agent.runtime.process_identity import linux_process_start_token
+
+    # A synthetic /proc tree and a recording signal API. An unreaped child
+    # still answers the zero-signal existence check just like a running one.
+    pid = 42123
+    boot = tmp_path / "sys" / "kernel" / "random" / "boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_text("boot-fixture")
+    entry = tmp_path / str(pid) / "stat"
+    entry.parent.mkdir()
+
+    def publish(status, started):
+        entry.write_text(f"{pid} (worker (fixture)) {status} " + "0 " * 18 + str(started))
+
+    signals = []
+
+    def signal_probe(number, action):
+        assert number == pid
+        if state == "missing":
+            raise ProcessLookupError(pid)
+        if action:
+            signals.append(action)
+
+    monkeypatch.setattr(external_agents, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(external_agents, "linux_process_start_token",
+                        partial(linux_process_start_token, proc_root=tmp_path))
+    monkeypatch.setattr(os, "kill", signal_probe)
+    publish("S", 123)
+    mark = process_mark(pid)
+    assert mark
+    if state in {"missing", "unreadable"}:
+        entry.unlink()
+    else:
+        publish("S" if state == "reused" else state, 124 if state == "reused" else 123)
+
+    assert still_running(mark) is blocked
+    record = dict(peer_id="agent", workspace=str(tmp_path), name="fixture", agent_process=mark)
+    link = SimpleNamespace(agents=lambda: [record])
+    if blocked:
+        with pytest.raises(ExternalAgentError, match="previous run"):
+            external_agents.refuse_second_run(link, "agent", str(tmp_path))
+    else:
+        external_agents.refuse_second_run(link, "agent", str(tmp_path))
+    external_agents.stop_marked([mark])
+    assert signals == ([signal.SIGKILL] if may_stop else [])
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux waitid without reaping")
+def test_unreaped_child_no_longer_blocks_external_agent_start():
+    # Never inspect unrelated host processes. The child waits until its
+    # initial mark is captured and is reaped in all cases by its owner.
+    with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read(1)"],
+                          stdin=subprocess.PIPE) as child:
+        assert child.stdin is not None
+        try:
+            mark = process_mark(child.pid)
+            assert mark and still_running(mark)
+        finally:
+            child.stdin.close()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        assert not still_running(mark)
+    assert not still_running(mark)

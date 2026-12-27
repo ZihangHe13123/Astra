@@ -10,10 +10,22 @@ export type TaskTarget = { task_id: string; delivery_id?: string | null };
 export type TodayRow = {
   kind: "task" | "job"; id: string; title: string; summary: string; time: number; stamp: string; state: string;
   quiet?: boolean; personal?: boolean; delivery?: string; unread?: boolean;
-  agent?: string; with?: string; item_id?: string; session_status?: string; delivery_id?: string | null;
+  agent?: string; read_only?: boolean; with?: string; item_id?: string; session_status?: string; delivery_id?: string | null;
   other_version?: boolean;
 };
 export type Day = { date: string; rows: TodayRow[]; errors: string[]; next: [number, string, string] | null };
+
+export function workerLabel(worker: Pick<TodayRow, "agent" | "read_only" | "with" | "title">): string {
+  if (worker.agent === "cc") return "Claude Code";
+  if (worker.agent === "antigravity") return "Antigravity";
+  if (worker.agent === "codex") {
+    if (worker.read_only === true) return "Codex · 只读复核";
+    if (worker.read_only === false) return "Codex · 副本可写";
+    return "Codex";
+  }
+  return worker.with && worker.with !== worker.title ? maskSecrets(worker.with) : "项目对话";
+}
+
 export type LiveRequest = {
   key: string; runtime: string; kind: "approval" | "question"; id: string; title: string; source: string;
   task?: string; deadline: number;
@@ -103,4 +115,9 @@ export function stateLabel(row: Pick<TodayRow, "state" | "session_status" | "del
     unknown: "结果未知", accepted: "Lyra 已验收", returned: "当时已交回", claimed: "准备执行", running: "执行中",
     skipped: "已跳过", completed: row.quiet ? "没有新内容" : "已完成" };
   return (labels[row.state] ?? row.state) + (row.delivery === "failed" ? " · 投递失败" : row.delivery === "pending" ? " · 待投递" : "");
+}
+
+/** A one-line report preview stays plain text. Only unwrap complete inline spans. */
+export function reportPreview(summary: string) {
+  return summary.replace(/\*\*([^*\n]+)\*\*|`([^`\n]+)`/g, (_span, strong, code) => strong ?? code);
 }

@@ -191,13 +191,9 @@ class LocalMode:
         return sorted(names, key=modified_at, reverse=True)
 
     def session_msg_count(self, name: str) -> int:
-        store = SessionStore(self.session_path(name))
-        if not store.exists:
-            return 0
-        try:
-            return len(store.load(readonly=True).get("messages", []))
-        except KeyError:
-            return 0
+        from agent.cli.sessions import listed_message_count
+
+        return listed_message_count(self.session_path, name)
 
     def menu_event(self) -> dict:
         return {

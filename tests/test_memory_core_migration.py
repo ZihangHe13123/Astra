@@ -389,3 +389,13 @@ def test_visible_usage_distinguishes_hidden_and_truncated_global_records(store):
     usage = store.core_usage("user")
     assert usage["injected_chars"] == len("Manual oneManual two") and usage["over_limit"]
     assert usage["available_chars"] == 0
+
+
+def test_restore_checks_both_destinations_before_replacing_an_unreadable_file(store):
+    seed(store)
+    assert store.migrate_core(apply=True)["status"] == "migrated"
+    paths(store)["user"].write_bytes("modified by user".encode("utf-16"))
+    before = contents(store)
+    result = store.restore_core(apply=True)
+    assert result == {"status": "refused", "problems": [{"code": "invalid_utf8", "file": "USER.md"}]}
+    assert store.core_migrated() and contents(store) == before

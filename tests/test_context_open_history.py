@@ -238,3 +238,33 @@ def test_placeholder_recovery_stops_after_two_retries():
     assert llm.calls == 3
     assert broker.opens == []
     assert any(e.get("stage") == "stopped" for e in events)
+
+
+def test_legacy_placeholder_filter_is_limited_to_one_provider_batch():
+    def batch(text, args):
+        return [{"role": "assistant", "tool_calls": [history_call("same", "context_open", args)]},
+                {"role": "tool", "tool_call_id": "same", "content": text}]
+
+    before = batch("before", {"handles": [HANDLE]})
+    after = batch("after", {"handles": [HANDLE]})
+    old = batch("redacted", {"handles": ["[redacted 10 chars]"]})
+    projected = without_context_open_placeholders(before + old + after)
+    assert projected[:2] == before
+    assert projected[-2:] == after
+    assert [m["content"] for m in projected if m["role"] == "tool"] == ["before", "after"]
+
+
+def test_repairing_bad_arguments_does_not_remove_the_next_batches_reused_id():
+    from agent.runtime.context import AgentContext
+
+    ctx = AgentContext()
+    bad = history_call("same", "read_file", {})
+    bad["function"]["arguments"] = '{"path":'
+    good = history_call("same", "read_file", {"path": "ok"})
+    ctx.messages = [
+        {"role": "assistant", "tool_calls": [bad]}, {"role": "tool", "tool_call_id": "same", "content": "old"},
+        {"role": "assistant", "tool_calls": [good]}, {"role": "tool", "tool_call_id": "same", "content": "new"},
+    ]
+    assert ctx.sanitize_tool_history()
+    assert [m["content"] for m in ctx.messages if m["role"] == "tool"] == ["new"]
+    assert ctx.messages[-2]["tool_calls"] == [good]

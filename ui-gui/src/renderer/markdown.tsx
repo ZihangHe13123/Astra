@@ -3,7 +3,9 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import type { Element } from "hast";
-import { resolveAgainst } from "./doc-preview.js";
+import type {} from "remark-parse";
+import type { Plugin } from "unified";
+import { isDrivePath, resolveAgainst } from "./doc-preview.js";
 import { CopyButton } from "./copy-button.js";
 import { codeText, rehypeCodeBudget, rehypeCodeHighlight, remarkCodeMetadata } from "./code-markdown.js";
 import { normalizeMathMarkdown, remarkMathOptions, rehypeSafeKatex } from "./math-markdown.js";
@@ -11,6 +13,15 @@ import { MermaidBlock } from "./mermaid-block.js";
 import { CardBlock } from "./card-block.js";
 import { isCardLanguage } from "./card-state.js";
 import { rehypeMaskSecrets, SECRET_TAG, SecretReveal, SecretValue } from "./secret-markdown.js";
+
+// In Chinese, punctuation inside emphasis can touch the next word without a space.
+// Let the Markdown tokenizer handle those boundaries, including escapes and code ranges.
+const remarkChinesePunctuation: Plugin = function () {
+  const data = this.data();
+  (data.micromarkExtensions ??= []).push({
+    attentionMarkers: { null: Array.from("，。！？：；、（）【】《》「」『』“”‘’…—·〈〉〔〕〖〗", c => c.charCodeAt(0)) },
+  });
+};
 
 function InlineImage({ src, alt, runtime, base }: { src?: string; alt?: string; runtime?: string; base?: string }) {
   const [url, setURL] = useState<string>();
@@ -63,8 +74,8 @@ export const Markdown = memo(function Markdown({ text, runtime, fail, base, mask
     ...maskSecrets ? { [SECRET_TAG]: SecretValue } : {},
   }), [runtime, fail, base, maskSecrets, disableImages, readOnly]);
   // Kept as one element so revealing a value re-renders that value, not the whole parse.
-  const tree = useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, [remarkMath, remarkMathOptions], remarkCodeMetadata]}
+  const tree = useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkChinesePunctuation, [remarkMath, remarkMathOptions], remarkCodeMetadata]}
     rehypePlugins={maskSecrets ? [rehypeSafeKatex, rehypeCodeBudget, rehypeCodeHighlight, rehypeMaskSecrets] : [rehypeSafeKatex, rehypeCodeBudget, rehypeCodeHighlight]} skipHtml
-    urlTransform={url => /^(?:https?:\/\/|\/|[A-Za-z]:[\\/]|\.\.?\/)/.test(url) || !/^[a-z][a-z\d+.-]*:/i.test(url) ? url : ""} components={components}>{rendered}</ReactMarkdown>, [rendered, components, maskSecrets]);
+    urlTransform={url => /^https?:\/\//.test(url) || isDrivePath(url) || !/^[a-z][a-z\d+.-]*:/i.test(url) ? url : ""} components={components}>{rendered}</ReactMarkdown>, [rendered, components, maskSecrets]);
   return maskSecrets ? <SecretReveal text={text}>{tree}</SecretReveal> : tree;
 });

@@ -254,7 +254,7 @@ def set_channel_setting(section: str, key: str, value: Any, path: str | Path | N
         current = data.get(section)
         data[section] = {**(current if isinstance(current, dict) else {}), key: value}
 
-    return update_preferences(channels_config_path(path), change, keep_unreadable=True)
+    return update_preferences(channels_config_path(path), change, keep_unreadable=True, allow_utf8_bom=True)
 
 
 def set_channel_enabled(section: str, enabled: bool, path: str | Path | None = None) -> Path:
@@ -271,13 +271,17 @@ def load_channels_config(path: str | Path | None = None, *, strict: bool = False
     data: dict[str, Any] = {}
     if source.exists():
         try:
-            loaded = json.loads(source.read_text(encoding="utf-8"))
+            loaded = json.loads(source.read_text(encoding="utf-8-sig"))
             if not isinstance(loaded, dict):
                 raise ValueError("channels.json does not hold a JSON object")
             data = loaded
         except (OSError, json.JSONDecodeError, TypeError, ValueError):
             if strict:
                 raise
+            message = f"Could not read {source}. Using default channel settings."
+            if message not in _REPORTED:
+                _REPORTED.add(message)
+                logger.warning("%s", message)
             data = {}
 
     onebot_data = data.get("qq") or data.get("onebot") or {}

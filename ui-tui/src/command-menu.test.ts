@@ -236,8 +236,13 @@ assert.deepEqual(
   ["on", "off", "status"],
 );
 assert.equal(completeSlashCommand("/vision-tiles of", 0), "/vision-tiles off");
-assert.deepEqual(slashCommandSuggestions("/agents ").map((item) => item.command), ["cc on", "cc off", "cc model",
-  "antigravity on", "antigravity off", "antigravity model"]);
+for (const agent of ["cc", "antigravity", "codex"]) {
+  assert.deepEqual(slashCommandSuggestions("/agents " + agent + " ").map(item => item.command),
+    [agent + " on", agent + " off", agent + " model"]);
+}
+assert.deepEqual(resolveSlashCommandSubmission("/agents codex of", 0), { kind: "submit", value: "/agents codex off" });
+assert.match(slashCommandSuggestions("/agents codex on")[0].description, /allow\b.*forbid/);
+assert.equal(completeSlashCommand("/agents codex m", 0), "/agents codex model ");
 assert.deepEqual(resolveSlashCommandSubmission("/agents cc of", 0), { kind: "submit", value: "/agents cc off" });
 assert.equal(completeSlashCommand("/agents cc m", 0), "/agents cc model ");
 assert.deepEqual(resolveSlashCommandSubmission("/agents cc model", 0), { kind: "none" }); // Requires a name.

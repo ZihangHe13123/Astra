@@ -2,21 +2,24 @@ import imaplib
 import re
 import ssl
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from email import policy
 from email.parser import BytesHeaderParser
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from .config import decode_mailbox_name, encode_mailbox_name
 from .mime import (
+    MALFORMED_BASE64,
+    MALFORMED_BODYSTRUCTURE,
     MailProtocolError,
     _decode_mime_header,
     _decode_text_part_with_warnings,
     _decode_transfer,
     parse_bodystructure,
 )
-from .models import AttachmentMeta, BodyPart, FolderSnapshot, MailConfig, RemoteMessage
+from .models import FETCH_REFUSED, AttachmentMeta, BodyPart, FolderSnapshot, MailConfig, RemoteMessage
 
 imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
 
@@ -28,6 +31,10 @@ _SIZE = re.compile(rb"\bRFC822\.SIZE\s+(\d+)\b", re.IGNORECASE)
 _INTERNALDATE = re.compile(rb'\bINTERNALDATE\s+"([^"]+)"', re.IGNORECASE)
 _LITERAL_MARKER = re.compile(rb"\{\d+\+?\}\s*\Z")
 _BODY_SECTION = re.compile(rb"\bBODY\[([^]]*)\](?:<\d+>)?\s*\Z", re.IGNORECASE)
+_BODY_NSTRING = re.compile(
+    rb'\bBODY\[([^]]*)\](?:<\d+>)?\s+(?:"((?:\\["\\]|[^"\\\r\n\x00])*)"|NIL)(?=[\s)])',
+    re.IGNORECASE,
+)
 _FETCH_RESPONSE_START = re.compile(rb"^\s*\d+\s+\(")
 _ESEARCH_CORRELATOR = re.compile(rb'^\(TAG\s+(?:"(?:\\.|[^"\\])*"|\S+)\)\s*', re.IGNORECASE)
 _MAX_UID = 2**32 - 1
@@ -59,7 +66,15 @@ class MailUnsafeLoginError(MailProtocolError):
 @dataclass(frozen=True)
 class _FetchData:
     metadata: bytes
-    sections: dict[str, tuple[bytes, ...]]
+    sections: dict[str, tuple[bytes | None, ...]]
+
+
+_IMAP_TIMEOUT_SECONDS = 30.0
+
+
+def _connect_imap(host: str, port: int) -> imaplib.IMAP4_SSL:
+    # imaplib sets this on the socket before the TLS handshake and keeps it for reads/writes.
+    return imaplib.IMAP4_SSL(host, port, timeout=_IMAP_TIMEOUT_SECONDS)
 
 
 class Imap163Client:
@@ -68,7 +83,7 @@ class Imap163Client:
     def __init__(
         self,
         config: MailConfig,
-        connection_factory: Callable[[str, int], Any] = imaplib.IMAP4_SSL,
+        connection_factory: Callable[[str, int], Any] = _connect_imap,
     ) -> None:
         self.config = config
         self._connection_factory = connection_factory
@@ -225,6 +240,8 @@ class Imap163Client:
             "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE)])"
         )
         status, data = self._protocol_call("UID FETCH metadata", connection.uid, "FETCH", str(uid), query)
+        if status in ("NO", b"NO"):
+            return self._empty_message(folder, uidvalidity, uid, FETCH_REFUSED)
         self._require_ok(status, "UID FETCH metadata")
         try:
             return self._parse_message(folder, uidvalidity, uid, data)
@@ -254,10 +271,18 @@ class Imap163Client:
 
         warnings = [*date_warnings, *header_warnings]
         parts: tuple[BodyPart, ...] = ()
+        fetch_error: Literal["", "body"] = ""
         try:
             parts = parse_bodystructure(self._extract_bodystructure(metadata))
         except MailProtocolError:
-            warnings.append("BODYSTRUCTURE could not be parsed")
+            warnings.append(MALFORMED_BODYSTRUCTURE)
+            fetch_error = "body"
+
+        # Even an empty HEADER.FIELDS selection includes the blank separator
+        # before any nonempty part, including attachments and alternate bodies.
+        # If the structure also failed, keep the header gap until the next fetch.
+        if not header_payload and (not parts or any(part.encoded_size > 0 for part in parts)):
+            raise _MessageDataError("IMAP message headers were missing")
 
         attachments = tuple(
             AttachmentMeta(
@@ -281,24 +306,38 @@ class Imap163Client:
                 str(uid),
                 f"(BODY.PEEK[{body_part.part_id}]<0.{fetch_limit}>)",
             )
-            self._require_ok(status, "UID FETCH body part")
-            parsed_body = self._select_fetch_data(
-                body_data,
-                uid,
-                operation="message body",
-                expected_section=body_part.part_id,
-            )
-            raw_payload = self._required_section_literal(parsed_body, body_part.part_id, operation="message body")
-            payload = raw_payload[:fetch_limit]
-            transfer_truncated = len(raw_payload) >= fetch_limit
-            body_text, body_warnings, decoded_truncated = _decode_text_part_with_warnings(
-                payload,
-                body_part,
-                max_decoded_bytes=self.config.max_body_bytes,
-                allow_truncated_transfer=transfer_truncated,
-            )
-            body_truncated = transfer_truncated or decoded_truncated
-            warnings.extend(body_warnings)
+            try:
+                if status in ("NO", b"NO"):
+                    raise _MessageDataError(FETCH_REFUSED)
+                self._require_ok(status, "UID FETCH body part")
+                parsed_body = self._select_fetch_data(
+                    body_data,
+                    uid,
+                    operation="message body",
+                    expected_section=body_part.part_id,
+                )
+                raw_payload = self._required_section_literal(parsed_body, body_part.part_id, operation="message body",
+                                                             allow_nil=body_part.encoded_size == 0)
+                if not raw_payload and body_part.encoded_size > 0:
+                    raise _MessageDataError("IMAP message body was missing")
+            except _MessageDataError:
+                # Metadata was independently verified for this UID. Keep it
+                # for filters even when the body cannot yet be downloaded.
+                fetch_error = "body"
+                warnings.append(FETCH_REFUSED if status in ("NO", b"NO") else "message body FETCH response could not be parsed")
+            else:
+                payload = raw_payload[:fetch_limit]
+                transfer_truncated = len(raw_payload) >= fetch_limit
+                body_text, body_warnings, decoded_truncated = _decode_text_part_with_warnings(
+                    payload,
+                    body_part,
+                    max_decoded_bytes=self.config.max_body_bytes,
+                    allow_truncated_transfer=transfer_truncated,
+                )
+                body_truncated = transfer_truncated or decoded_truncated
+                warnings.extend(body_warnings)
+                if MALFORMED_BASE64 in body_warnings:
+                    fetch_error = "body"
 
         return RemoteMessage(
             folder=folder,
@@ -316,6 +355,7 @@ class Imap163Client:
             body_truncated=body_truncated,
             attachments=attachments,
             warnings=tuple(warnings),
+            fetch_error=fetch_error,
         )
 
     @staticmethod
@@ -336,6 +376,7 @@ class Imap163Client:
             body_truncated=False,
             attachments=(),
             warnings=(warning,),
+            fetch_error="headers",
         )
 
     def _select_read_only(self, folder: str) -> int:
@@ -375,7 +416,10 @@ class Imap163Client:
         try:
             connection.logout()
         except (imaplib.IMAP4.error, OSError):
-            pass
+            # imaplib only calls shutdown after receiving the LOGOUT response.
+            if shutdown := getattr(connection, "shutdown", None):
+                with suppress(imaplib.IMAP4.error, OSError):
+                    shutdown()
 
     def _require_connection(self) -> Any:
         if self._connection is None:
@@ -584,7 +628,7 @@ class Imap163Client:
     @classmethod
     def _normalize_fetch_group(cls, data: Sequence[object], *, operation: str) -> _FetchData:
         metadata: list[bytes] = []
-        sections: dict[str, list[bytes]] = {}
+        sections: dict[str, list[bytes | None]] = {}
         for item in data:
             if isinstance(item, bytes):
                 metadata.append(item)
@@ -605,17 +649,34 @@ class Imap163Client:
                 continue
             section = cls._canonical_section(section_match.group(1))
             sections.setdefault(section, []).append(literal)
-            metadata.append(b"NIL")
+            # This literal has already been taken. Remove its attribute so it
+            # cannot be counted again as an inline nstring.
+            metadata[-1] = prefix[:section_match.start()]
+        combined = b" ".join(metadata)
+        projection = cls._top_level_projection(combined)
+        clean = bytearray(combined)
+        for match in _BODY_NSTRING.finditer(combined):
+            if projection[match.start():match.start() + 4].upper() != b"BODY":
+                continue
+            raw = match.group(2)
+            payload = None if raw is None else re.sub(rb'\\(["\\])', rb'\1', raw)
+            sections.setdefault(cls._canonical_section(match.group(1)), []).append(payload)
+            clean[match.start():match.end()] = b" " * len(match[0])
         return _FetchData(
-            metadata=b" ".join(metadata),
+            metadata=bytes(clean),
             sections={name: tuple(values) for name, values in sections.items()},
         )
 
     @classmethod
-    def _required_section_literal(cls, parsed: _FetchData, expected: str, *, operation: str) -> bytes:
+    def _required_section_literal(cls, parsed: _FetchData, expected: str, *, operation: str,
+                                  allow_nil: bool = False) -> bytes:
         values = parsed.sections.get(cls._canonical_section(expected), ())
         if len(values) != 1:
             raise _MessageDataError(f"IMAP {operation} response body section did not match the request")
+        if values[0] is None:
+            if allow_nil:
+                return b""
+            raise _MessageDataError(f"IMAP {operation} response body section was NIL")
         return values[0]
 
     @classmethod
@@ -721,10 +782,15 @@ class Imap163Client:
     def _parse_headers(cls, payload: bytes) -> tuple[dict[str, str], tuple[str, ...]]:
         cls._validate_header_literal(payload)
         parsed = BytesHeaderParser(policy=policy.compat32).parsebytes(payload)
+        raw: dict[str, bytes] = {}
+        # str(Header) replaces unlabelled eight-bit content before the
+        # character set can be determined. raw_items still has the octets.
+        for key, field in parsed.raw_items():
+            raw.setdefault(key.lower(), field.encode("ascii", errors="surrogateescape"))
         result: dict[str, str] = {}
         warnings: list[str] = []
         for name in ("message-id", "from", "to", "cc", "subject", "date"):
-            value, value_warnings = _decode_mime_header(str(parsed.get(name, "")))
+            value, value_warnings = _decode_mime_header(raw.get(name, b""))
             result[name] = value
             warnings.extend(value_warnings)
         return result, tuple(warnings)

@@ -1,9 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { maskSecrets } from "@astra/ui-core/secret-mask";
+import { activityPreview } from "../src/renderer/jobs-view.js";
 import { approvalLabel, dayLabel, groupByDay, jobModelOptions, jobState, resultLabel, resultText, sourceLabel, targetsLabel, timeLabel, type InboxRow, type JobRow }
   from "../src/renderer/jobs-view.js";
 
 const noon = new Date(2026, 9, 26, 12, 0).getTime();
+
+test("activity titles, steps and approvals use the same masks as sent messages", () => {
+  const raw = "npm_" + "Test012345".repeat(4);
+  const masked = maskSecrets(raw);
+  assert.ok(raw !== masked);
+  const entry = activityPreview({ kind: "turn", id: "t", source: "desktop", time: 0, title: raw, status: "completed",
+    effects: [{ name: "write_file", status: "completed", risk: "write", summary: raw }],
+    approvals: [{ title: raw, decision: "once" }], summary: raw });
+  for (const value of [entry.title, entry.effects![0].summary, entry.approvals![0].title, entry.summary]) assert.ok(value === masked);
+});
 const at = (day: number, hour: number, minute = 0) => new Date(2026, 9, day, hour, minute).getTime() / 1000;
 
 test("times read as today, yesterday, tomorrow or a date", () => {

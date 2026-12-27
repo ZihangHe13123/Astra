@@ -98,3 +98,79 @@ def test_slash_goal_runs_checks_before_independent_judgment(tmp_path, monkeypatc
         _stop_protocol_backend(proc)
         server.shutdown()
         server.server_close()
+
+
+def test_timed_out_goal_only_retries_after_explicit_check_even_after_restart(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    journal = workspace / "checks.txt"
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\nimport time\n"
+        "p = Path('checks.txt')\nfirst = not p.exists()\n"
+        "with p.open('a') as f: f.write('run\\n')\n"
+        "if first: time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), GoalEndpoint)
+    server.judges = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    command = "python verify.py"
+
+    def launch(name):
+        profile = tmp_path / name
+        profile.mkdir()
+        return _start_question_protocol_backend(
+            profile, server.server_port, "gated-goal", workdir=workspace, env_overrides={
+                "GOAL_MODE_ENABLED": "true", "ASTRA_CHANNEL_CONFIG": str(tmp_path / "unused.json"),
+                "ASTRA_HOME": str(tmp_path / "state"), "AGENT_TASK_DB": str(tmp_path / "tasks.db"),
+                "AGENT_SESSION_DIR": str(tmp_path / "sessions"), "ASTRA_GOAL_CHECK_TIMEOUT": "1",
+            },
+        )
+
+    def send(**event):
+        proc.stdin.write(json.dumps(event) + "\n")
+        proc.stdin.flush()
+
+    def result(*, allow=True, decision="once"):
+        while True:
+            event = wait(lambda e: e["type"] == "tool_approval_request" or e.get("stage") == "checks_pending"
+                         or (e["type"] == "goal_status" and e["goal"]["status"] in {"completed", "exhausted"}))
+            if event["type"] == "goal_status":
+                return event["goal"]
+            assert allow, "An ordinary message must not prompt for or repeat a timed-out command"
+            assert event["tool_name"] == "execute_shell" and event["arguments"]["command"] == command
+            send(type="tool_approval_response", request_id=event["request_id"], decision=decision)
+
+    proc, _, _, wait = launch("first")
+    try:
+        wait(lambda e: e["type"] == "model_info")
+        goal = {"objective": "Check report", "checks": [{"type": "command", "command": command}]}
+        send(type="command", cmd="/goal gated " + json.dumps(goal))
+        pending = result()
+        assert pending["check_receipts"][0]["timed_out"] and journal.read_text().splitlines() == ["run"]
+        _stop_protocol_backend(proc)
+        proc, _, _, wait = launch("reopened")
+        wait(lambda e: e["type"] == "model_info")
+        send(type="message", text="What is the status?")
+        wait(lambda e: e["type"] == "chunk")
+        after_chat = result(allow=False)
+        assert after_chat["id"] == pending["id"] and after_chat["check_receipts"] == pending["check_receipts"]
+        assert journal.read_text().splitlines() == ["run"] and not server.judges
+        # Requesting a recheck does not mean its execution was approved.
+        send(type="command", cmd="/goal check")
+        refused = result(decision="deny")
+        [receipt] = refused["check_receipts"]
+        assert receipt.get("timed_out") and "approval_denied" in receipt["detail"]
+        assert "/goal check" in receipt["detail"]
+        send(type="message", text="Keep the current results.")
+        wait(lambda e: e["type"] == "chunk")
+        assert result(allow=False)["check_receipts"] == [receipt]
+        assert journal.read_text().splitlines() == ["run"] and not server.judges
+        send(type="command", cmd="/goal check")
+        verified = result()
+        assert verified["status"] == "completed" and verified["round"] == 1
+        assert journal.read_text().splitlines() == ["run", "run"] and len(server.judges) == 1
+    finally:
+        _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()

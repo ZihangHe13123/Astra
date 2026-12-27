@@ -1,7 +1,7 @@
-import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "./theme-context.js";
 import { foldLabel } from "./theme.js";
-import { RotateCcw, FileText, AlarmClock, ChevronRight, Sparkles, Wrench } from "lucide-react";
+import { RotateCcw, FileText, AlarmClock, ChevronRight, ChevronUp, Sparkles, Wrench } from "lucide-react";
 import type { UIEvent } from "@astra/ui-core/session-state";
 import type { Row } from "./activity-state.js";
 import { Activity, TurnChanges, type Asking } from "./activity.js";
@@ -12,21 +12,24 @@ import { CopyButton } from "./copy-button.js";
 import { changeSource, type ChangeSource } from "./change-navigation.js";
 import { responseForMessage, ResponseVersionNav, type ResponseControls } from "./response-versions.js";
 import { Markdown } from "./markdown.js";
-import { activitySummary, type conversationRows, jobResult } from "./chat-view.js";
+import { activitySummary, type conversationRows, jobResult, peerNotice } from "./chat-view.js";
+import type { TaskTarget } from "./today-view.js";
 import { RunLink } from "./background-runs.js";
 
 /** Open a side panel from the conversation; for the tools panel, at the call with this result number. */
 export type OpenPanel = (panel: "tools" | "changes", resultIndex?: number, source?: ChangeSource) => void;
+type OpenDelivery = (target: TaskTarget) => void;
 export { Markdown } from "./markdown.js";
 
 /** A run's heading stays in place as new calls and results arrive. */
 export function ActivitySummary({ tools, open, toggle, status }: { tools: UIEvent[]; open: boolean; toggle: () => void; status?: React.ReactNode }) {
-  const { total, failed, interrupted } = activitySummary(tools);
+  const { total, failed, interrupted, unconfirmed } = activitySummary(tools);
   return <div className="chat-activity">
     <button type="button" className="chat-activity-line" aria-expanded={open} onClick={toggle}>
       <Wrench size={13} aria-hidden="true"/><span>工具调用 {total} 次</span>
       {failed > 0 && <span className="error-text">· {failed} 次出错</span>}
       {interrupted > 0 && <span>· {interrupted} 次中断</span>}
+      {unconfirmed > 0 && <span>· {unconfirmed} 次结果待核实</span>}
       <ChevronRight size={13} className={open ? "turned" : ""} aria-hidden="true"/>
     </button>
     {status}
@@ -42,6 +45,37 @@ function JobCard({ title, body, run, open, toggle, runtime, fail }: { title: str
     {long && <button type="button" className="text-button small" onClick={toggle}>{open ? "收起" : "展开全文"}</button>}
     <RunLink id={run}/>
   </div>;
+}
+
+/** Only parse a long report when opened. Mail can refer to another worker's files and contain card source. */
+function PeerMessage({ notice, open, toggle, fail, openDelivery }: {
+  notice: NonNullable<ReturnType<typeof peerNotice>>; open: boolean; toggle: () => void; fail: (e: unknown) => void;
+  openDelivery?: OpenDelivery;
+}) {
+  const { who, status, body, preview, long, truncated, delivery } = notice;
+  const description = React.useId();
+  const top = useRef<HTMLButtonElement>(null);
+  const heading = <span className="peer-heading"><bdi title={who}>{who}</bdi><span>{status}</span>
+    {truncated && <span className="peer-clipped">已截断</span>}</span>;
+  if (!long) return <div className="peer-short">{heading}
+    <div className="message-body"><Markdown text={body} readOnly fail={fail}/></div></div>;
+  return <>
+    <button type="button" ref={top} className="peer-toggle" aria-expanded={open} aria-describedby={open ? undefined : description}
+      aria-label={`${open ? "收起" : "展开"}${who} · ${status}${truncated ? " · 已截断" : ""}`} onClick={toggle}>
+      {heading}<ChevronRight size={15} aria-hidden="true"/>
+      {!open && <span className="peer-preview" id={description}>{preview}</span>}
+    </button>
+    {open && <div className="message-body peer-body">
+      {delivery && openDelivery && <button type="button" className="text-button small peer-delivery" onClick={() => openDelivery(delivery)}>
+        {truncated ? "查看完整交付" : "查看这版交付"}<ChevronRight size={13} aria-hidden="true"/>
+      </button>}
+      <Markdown text={body} readOnly fail={fail}/>
+      {(body.length > 480 || body.split("\n", 10).length === 10) &&
+        <button type="button" className="text-button small" aria-label="收起本条消息" onClick={() => { top.current?.focus(); toggle(); }}>
+          收起<ChevronUp size={13} aria-hidden="true"/>
+        </button>}
+    </div>}
+  </>;
 }
 
 /** What the person can do about a failed request, offered on the newest failure only. */
@@ -115,13 +149,13 @@ function PersonalResult({ message, runtime, located, open, toggle, fail }: {
   </article>;
 }
 
-export const MessageRow = memo(function MessageRow({ message: m, runtime, timeline, reasoning, expanded, responses, fail, openLog, located, openPanel, chat, streaming, turnEnd, asking, recovery }: {
+export const MessageRow = memo(function MessageRow({ message: m, runtime, timeline, reasoning, expanded, responses, fail, openLog, located, openPanel, chat, streaming, turnEnd, asking, recovery, onPeerToggle, openDelivery }: {
   message: Row; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; expanded: Map<string, boolean>; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; located?: boolean; chat?: boolean;
   /** This reply is being written now: it ends in a caret and has no actions yet. */
   streaming?: boolean;
   /** The last reply of a turn keeps its actions in sight; the others show theirs under the pointer. */
   turnEnd?: boolean;
-  asking?: Asking; recovery?: Recovery;
+  asking?: Asking; recovery?: Recovery; onPeerToggle?: (id: string, open: boolean) => void; openDelivery?: OpenDelivery;
 }) {
   const response = responseForMessage(m, responses);
   const [open, setOpen] = useState(() => expanded.get(m.id) || false);
@@ -143,12 +177,15 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   // A reply the person stopped is told as a note, not as a failure.
   const stopped = m.role === "error" && errorDisplay(m.content).quiet;
   const role = stopped ? "system" : m.role;
+  const notice = peerNotice(m);
   const log = !response.pending && openLog && m.source_ref && <button className="icon" aria-label="查看消息记录" title="查看已保存的会话记录" onClick={() => openLog(m.source_ref!)}><FileText size={14}/></button>;
-  return <article data-message-id={m.id} data-response-group-id={response.group?.id} data-response-pending={response.pending || undefined} className={`message ${role}${m.source_ref && openLog ? " has-source" : ""}${located ? " located-message" : ""}${streaming ? " streaming" : ""}${!chat && (turnEnd || response.group || response.target) ? " keeps-actions" : ""}`}>
+  return <article data-message-id={m.id} data-response-group-id={response.group?.id} data-response-pending={response.pending || undefined} className={`message ${role}${notice ? " peer-message" : ""}${m.source_ref && openLog ? " has-source" : ""}${located ? " located-message" : ""}${streaming ? " streaming" : ""}${!chat && (turnEnd || response.group || response.target) ? " keeps-actions" : ""}`}>
     {chat && role === "assistant" && <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>}
     {role === "reasoning" ? reasoning && <details className="reasoning" open={open} onToggle={toggle}><summary>{foldLabel(roles.reasoning)}</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : role === "tool" ? <details className="command-result" open={open} onToggle={toggle}><summary>操作结果</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : <>
       <div className="message-head"><span>{roles[role === "user" || role === "assistant" || role === "error" ? role : "system"]}</span>{timeline && m.timestamp && <time>{new Date(m.timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}</div>
       {stopped ? <div className="message-body"><p>{errorDisplay(m.content).title}</p></div>
+        : notice ? <PeerMessage notice={notice} open={open} toggle={() => { onPeerToggle?.(m.id, !open); flip(); }}
+            openDelivery={chat ? openDelivery : undefined} fail={fail}/>
         : role === "error" ? <ErrorBody text={response.content} recovery={recovery} runtime={runtime} fail={fail}/>
         : <div className="message-body">{response.pending && !response.content ? <p className="response-pending-label" role="status"><span className="pulse"/>正在重新生成回复…</p> : <Markdown text={response.content} runtime={runtime} fail={fail} maskSecrets={role === "user"}/>}</div>}
       {m.submissionState === "rejected" ? <p className="small error-text" role="status">未发送：{m.submissionError || "后端拒收；可检查并重新发送草稿。"}</p> : m.submissionState === "unknown" ? <p className="small muted" role="status">接收状态未知，请先确认后端状态，避免重复发送。</p> : m.pending && <span className="muted small">正在等待接收确认…</span>}
@@ -172,7 +209,7 @@ export function turnEnds(rows: readonly Row[], busy: boolean): Set<string> {
 
 /** Measured window: all loaded messages remain reachable; only viewport + overscan mount.
  * Heights are kept by message id, so prepending a page preserves the visible anchor. */
-export const MessageList = memo(function MessageList({ transcript, activityStatus, runtime, timeline, reasoning, scroller, scrolledTop, follow, setFollow, responses, fail, openLog, locate, openPanel, chat, busy = false, streamId, asking, recovery }: {
+export const MessageList = memo(function MessageList({ transcript, activityStatus, runtime, timeline, reasoning, scroller, scrolledTop, follow, setFollow, responses, fail, openLog, locate, openPanel, chat, busy = false, streamId, asking, recovery, openDelivery }: {
   setFollow: (follow: boolean) => void;
   transcript: ReturnType<typeof conversationRows>; activityStatus?: React.ReactNode; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; scrolledTop: React.MutableRefObject<number>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
   /** The personal thread: bubbles, time headings, steps folded to a line, job results as cards. */
@@ -182,12 +219,14 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
   asking?: Asking;
   /** What to offer on the newest failed request, while nothing runs. */
   recovery?: Recovery;
+  openDelivery?: OpenDelivery;
 }) {
   const { rows, standIns } = transcript;
   const [openGroups, setOpenGroups] = useState(() => new Set<string>());
-  const toggled = useRef<string>();
+  const toggled = useRef<{ id: string; open: boolean }>();
+  const onPeerToggle = useCallback((id: string, open: boolean) => { toggled.current = { id, open }; }, []);
   const toggleGroup = (id: string) => {
-    toggled.current = id;
+    toggled.current = { id, open: !openGroups.has(id) };
     setOpenGroups(previous => {
       const next = new Set(previous);
       if (next.has(id)) next.delete(id); else next.add(id);
@@ -225,17 +264,18 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
     // is not put back over it. Record our moves for the follow handler too, since a pin and a user's
     // scroll can share an event.
     const moved = lastTop.current !== undefined && Math.abs(el.scrollTop - lastTop.current) > 1;
-    // Opening a long run should reveal its first steps without scrolling the button offscreen.
-    const id = toggled.current;
+    // Expanding a long run or report should reveal its start without scrolling the button offscreen.
+    const change = toggled.current;
     toggled.current = undefined;
     let pin = follow;
-    if (id) {
+    if (change) {
+      const { id, open } = change;
       const bottom = el.scrollHeight - el.clientHeight;
       const i = messages.findIndex(row => row.id === id);
-      if (follow && openGroups.has(id) && i >= 0 && bottom > Math.max(0, rootTop() + offsets[i] - 16)) {
+      if (follow && open && i >= 0 && bottom > Math.max(0, rootTop() + offsets[i] - 16)) {
         anchor.current = { id, offset: -16 };
         pin = false;
-      } else if (!openGroups.has(id) && bottom - el.scrollTop <= 2) pin = true;
+      } else if (!open && bottom - el.scrollTop <= 2) pin = true;
       if (pin !== follow) setFollow(pin);
     }
     if (pin) {
@@ -320,7 +360,10 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
       if (changed && !frame) frame = requestAnimationFrame(() => { frame = 0; resize(n => n + 1); });
     });
     for (const row of list.current.querySelectorAll<HTMLElement>("[data-row-id]")) observer.observe(row);
-    return () => { observer.disconnect(); cancelAnimationFrame(frame); };
+    // A frame already asked for still runs: its heights are stored, so the next observer sees no change and would not
+    // ask again. Folding a long message also scrolls, which can change the range before that frame; the list then
+    // kept the old height, blank, where the next rows belong.
+    return () => observer.disconnect();
   }, [range.start, range.end, messages]);
   return <div className="message-window" ref={list} data-total-messages={transcript.total}>
     <div aria-hidden="true" style={{ height: offsets[range.start] }}/>
@@ -329,7 +372,7 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
       {m.role === "activity-summary"
         ? <ActivitySummary tools={m.tools ?? []} open={openGroups.has(m.id)} toggle={() => toggleGroup(m.id)} status={m.id === newest ? activityStatus : undefined}/>
         : <MessageRow message={m} openPanel={openPanel} openLog={openLog} located={!!located && m.id === located} runtime={runtime} timeline={timeline && !chat} reasoning={reasoning} expanded={expanded.current} responses={responses} fail={fail} chat={chat}
-            streaming={busy && !!streamId && m.id === streamId} turnEnd={ends.has(m.id)} asking={m.role === "activity" ? asking : undefined} recovery={!busy && m.role === "error" && m.id === newest ? recovery : undefined}/>}
+            onPeerToggle={onPeerToggle} openDelivery={openDelivery} streaming={busy && !!streamId && m.id === streamId} turnEnd={ends.has(m.id)} asking={m.role === "activity" ? asking : undefined} recovery={!busy && m.role === "error" && m.id === newest ? recovery : undefined}/>}
     </div>)}
     <div aria-hidden="true" style={{ height: offsets[messages.length] - offsets[range.end] }}/>
     {newest !== rows.at(-1)?.id && activityStatus}

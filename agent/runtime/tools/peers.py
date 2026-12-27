@@ -20,6 +20,7 @@ _SEND = (
     "and returns its task_id; that session works on it with its own tools and context, and its replies "
     "arrive here as a new turn. With task_id it sends a follow-up, answers the task's input-required "
     "question, or sends back a result that is not right yet, saying what is missing. "
+    "For a task with a version, use that entire version as task_id, including # and the suffix. "
     "Replies can only arrive after this turn ends, so after sending, finish the turn and tell "
     "the user what you asked; do not wait, sleep or poll for the reply. Use it when another session's "
     "work or context helps the user's request; never for thanks or acknowledgements. ")
@@ -49,10 +50,14 @@ _PERSONAL_PARAMETERS = {
                              "with agent, that agent's own name for it, such as opus. Omit to use the user's current choice."},
     "agent": {"type": "string", "enum": list(AGENTS),
               "description": "With workspace: give the task to this coding agent outside Astra (cc: Claude Code, "
-                             "antigravity: Google Antigravity), in a separate copy of the project. Its provider receives "
+                             "antigravity: Google Antigravity, codex: OpenAI Codex CLI), in a separate copy of the project. "
+                             "Use this for Codex dispatch, not a shell command. Its provider receives "
                              "the task text and the project's code, and it uses the user's own allowance. Before a new "
                              "task, tell the user its main points and get their agreement; sending work back needs none. "
                              "Leave out anything from mail, chats or memory that the work does not need."},
+    "read_only": {"type": "boolean",
+                  "description": "For new Codex work only: set true for a read-only review. Otherwise Codex may edit "
+                                 "its separate project copy. All follow-ups keep the same access."},
     "item_id": {"type": "string", "maxLength": 40,
                 "description": "The work item (work_items) this new task belongs to."},
 }
@@ -81,15 +86,20 @@ def register_handoff_tool(tools: ToolRegistry, tool: ToolDef) -> None:
     tools.register(tool)
 
 
-def register_peer_tools(tools: ToolRegistry, *, listing: Callable[[], Awaitable[str]], send: Callable[..., Awaitable[str]],
+def register_peer_tools(tools: ToolRegistry, *, listing: Callable[..., Awaitable[str]], send: Callable[..., Awaitable[str]],
                         update: Callable[..., Awaitable[str]], personal: bool) -> None:
     register_handoff_tool(tools, ToolDef(
         name="peer_list",
         description=("List the other Astra sessions open on this computer (name, peer_id, idle or busy, workspace), "
                      "this session's open tasks with them, and results you were handed and have not accepted. "
-                     + ("Also lists conversations closed lately, which peer_send can open again. " if personal else "")
+                     "When a version is listed, copy it as task_id for a reply, return or decision. "
+                     + ("Also lists conversations closed lately. Give task_id to read a task and its latest report, "
+                        "or its version for that specific report. " if personal else "")
                      + "Not a way to wait for a reply: replies arrive as a new turn once this turn ends."),
-        parameters={"type": "object", "properties": {}}, fn=listing, cache_results=False,
+        parameters={"type": "object", "properties": {
+            "task_id": {"type": "string", "maxLength": 200,
+                        "description": "A task you gave out, or a specific version to inspect."}
+        } if personal else {}}, fn=listing, cache_results=False,
         idempotent=True, parallel_safe=True,
     ))
     register_handoff_tool(tools, ToolDef(
@@ -112,7 +122,8 @@ def register_peer_tools(tools: ToolRegistry, *, listing: Callable[[], Awaitable[
                      "input-required (text is your question), completed (text is the result), failed (text is the reason) "
                      "or rejected (it should not be done; text says why). The session that asked sets accepted when it has "
                      "checked a result and it holds (text says what was checked and what was not), or canceled to "
-                     "withdraw the task. completed is a claim until it is accepted: the task can still be sent back. "
+                     "withdraw the task. If it has a version, copy the entire version you checked as task_id. "
+                     "completed is a claim until it is accepted: the task can still be sent back. "
                      "accepted, failed, rejected and canceled close it. "
                      "Limits: at most 8 calls per turn (a further call is not run), and each "
                      "update counts toward the task's 20 messages."),

@@ -6,6 +6,7 @@ Both read the stores directly and never write: no migration, no marker, no sessi
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -13,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from agent.channels.approvals import hide_credentials
 from agent.runtime.approval_inbox import approval_db_path
 from agent.runtime.jobs.calendar import quiet_hours
 from agent.runtime.jobs.store import PUSH_TARGETS, personal_result
@@ -126,6 +128,87 @@ def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
     return result
 
 
+# Match ui-core's credential shapes on the full input, before clipping or
+# replacing a token that might overlap another token or a private key header.
+_PREVIEW_KEY_BLOCK = re.compile(
+    r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+_PREVIEW_TOKENS = tuple(re.compile(r"(?<!\w)" + pattern, re.ASCII) for pattern in (
+    r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_\w{22,}|npm_[A-Za-z0-9]{36,}|hf_[A-Za-z0-9]{30,}"
+    r"|(?:AKIA|ASIA)[A-Z0-9]{16}(?!\w)|LTAI[A-Za-z0-9]{12,20}(?!\w)|AKID[A-Za-z0-9]{28,36}(?!\w)"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{24,})",
+    # A dash can put the beginning of a different format inside a token.
+    r"glpat-[\w-]{20,}",
+    r"xox[abprs]-[A-Za-z0-9-]{10,}",
+    r"sk-(?=[\w-]{0,255}\d)[\w-]{20,}",
+    # Leave overlapping fixed-length keys and later JWT segments searchable.
+    r"(?=(AIza[\w-]{35}))",
+    r"eyJ[\w-]{8,2048}(?=(\.eyJ[\w-]{8,}\.[\w-]{8,}))",
+))
+
+
+def _mask_preview_tokens(text: str) -> str:
+    # Replacing the first match immediately can destroy a second token's
+    # prefix, leaving its suffix readable. Join overlaps on the original text.
+    spans = [(block.start(), block.end(), "[私钥]") for block in _PREVIEW_KEY_BLOCK.finditer(text)]
+    for pattern in _PREVIEW_TOKENS:
+        for match in pattern.finditer(text):
+            if match[0].startswith("sk-") and not re.search(r"[A-Za-z0-9]{16}", match[0][3:]):
+                continue
+            spans.append((match.start(), match.end(match.lastindex or 0), text[match.start():match.start() + 8] + "…"))
+    result, cursor = [], 0
+    for start, end, replacement in sorted(spans):
+        if start >= cursor:
+            result.append(text[cursor:start] + replacement)
+        cursor = max(cursor, end)
+    return "".join(result) + text[cursor:]
+
+
+def _activity_preview(value: Any, limit: int = PREVIEW_CHARS) -> str:
+    # The chat scanner accepts a password with an empty username. The @ may fall outside the preview.
+    text = re.sub(r"(?<=://:)[^\s/@?#]+(?=@)", "…", str(value or ""))
+    return _clip(hide_credentials(_mask_preview_tokens(text)), limit)
+
+
+def _turn_targets(scopes: set[str]) -> dict[str, dict[str, str]]:
+    """Resolve the journal's exact storage scopes against the same conversations as the sidebar."""
+    from agent.runtime.conversation_branches import ConversationBranches, branch_scope, conversation_scopes
+    from agent.ui.queries import _session_path, list_sessions
+
+    if not scopes:
+        return {}
+    try:
+        sessions = list_sessions()
+    except (OSError, ValueError):
+        return {}
+    by_prefix: dict[str, list[str]] = {}
+    for scope in scopes:
+        prefix, _, suffix = scope.rpartition("_")
+        if prefix and suffix != "main":
+            by_prefix.setdefault(prefix + "_", []).append(suffix)
+    targets: dict[str, dict[str, str]] = {}
+    for entry in sessions:
+        name, mode = entry["name"], entry["mode"]
+        try:
+            path = _session_path(name, mode)
+            main, others = conversation_scopes(path)
+        except (OSError, ValueError):
+            continue
+        for branch in ["main", *by_prefix.get(others, [])]:
+            try:
+                scope = main
+                if branch != "main":
+                    ConversationBranches(path).resolve(branch)
+                    scope = branch_scope(path, branch)
+            except (OSError, ValueError):
+                continue
+            if scope in scopes:
+                # Multiple modes can have an identically named main branch. Never guess between them.
+                targets[scope] = {} if scope in targets else {"session": name, "mode": mode, "branch_id": branch}
+    return targets
+
+
 def _effect(row: sqlite3.Row) -> dict[str, Any]:
     try:
         arguments = json.loads(row["input_json"] or "{}")
@@ -139,7 +222,7 @@ def _effect(row: sqlite3.Row) -> dict[str, Any]:
         for key in _SUMMARY_KEYS:
             if not summary and isinstance(arguments.get(key), str) and arguments[key].strip():
                 summary = arguments[key]
-    return {"name": row["name"], "risk": row["risk"], "status": row["status"], "summary": _clip(summary, 120)}
+    return {"name": row["name"], "risk": row["risk"], "status": row["status"], "summary": _activity_preview(summary, 120)}
 
 
 def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int = 300) -> dict[str, Any]:
@@ -159,7 +242,7 @@ def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int 
                     continue
                 request = json.loads(row["request_json"] or "{}")
                 approvals.setdefault(row["task_id"], []).append({
-                    "title": _clip(request.get("approval_title") or request.get("tool_name"), 120),
+                    "title": _activity_preview(request.get("approval_title") or request.get("tool_name"), 120),
                     "decision": row["decision"] or row["state"],
                     **({"grant_scope": row["grant_scope"]} if row["grant_scope"] else {})})
     tasks = _connect(task_db_path())
@@ -175,8 +258,11 @@ def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int 
                     "SELECT name, risk, status, input_json FROM steps WHERE run_id=? AND kind='tool' AND risk IN "
                     f"({','.join('?' * len(EFFECT_RISKS))}) ORDER BY ordinal", (run["id"], *sorted(EFFECT_RISKS)))]
                 entries.append({"kind": "turn", "id": run["id"], "source": run["source"] or "", "time": started,
-                                "session": run["session_id"], "title": _clip(run["input_text"], 120),
+                                "storage_scope": run["session_id"], "title": _activity_preview(run["input_text"], 120),
                                 "status": run["status"], "effects": effects, "approvals": approvals.get(run["id"], [])})
+        targets = _turn_targets({row["storage_scope"] for row in entries if row["storage_scope"]})
+        for entry in entries:
+            entry.update(targets.get(entry.pop("storage_scope"), {}))
     jobs = _connect(Path(home) / "jobs" / "jobs.sqlite3")
     if jobs is not None:
         with closing(jobs):
@@ -189,9 +275,9 @@ def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int 
                 if personal_result(spec):
                     continue
                 entries.append({"kind": "job", "id": run["id"], "source": "job", "time": run["created_at"],
-                                "job_id": run["job_id"], "title": spec["name"], "status": run["state"],
+                                "job_id": run["job_id"], "title": _activity_preview(spec["name"]), "status": run["state"],
                                 "quiet": bool(run["quiet"]) if quiet else False,
-                                "summary": _clip(run["output"] or run["detail"])})
+                                "summary": _activity_preview(run["output"] or run["detail"])})
     entries.sort(key=lambda entry: entry["time"], reverse=True)
     return {"entries": entries[:limit], "since": since, "usage": _usage_today()}
 

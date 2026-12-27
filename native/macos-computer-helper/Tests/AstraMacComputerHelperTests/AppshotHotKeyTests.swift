@@ -73,7 +73,7 @@ import Testing
 
   @Test func handlerInstallationFailureDoesNotAcquireChordAndCanRetry() throws {
     let api = FakeAppshotCarbonAPI()
-    let registrar = CarbonAppshotHotKeyRegistrar(api: api)
+    let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { .testUS })
     api.installStatus = OSStatus(eventNotHandledErr)
     #expect(throws: AppshotError.hotKeyRegistrationFailed) {
       _ = try registrar.register(.default) { _ in }
@@ -88,7 +88,7 @@ import Testing
 
   @Test func asyncCaptureGateSurvivesReplacementAndRemembersBusyPress() throws {
     let api = FakeAppshotCarbonAPI()
-    let registrar = CarbonAppshotHotKeyRegistrar(api: api)
+    let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { .testUS })
     let controller = try AppshotShortcutController(
       registrar: registrar, store: FakeSettingsStore(current: .default))
     var completions: [() -> Void] = []
@@ -126,7 +126,7 @@ import Testing
 
   @Test func droppingControllerCancelsRegistration() throws {
     let api = FakeAppshotCarbonAPI()
-    let registrar = CarbonAppshotHotKeyRegistrar(api: api)
+    let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { .testUS })
     var controller: AppshotShortcutController? = try AppshotShortcutController(
       registrar: registrar, store: FakeSettingsStore(current: .default))
     try controller?.start { _ in }
@@ -208,6 +208,7 @@ private final class FakeAppshotCarbonAPI: AppshotCarbonAPI {
   var installStatus: OSStatus = noErr
   var installCount = 0
   var registeredIDs: [UInt32] = []
+  var keyCodes: [UInt32] = []
   var unregisteredCount = 0
   func install(
     handler: EventHandlerUPP, context: UnsafeMutableRawPointer,
@@ -218,13 +219,71 @@ private final class FakeAppshotCarbonAPI: AppshotCarbonAPI {
     return installStatus
   }
   func register(
-    chord: AppshotChord, identifier: UInt32,
+    chord: AppshotChord, keyCode: UInt32, identifier: UInt32,
     reference: inout EventHotKeyRef?
   ) -> OSStatus {
+    keyCodes.append(keyCode)
     registeredIDs.append(identifier)
     reference = EventHotKeyRef(bitPattern: Int(identifier))
     return noErr
   }
   func unregister(_ reference: EventHotKeyRef) { unregisteredCount += 1 }
   func removeHandler(_ reference: EventHandlerRef) {}
+}
+
+@Test func layoutSpecificAppshotStopsStalePressAndRebindsWithoutChangingTheShortcut() throws {
+  let api = FakeAppshotCarbonAPI()
+  var layout: KeyboardLayout? = KeyboardLayout(plain: [0: "q", 12: "a"])
+  var refresh: (() -> Void)?
+  let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { layout }, observe: { callback in
+    refresh = callback
+    return { refresh = nil }
+  })
+  var captures = 0
+  let chord = try AppshotChord.parse("Command+Shift+A")
+  let token = try registrar.register(chord) { complete in
+    captures += 1
+    complete()
+  }
+  let original = try #require(api.registeredIDs.last)
+  #expect(api.keyCodes == [12])
+  layout = .testUS
+  // Press in the interval between a layout change and its notification.
+  registrar.dispatch(identifier: original, pressed: true)
+  registrar.dispatch(identifier: original, pressed: false)
+  #expect(captures == 0)
+  refresh?()
+  refresh?()
+  let second = try #require(api.registeredIDs.last)
+  #expect(api.keyCodes == [12, 0])
+  #expect(api.unregisteredCount == 1)
+  registrar.dispatch(identifier: original, pressed: true)
+  #expect(captures == 0)
+  registrar.dispatch(identifier: second, pressed: true)
+  registrar.dispatch(identifier: second, pressed: false)
+  #expect(captures == 1)
+  layout = nil
+  refresh?()
+  registrar.dispatch(identifier: second, pressed: true)
+  #expect(captures == 1)
+  #expect(api.unregisteredCount == 2)
+  #expect(!token.isRegistered)
+  layout = .testUS
+  refresh?()
+  #expect(api.keyCodes == [12, 0, 0])
+  #expect(token.chord == chord)
+  #expect(token.isRegistered)
+  token.cancel()
+  #expect(!token.isRegistered)
+  #expect(refresh == nil)
+  #expect(api.unregisteredCount == 3)
+}
+
+@Test func layoutSpecificAppshotRefusesAnUnmappedShortcut() throws {
+  let api = FakeAppshotCarbonAPI()
+  let registrar = CarbonAppshotHotKeyRegistrar(api: api, keyboardLayout: { nil })
+  #expect(throws: AppshotError.hotKeyRegistrationFailed) {
+    _ = try registrar.register(.default) { _ in Issue.record("unexpected capture") }
+  }
+  #expect(api.registeredIDs.isEmpty)
 }

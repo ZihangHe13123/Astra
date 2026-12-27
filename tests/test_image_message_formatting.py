@@ -1,13 +1,14 @@
 from agent.cli.images import build_user_message_content
 
 
-def test_image_attachment_removes_only_path_spans_and_preserves_message_format(tmp_path):
+def test_image_attachment_keeps_path_and_preserves_message_format(tmp_path):
     image = tmp_path / 'sample image.png'
     image.write_bytes(b'png fixture')
     prefix = '  请检查：\r\n\r\n```python\r\nif ready:\r\n    print("a  b")\r\n```\r\n'
     suffix = '\r\n\r\n- 第一项\r\n\t- 子项  \r\n'
-    blocks = build_user_message_content(prefix + f'"{image}"' + suffix)
-    assert blocks[0].data['text'] == prefix + suffix
+    text = prefix + f'"{image}"' + suffix
+    blocks = build_user_message_content(text, image_paths=[str(image)])
+    assert blocks[0].data['text'] == text
     assert [block.type for block in blocks] == ['text', 'image_url']
 
 
@@ -25,5 +26,98 @@ def test_ordinary_attachment_preserves_first_line_indentation_and_trailing_newli
     image = tmp_path / 'sample.png'
     image.write_bytes(b'png fixture')
     prompt = '    indented block\n        nested line\n\n'
-    blocks = build_user_message_content(prompt + f'"{image}"')
-    assert blocks[0].data['text'] == prompt
+    text = prompt + f'"{image}"'
+    blocks = build_user_message_content(text, image_paths=[str(image)])
+    assert blocks[0].data['text'] == text
+
+
+def test_ordinary_mentions_never_open_named_images_or_alter_prose(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "assets/new.png"
+    source.parent.mkdir()
+    source.write_bytes(b"png")
+    for text in (
+        "看看 https://example.com/a.png 这个链接为什么 404",
+        "BUG: 点按钮以后 icon.png 不显示",
+        "把 assets/new.png 改名成 public/logo.png，旧的删掉",
+        "printf 'a    b'  &&  echo  done",
+        '  请把 "assets/new.png" 改名，保留  说明  ',
+        f"show me the path {source}",
+        "assets/new.png and more",
+        f'grep "\\s" -- "{source}"',
+        "not-there.png",
+    ):
+        blocks = build_user_message_content(text)
+        assert [part.type for part in blocks] == ["text"]
+        assert blocks[0].data["text"] == text
+
+
+def test_single_pasted_path_with_spaces_and_oversize_fallback(tmp_path):
+    image = tmp_path / "测试  file.png"
+    image.write_bytes(b"png")
+    for original in (str(image), f'"{image}"'):
+        blocks = build_user_message_content(original)
+        assert [part.type for part in blocks] == ["text", "image_url"]
+        assert blocks[0].data["text"] == original
+        assert blocks[1].data["source_path"] == str(image.resolve())
+        notices = []
+        too_big = build_user_message_content(original, max_bytes=1, on_notice=notices.append)
+        assert len(notices) == 1
+        assert [part.type for part in too_big] == ["text"]
+        assert too_big[0].data["text"] == original
+
+
+def test_explicit_selection_keeps_input_and_loads_only_current_attachments(tmp_path):
+    first, second = tmp_path / "first.png", tmp_path / "second.JPG"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    text = f'  将 "{first}" 复制到 "{second}"。\n"{second}"'
+    for selected, expected in (([str(second)], [second]), ([], []), ([str(first), str(second)], [first, second])):
+        blocks = build_user_message_content(text, image_paths=selected)
+        assert blocks[0].data["text"] == text
+        assert [part.data["source_path"] for part in blocks[1:]] == [str(path.resolve()) for path in expected]
+
+
+def test_implicit_url_and_network_paths_are_never_resolved(monkeypatch):
+    def reject(path):
+        raise AssertionError(f"unexpected local file lookup {path!r}")
+
+    monkeypatch.setattr("agent.cli.images._resolve_path", reject)
+    for text in ("https://example.com/a.png", '"https://example.com/a.png"', "file:///tmp/p.png",
+                 "//server/files/a.png", r"\\server\files\a.png", r"\\?\UNC\server\file.jpg"):
+        assert build_user_message_content(text)[0].data["text"] == text
+
+
+def test_mixed_missing_file_list_stays_plain_and_unknown_argument_stays_in_prompt(tmp_path):
+    first = tmp_path / "first.png"
+    first.write_bytes(b"png")
+    text = f'"{first}" "missing.jpg"'
+    [original] = build_user_message_content(text)
+    assert original.data["text"] == text
+    prompt = "output.png 是目标文件。  请不要覆盖。"
+    blocks = build_user_message_content(f'/image "{first}" {prompt}')
+    assert blocks[0].data["text"] == prompt
+    assert [block.type for block in blocks] == ["text", "image_url"]
+
+
+def test_deleted_selection_never_switches_to_another_path(tmp_path):
+    first, second = tmp_path / "old.png", tmp_path / "new.png"
+    second.write_bytes(b"png")
+    text = f'"{second}"\n"{first}"'
+    notices = []
+    [original] = build_user_message_content(text, image_paths=[str(first)], on_notice=notices.append)
+    assert original.data["text"] == text
+    assert len(notices) == 1
+    assert str(first) not in notices[0]
+
+
+def test_mixed_size_image_command_keeps_skipped_path_and_marks_which_image_was_omitted(tmp_path):
+    first, second = tmp_path / "first.png", tmp_path / "second.png"
+    first.write_bytes(b"small")
+    second.write_bytes(b"too big")
+    original = f'/image "{first}" "{second}" 比较两张图'
+    notices = []
+    prompt, image = build_user_message_content(original, max_bytes=5, on_notice=notices.append)
+    assert original in prompt.data["text"] and "第 2 张" in prompt.data["text"] and "未上传" in prompt.data["text"]
+    assert image.data["source_path"] == str(first.resolve())
+    assert len(notices) == 1 and "未上传" in notices[0]

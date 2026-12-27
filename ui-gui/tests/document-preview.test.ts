@@ -99,3 +99,42 @@ test('a closed session cannot consume queued Office source bytes', () => fixture
   const first=service.preview(one);await begin;const queued=service.preview(path,undefined,()=>{if(!open)throw new Error('Session is not open');return path;});open=false;
   const denied=assert.rejects(queued,/Session is not open/);release();await first;await denied;assert.equal(calls,1);
 }));
+
+test('CSV previews decode GBK and GB18030 but prefer valid UTF-8 and keep source bytes', t => fixture(async dir => {
+  const service = new previews.DocumentPreviewService();
+  t.after(() => service.dispose());
+  const path = join(dir, '总计.CSV');
+  const rows = '项目,金额\r\n总计,123\r\n';
+  const gbk = Buffer.from('cfeec4bf2cbdf0b6ee0d0ad7dcbcc62c3132330d0a', 'hex');
+  for (const [bytes, expected] of [
+    [Buffer.from(rows), rows],
+    [Buffer.from('\ufeff' + rows), rows],
+    [gbk, rows],
+    [Buffer.concat([gbk, Buffer.from('95328236', 'hex')]), rows + '𠀀'],
+  ] as const) {
+    await writeFile(path, bytes);
+    const result = await service.preview(path);
+    assert.equal(result.kind, 'text');
+    assert.equal(result.text, expected);
+    assert.deepEqual(await readFile(path), bytes);
+  }
+}));
+
+test('CSV preview limits never replace half of a UTF-8 or GB18030 character', t => fixture(async dir => {
+  const service = new previews.DocumentPreviewService();
+  t.after(() => service.dispose());
+  const path = join(dir, 'part.csv');
+  for (const [prefix, end] of [
+    [Buffer.from('文件'), Buffer.from('中')],
+    [Buffer.from('cec4bcfe', 'hex'), Buffer.from('95328236', 'hex')],
+  ]) {
+    const tail = Buffer.alloc(previews.TEXT_PREVIEW_LIMIT - prefix.length - 1, 0x61);
+    await writeFile(path, Buffer.concat([prefix, tail, end]));
+    const result = await service.preview(path);
+    assert.ok(result.truncated);
+    assert.equal(result.text?.length, 2 + tail.length);
+    assert.ok(result.text?.startsWith('文件') && result.text?.endsWith('a'));
+  }
+  await writeFile(path, Buffer.from([0, 1, 2]));
+  await assert.rejects(service.preview(path), /二进制/);
+}));

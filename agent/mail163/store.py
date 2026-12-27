@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .models import AttachmentMeta, RemoteMessage
+from .mime import MALFORMED_BASE64, MALFORMED_BODYSTRUCTURE
+from .models import FETCH_REFUSED, AttachmentMeta, RemoteMessage
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -41,6 +42,14 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_recent ON messages(account, folder, received_at DESC, uid DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_subject ON messages(account, subject);
+CREATE TABLE IF NOT EXISTS fetch_retries (
+  account TEXT NOT NULL, folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+  stage TEXT NOT NULL CHECK(stage IN ('headers', 'body')),
+  deferred INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, folder, uidvalidity, uid),
+  FOREIGN KEY (account, folder, uidvalidity, uid)
+    REFERENCES messages(account, folder, uidvalidity, uid) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS legacy_ref_bindings (
   folder TEXT NOT NULL, uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL, account TEXT NOT NULL,
   PRIMARY KEY (folder, uidvalidity, uid, account)
@@ -111,6 +120,22 @@ class MailStore:
                              (account, folder, uidvalidity)).fetchone()
         return None if row is None else int(row["uid"])
 
+    def fetch_retries(self, account: str, folder: str, uidvalidity: int) -> dict[int, bool]:
+        """Incomplete downloads in retry order and whether they yielded a single slot to fresh mail."""
+        with self._session() as db:
+            return {row["uid"]: bool(row["deferred"]) for row in db.execute(
+                "SELECT uid,deferred FROM fetch_retries WHERE account=? AND folder=? AND uidvalidity=? ORDER BY rowid",
+                (account, folder, uidvalidity))}
+
+    def has_partial_headers(self, account: str, folder: str | None) -> bool:
+        """A first sync with only refused bodies can still supply verified headers."""
+        with self._session() as db:
+            return db.execute(
+                "SELECT 1 FROM fetch_retries JOIN folders USING(account,folder,uidvalidity) "
+                "WHERE account=? AND (? IS NULL OR folder=?) AND stage='body' LIMIT 1",
+                (account, folder, folder),
+            ).fetchone() is not None
+
     def apply_folder_sync(
         self,
         account: str,
@@ -119,15 +144,21 @@ class MailStore:
         remote_uids: set[int],
         messages: Sequence[RemoteMessage],
         flags: Mapping[int, tuple[str, ...]],
-        synced_at: float,
+        synced_at: float | None,
         *,
         history_floor: int | None = None,
+        deferred_retry: int | None = None,
+        error_code: str = "",
+        error_message: str = "",
     ) -> tuple[int, int, int]:
         self._require_writable()
         db = self._connect()
         try:
             db.execute("BEGIN IMMEDIATE")
             remote_removed = self._mark_prior_generations_removed(db, account, folder, uidvalidity)
+            if deferred_retry is not None:
+                db.execute("UPDATE fetch_retries SET deferred=1 WHERE account=? AND folder=? AND uidvalidity=? AND uid=?",
+                           (account, folder, uidvalidity, deferred_retry))
             if history_floor is not None:
                 db.execute("INSERT INTO folder_history_floors (account,folder,uidvalidity,uid) VALUES (?,?,?,?) "
                            "ON CONFLICT(account,folder,uidvalidity) DO UPDATE SET uid=MIN(uid,excluded.uid)",
@@ -136,7 +167,29 @@ class MailStore:
             for remote_message in messages:
                 if remote_message.folder != folder or remote_message.uidvalidity != uidvalidity:
                     raise ValueError("message identity does not match folder synchronization target")
-                self._upsert_message(db, account, remote_message)
+                key = account, folder, uidvalidity, remote_message.uid
+                keep_headers = False
+                if stage := remote_message.fetch_error:
+                    previous = db.execute(
+                        "SELECT stage FROM messages LEFT JOIN fetch_retries USING(account,folder,uidvalidity,uid) "
+                        "WHERE account=? AND folder=? AND uidvalidity=? AND uid=?", key).fetchone()
+                    # An interactive refresh may already have repaired this UID.
+                    # Never let a later failure erase a body or verified headers.
+                    if previous and not previous["stage"]:
+                        continue
+                    keep_headers = previous is not None and previous["stage"] == "body" and stage == "headers"
+                if not keep_headers:
+                    self._upsert_message(db, account, remote_message)
+                if stage:
+                    # Reinsert at the back so a permanently bad UID cannot monopolize retries.
+                    db.execute("INSERT OR REPLACE INTO fetch_retries (account,folder,uidvalidity,uid,stage) VALUES (?,?,?,?,?)",
+                               (*key, "body" if keep_headers else stage))
+                else:
+                    db.execute("DELETE FROM fetch_retries WHERE account=? AND folder=? AND uidvalidity=? AND uid=?", key)
+                # An unreadable structure gives no evidence that previously
+                # verified attachments have disappeared.
+                if keep_headers or MALFORMED_BODYSTRUCTURE in remote_message.warnings:
+                    continue
                 self._replace_attachments(
                     db,
                     account,
@@ -152,14 +205,14 @@ class MailStore:
                 """
                 INSERT INTO folders (
                     account, folder, uidvalidity, last_success, last_error_code, last_error_message
-                ) VALUES (?, ?, ?, ?, '', '')
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account, folder) DO UPDATE SET
                     uidvalidity = excluded.uidvalidity,
-                    last_success = excluded.last_success,
-                    last_error_code = '',
-                    last_error_message = ''
+                    last_success = COALESCE(excluded.last_success, folders.last_success),
+                    last_error_code = excluded.last_error_code,
+                    last_error_message = excluded.last_error_message
                 """,
-                (account, folder, uidvalidity, synced_at),
+                (account, folder, uidvalidity, synced_at, error_code, error_message),
             )
             db.commit()
         except BaseException:
@@ -208,19 +261,22 @@ class MailStore:
             ).fetchall()
         return [self._message_dict(row) for row in rows]
 
-    def after(self, account: str, folder: str, uidvalidity: int, uid: int, *, limit: int) -> list[dict[str, object]]:
-        """Messages of one folder generation numbered above `uid`, oldest first (removed ones left out)."""
+    def after(self, account: str, folder: str, uidvalidity: int, uid: int, *, limit: int,
+              revisit: Sequence[int] = ()) -> list[dict[str, object]]:
+        """New messages plus outstanding holes in this watcher's generation, oldest first."""
+        holes = " OR uid IN (SELECT value FROM json_each(?))" if revisit else ""
         with self._session() as db:
             rows = db.execute(
                 f"""
-                SELECT {_MESSAGE_COLUMNS} FROM messages
-                WHERE account = ? AND folder = ? AND uidvalidity = ? AND uid > ? AND remote_removed = 0
+                SELECT {_MESSAGE_COLUMNS}, stage FROM messages LEFT JOIN fetch_retries USING(account,folder,uidvalidity,uid)
+                WHERE account = ? AND folder = ? AND uidvalidity = ? AND (uid > ?{holes}) AND remote_removed = 0
                 ORDER BY uid
                 LIMIT ?
                 """,
-                (account, folder, uidvalidity, uid, limit),
+                (account, folder, uidvalidity, uid, *((json.dumps(revisit),) if revisit else ()), limit),
             ).fetchall()
-        return [self._message_dict(row) for row in rows]
+        return [{**self._message_dict(row), "headers_pending": row["stage"] == "headers",
+                 "fetch_refused": FETCH_REFUSED in json.loads(row["warnings_json"])} for row in rows]
 
     def search(
         self,
@@ -386,6 +442,22 @@ class MailStore:
             db.executescript(_SCHEMA)
             if db.execute("INSERT OR IGNORE INTO schema_meta (key,value) VALUES ('bound_refs','1')").rowcount:
                 db.execute("INSERT INTO legacy_ref_bindings SELECT folder,uidvalidity,uid,account FROM messages")
+            if db.execute("INSERT OR IGNORE INTO schema_meta (key,value) VALUES ('fetch_retries','1')").rowcount:
+                # Before retries, an unreadable FETCH left this exact empty cache row.
+                db.execute("INSERT OR IGNORE INTO fetch_retries (account,folder,uidvalidity,uid,stage) "
+                           "SELECT account,folder,uidvalidity,uid,'headers' "
+                           "FROM messages WHERE size=0 AND sender='' AND subject='' AND warnings_json=?",
+                           (_encode_json(("message FETCH response could not be parsed",)),))
+            if db.execute("INSERT OR IGNORE INTO schema_meta (key,value) VALUES ('body_fetch_retries','1')").rowcount:
+                # These legacy downloads kept their headers. An empty body alone
+                # is also normal for mail without text, so require an exact warning.
+                db.execute("""
+                    INSERT OR IGNORE INTO fetch_retries (account,folder,uidvalidity,uid,stage)
+                    SELECT account,folder,uidvalidity,uid,'body' FROM messages
+                    WHERE body_text='' AND EXISTS (
+                        SELECT 1 FROM json_each(CASE WHEN json_valid(warnings_json) THEN warnings_json ELSE '[]' END)
+                        WHERE value IN (?, ?))
+                """, (MALFORMED_BASE64, MALFORMED_BODYSTRUCTURE))
             db.execute(
                 "INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)",
                 ("schema_version", "1"),

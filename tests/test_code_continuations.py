@@ -669,3 +669,45 @@ def verify_native_continuation(native, tools, monkeypatch):
             await agent.code_runtime.close()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("name,contents", [
+    ("task.py", "def value():\n    return 42\n\nprint(value())\n"),
+    ("jobs.yaml", "jobs:\n  build:\n    steps:\n      - run: echo ok\n"),
+    ("plan.md", "# 计划\n\n  - keep spaces\n  \n\tcode\u2028part two\n"),
+])
+def test_run_code_writes_the_literal_bytes_it_was_given(agent, tmp_path, name, contents):
+    code = f'''from pathlib import Path
+text = """{contents}"""
+Path({name!r}).write_bytes(text.encode("utf-8"))
+return "written"'''
+
+    async def scenario():
+        assert await program(agent, code) == "written"
+        assert (tmp_path / name).read_bytes() == contents.encode("utf-8")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("yielded", [False, True])
+def test_ptc_keeps_literal_indentation_and_line_continuations_in_both_execution_modes(agent, yielded):
+    code = (
+        '    value = """first\n'
+        '      second\n'
+        '    \n'
+        '       third"""\n'
+        '    await asyncio.sleep(0)\n'
+        '    return [value, "left\\\n'
+        '    right"]'
+    )
+
+    async def scenario():
+        expected = ["first\n      second\n    \n       third", "left    right"]
+        if yielded:
+            result = await program(agent, code, yield_time_ms=5000)
+            assert result["status"] == "completed", result
+            assert json.loads(result["output"]) == expected
+        else:
+            assert await program(agent, code) == expected
+
+    asyncio.run(scenario())

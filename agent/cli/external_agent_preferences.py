@@ -91,6 +91,12 @@ def execute_agents_command(args: list[str]) -> tuple[str, str]:
             note = (f"{kind.label} sends the task text and the project's code to {kind.provider}, and the work uses your own "
                     f"{kind.label} allowance." if action == "on" else
                     "Nothing new is handed to it. Work it is already doing goes on.")
+            if agent == "codex" and action == "on":
+                note += (" Codex can edit a separate project copy by default. Ask Lyra for a read-only review to prevent "
+                         "edits. Both modes ignore user and project .rules files, including allow and forbidden rules. "
+                         "These tasks run without automatic elevation, local MCP servers, plugins or hooks. "
+                         "Your other Codex sessions are unchanged. If the conversation has an older tool list, "
+                         "use /guidance refresh --now when idle.")
         elif action == "model" and len(rest) == 1:
             save_agent_preference(agent, model=checked_model(rest[0]))
             note = "Used for new work. Work sent back goes on with the model it began with."

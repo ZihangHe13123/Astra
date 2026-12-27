@@ -479,4 +479,43 @@ for (const chunk of ["\\", "]"]) {
 const unclosedFence = parseCompleteMarkdown("```ts\nconst 中文 = 1;");
 assert.deepEqual(unclosedFence, [{ kind: "code", text: "const 中文 = 1;" }]);
 
+for (const literal of [
+  "*.py 和 *.ts", "agent/__init__.py", "src/**/tests/*.ts", "__main__.py",
+  "src/** 和 docs/**", "*.py、*.ts", "*.py,*.tsx", "*.py与*.ts", "**/x/**/*.ts", "src/**/a.py 或 src/**/b.py",
+  "$1 000 - $2 000", "$5，$10 和 $15", "$5/天、$10/月", "$10 + $5", "$2.50 / $3",
+  "$5 涨到 $10", "$5 and $10", "$12.50-$20", "USD $20 per month, $25 per year",
+]) {
+  for (const final of [false, true]) {
+    assert.deepEqual(parseInlineMarkdown(literal, final), [{ kind: "text", text: literal }], literal);
+  }
+  assert.deepEqual(streamed([...literal]).map(blockText), [literal]);
+}
+const mixed = parseInlineMarkdown("*.py 和 *强调*、agent/__init__.py 和 __粗体__、$5 涨到 $10，公式 $2 x$、$100$、$2^2$4。", true);
+assert.deepEqual(mixed.filter(s => s.kind !== "text").map(s => s.kind), ["emphasis", "strong", "math", "math", "math"]);
+assert.ok(mixed.some(s => s.kind === "text" && s.text.includes("$5 涨到 $10")));
+for (const pattern of ["src/**/test/*.ts", "**/*.ts", "**/a.py", "src/**/x 或 src/**/y", "src/**"]) {
+  const input = pattern + " 和 **重点**";
+  assert.deepEqual(parseInlineMarkdown(input, true).map(s => [s.kind, s.text]),
+    [["text", pattern + " 和 "], ["strong", "重点"]]);
+  assert.deepEqual(streamed([...input]).map(blockText), [pattern + " 和 重点"]);
+}
+assert.deepEqual(parseInlineMarkdown("**/usr/local/bin**", true).map(s => [s.kind, s.text]), [["strong", "/usr/local/bin"]]);
+assert.deepEqual(parseInlineMarkdown("*.py*", true).map(s => [s.kind, s.text]), [["emphasis", ".py"]]);
+
+assert.deepEqual(parseInlineMarkdown("*.py、*别漏掉*，**/usr/local/bin**", true).map(s => [s.kind, s.text]),
+  [["text", "*.py、"], ["emphasis", "别漏掉"], ["text", "，"], ["strong", "/usr/local/bin"]]);
+assert.deepEqual(parseInlineMarkdown("$5，$10，公式 $2 x$4、$2/3$4、$2+3$。", true)
+  .filter(s => s.kind === "math").map(s => s.text), ["2 x", "2/3", "2+3"]);
+
+const longFence = "````md\n```ts\n**literal**\n```\n```` suffix\n`````\n*after*";
+const fencedBlocks = parseCompleteMarkdown(longFence);
+assert.deepEqual(fencedBlocks.map(blockText), ["```ts", "**literal**", "```", "```` suffix", "after"]);
+assert.deepEqual(fencedBlocks.map(b => b.kind), ["code", "code", "code", "code", "paragraph"]);
+assert.deepEqual(streamed([...longFence]), fencedBlocks);
+const nestedPreview = new TerminalMarkdownStream();
+nestedPreview.push("````\n```");
+assert.equal(previewText(nestedPreview), "");
+nestedPreview.push("ts");
+assert.equal(previewText(nestedPreview), "```ts");
+
 console.log("terminal markdown parser tests passed");

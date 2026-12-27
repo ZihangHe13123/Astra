@@ -29,6 +29,8 @@ from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, OutsideContentResult, PartialResult, StateChanged
 from ..tracing import trace_span
+from ..utf8_text import utf8_text, utf8_values
+from ..workspace_artifacts import ignore_runtime_files
 from .consequence import draft_approval_choices, exact_text, needs_exact_arguments, shell_may_send_credentials
 from .disclosure import CODE_CONTROLS, CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
@@ -559,7 +561,8 @@ class ToolRegistry:
         self.max_inline_chars = max_inline_chars or positive_int_env("TOOL_MAX_INLINE_CHARS", 12_000)
         self.max_fresh_chars = positive_int_env("TOOL_MAX_FRESH_RESULT_CHARS", 100_000)
         configured_dir = os.getenv("TOOL_RESULT_DIR", "").strip()
-        self.artifact_dir = Path(artifact_dir or configured_dir or ".astra/tool-results").expanduser().resolve()
+        self._configured_dir = Path(artifact_dir or configured_dir or ".astra/tool-results").expanduser().absolute()
+        self.artifact_dir = self._configured_dir.resolve()
         # Every default schema is sent on every request, so the manifest is
         # tunable without code changes: AGENT_TOOL_EXPOSE adds opt-in tools and
         # AGENT_TOOL_HIDE removes default ones (hide wins when both name a tool).
@@ -696,6 +699,7 @@ class ToolRegistry:
         self.rule_advisor = parent.rule_advisor
         self.grant_result_handler = parent.grant_result_handler
         self.artifact_dir = parent.artifact_dir
+        self._configured_dir = parent._configured_dir
         self.max_inline_chars = parent.max_inline_chars
         self.max_fresh_chars = parent.max_fresh_chars
 
@@ -898,6 +902,16 @@ class ToolRegistry:
         """How a standing rule made from this request reads in the person's list."""
         title = str(payload.get("approval_title") or payload.get("operation") or tool.name)
         target = str(payload.get("session_scope_label") or payload.get("target") or "")
+        if payload.get("kind") == "host_execution":
+            from agent.channels.approval_display import visible_approval_text
+            from agent.channels.approvals import hide_credentials
+
+            # Python's target is already its directory. Shell targets are
+            # commands or prefixes, so identify their project separately.
+            target = visible_approval_text(hide_credentials(target))
+            if directory := payload.get("approval_workdir"):
+                where = visible_approval_text(hide_credentials(str(directory)))
+                title = f"{title} · {_bounded_head_tail(where, 180)}"
         return f"{title}：{target}"[:300] if target else title[:300]
 
     @staticmethod
@@ -1467,6 +1481,33 @@ class ToolRegistry:
     def get(self, name: str) -> ToolDef | None:
         return self._tools.get(name)
 
+    @classmethod
+    def accepts_empty_arguments(cls, schema: object) -> bool:
+        """A blank wire field needs an object schema that actually permits no input."""
+        return (
+            isinstance(schema, dict)
+            and schema.get("type", "object") == "object"
+            and not schema.get("minProperties")
+            and not cls._schema_errors(schema, {}, strict=True)
+        )
+
+    def normalize_empty_call(self, call: dict) -> dict:
+        """Some providers send a blank string for a complete no-argument invocation."""
+        raw = call.get("arguments")
+        name = call.get("name")
+        if not isinstance(raw, str) or raw.strip() or not isinstance(name, str):
+            return call
+        tool = self.get(name)
+        if tool is None or not self.accepts_empty_arguments(tool.parameters):
+            return call
+        # A missing required argument must still invalidate the entire batch
+        # before an earlier sibling can run, even with a loose tool schema.
+        try:
+            inspect.signature(tool.fn).bind()
+        except (TypeError, ValueError):
+            return call
+        return {**call, "arguments": "{}"}
+
     @property
     def tool_names(self) -> list[str]:
         return list(self._tools.keys())
@@ -1590,6 +1631,10 @@ class ToolRegistry:
         policy.ready = True  # A cached executable result has no fresh execution witness.
         file_read = review_sources.is_file_read(tool.name, args)
         with approval_policy.active(policy):
+            preflight = getattr(self.filesystem_policy, "network_preflight", None)
+            if file_read and preflight is not None and preflight(tool, args):
+                policy.tool_rules()
+                return ToolFailure("approval_required", "This network read needs a fresh approval.", False)
             policy.check(args, cached_file_origin=(cached.get("_file_origin") or "") if file_read else None)
         if (self.approval_tier == "auto" and not cached.get("error") and
                 (file_read or tool.name in approval_policy.EXECUTION or
@@ -1760,6 +1805,7 @@ class ToolRegistry:
                 # Workers bound the serialized JSON from the front. Keep the
                 # receipt ahead of a large output without changing that output.
                 result = {"approval_sources": list(dict.fromkeys(approval_sources)), **result}
+            result = utf8_values(result)
             self.hooks.dispatch_tool_result(
                 name,
                 self.persistence_safe_args(tool, args),
@@ -1809,6 +1855,10 @@ class ToolRegistry:
                     "error_type": "hook_rejected",
                     "recoverable": False,
                 })
+            access = self.filesystem_policy
+            preflight = getattr(access, "network_preflight", None)
+            network_paths = preflight(tool, args) if preflight is not None else {}
+            call_policy.pending_network_paths = frozenset(network_paths)
             call_policy.check(args)
             # Approval and dispatch need the same signature, including runtime-only parameters.
             params = inspect.signature(tool.fn).parameters
@@ -1936,6 +1986,29 @@ class ToolRegistry:
                         "error_type": "policy_denied",
                         "recoverable": False,
                     })
+                # Chunk and abort operate on local staging files only. On
+                # commit the target itself will be approved and rechecked.
+                if network_paths and name not in {"write_file_chunk", "abort_file_write"}:
+                    # A UNC stat or resolve may already contact the server. Ask
+                    # before file previews and automatic version probes, then
+                    # repeat the full path policy and all protected-write checks.
+                    original = copy.deepcopy(args)
+                    for request in network_paths.values():
+                        decision = await self._request_approval(
+                            request_id=uuid.uuid4().hex, call_id=call_id, task_id=task_id, tool=tool, args=args,
+                            reason=request["reason"], request=request, bypass_yolo=False, choices=["once", "deny"],
+                            approval_sources=approval_sources,
+                        )
+                        if decision != "once":
+                            return await approval_failure(decision, request["reason"], "")
+                    if original != args or access is None or self.filesystem_policy is not access:
+                        raise ToolPreparationError(ToolFailure("approval_expired", "Network target changed.", False))
+                    guarded_args = original
+                    approval_asked = True
+                    call_policy.pending_network_paths = frozenset()
+                    call_policy.check(args)
+                    for request in network_paths.values():
+                        lifetime.callback(access.grant_for_call(request))
                 authoritative, exact_permission_request = await self._exact_approval(tool, permission_args)
                 directory = permission_args.native_directory
                 if directory and exact_permission_request is not None:
@@ -2553,6 +2626,7 @@ class ToolRegistry:
         one failing test run can put a hundred thousand characters into the
         context. The end is weighted, since that is where a summary sits.
         """
+        error = utf8_text(error)
         limit = tool.max_inline_chars or self.max_inline_chars
         if len(error) <= limit or tool.result_persistence == "request_local":
             return {}
@@ -2595,6 +2669,7 @@ class ToolRegistry:
         *,
         result_persistence: str = "durable",
     ) -> dict:
+        output = utf8_text(output)
         if result_persistence == "request_local":
             return {
                 "output": _REQUEST_LOCAL_RESULT_PLACEHOLDER,
@@ -2665,6 +2740,7 @@ class ToolRegistry:
         """Persist one tool result without overwriting an existing filesystem entry."""
 
         self.artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ignore_runtime_files(self.artifact_dir, configured=self._configured_dir)
         try:
             os.chmod(self.artifact_dir, 0o700)
         except OSError:

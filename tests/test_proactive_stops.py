@@ -331,15 +331,16 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, local_tools
     from agent.runtime.auto_authorization import AutoDenials
     from agent.runtime.context import AgentContext
     from test_backend_peer_branches import backend_functions
+    from test_followup_storage import window_modes
 
     now = time.time()
     start(home, now)
     registry, asked = registry_for(home)
     recorder = PersonalMessages(home.jobs.home)
     ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(),
-              channel_host=True, personal_thread=True, personal_messages=recorder,
+              channel_host=True, personal_thread=True, personal_messages=recorder, **window_modes(),
               channel_manager_holder={"manager": SimpleNamespace(weixin=lambda: SimpleNamespace(owner=lambda: "owner"))})
-    backend_functions(ns, ["remember_human_message", "remember_weixin_message"])
+    backend_functions(ns, ["_window_turn_place", "remember_human_message", "remember_weixin_message"])
     results = []
 
     class Agent:
@@ -381,8 +382,15 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, local_tools
     ("personal", "1", "1", True), ("personal", "0", "1", False),
     ("personal", "1", "0", False), ("project", "1", "1", False),
 ])
-def test_backend_jobs_in_same_turn_as_recording(home, tmp_path, provider, monkeypatch, session, host, personal, allowed):
+@pytest.mark.parametrize("worker_budget", [False, True], ids=["interactive", "worker"])
+def test_backend_jobs_in_same_turn_as_recording(
+    home, tmp_path, provider, monkeypatch, session, host, personal, allowed, worker_budget,
+):
     import os
+    from pathlib import Path
+
+    import yaml
+
     from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
     from test_persistent_jobs_worker import Handler
 
@@ -403,20 +411,32 @@ def test_backend_jobs_in_same_turn_as_recording(home, tmp_path, provider, monkey
     monkeypatch.setattr(Handler, "do_POST", chat)
     env = {k: os.environ[k] for k in ("AGENT_SETTINGS_PATH", "AGENT_MODELS_FILE", "ASTRA_ENV_FILE",
                                      "AGENT_USER_MODELS_FILE", "ASTRA_HOME")}
+    if not worker_budget:
+        # The interactive backend offers a larger tool list than the isolated job worker.
+        # Keep the selected model and the grants that are bound to it.
+        models = Path(env["AGENT_MODELS_FILE"])
+        catalog = yaml.safe_load(models.read_text(encoding="utf-8"))
+        catalog["models"]["fixture"]["context_limit"] = 131_072
+        models.write_text(yaml.safe_dump(catalog), encoding="utf-8")
     env.update(ASTRA_CHANNEL_HOST=host, ASTRA_PERSONAL_THREAD=personal, ASTRA_CHANNEL_CONFIG=str(tmp_path / "no.json"))
     provider.reply = "收到"
-    proc, _, _, wait = _start_question_protocol_backend(tmp_path, provider.server_port, session, env_overrides=env)
+    proc, _, seen, wait = _start_question_protocol_backend(tmp_path, provider.server_port, session, env_overrides=env)
     try:
         proc.stdin.write(json.dumps({"type": "message", "text": "请暂停这次后台任务"}) + "\n")
         proc.stdin.flush()
         wait(lambda event: event.get("type") == "done")
     finally:
         _stop_protocol_backend(proc)
-    assert len(provider.requests) >= 2
-    assert (identity in json.dumps(provider.requests[1]["body"]["messages"])) == allowed
+    if worker_budget:
+        assert len(provider.requests) == 1
+        assert any(e["type"] == "error" and "prompt token budget" in e["message"] for e in seen)
+    else:
+        assert len(provider.requests) >= 2
+        assert (identity in json.dumps(provider.requests[1]["body"]["messages"])) == allowed
     assert bool(home.messages(1)) == allowed
     with home.jobs.connect() as db:
-        assert db.execute("SELECT state FROM assistance").fetchone()[0] == ("silent" if allowed else "waiting")
+        expected = "silent" if allowed and not worker_budget else "waiting"
+        assert db.execute("SELECT state FROM assistance").fetchone()[0] == expected
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

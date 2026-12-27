@@ -14,8 +14,10 @@ from pathlib import Path
 
 from agent.runtime.activity_store import _redact_text
 from agent.runtime.jobs.store import personal_result
-from agent.runtime.peer_link import MAX_TEXT, ONLINE_SECONDS, STOPPED, Conversation
+from agent.runtime.peer_deliveries import version
+from agent.runtime.peer_link import MAX_TEXT, ONLINE_SECONDS, STOPPED, Conversation, agent_access
 from agent.runtime.time_utils import user_zone
+from agent.runtime.work_items import MAX_CLOSED, WorkItems
 from agent.ui.activity import _clip, _columns, _connect
 
 _PAGE = 50
@@ -116,6 +118,11 @@ def _session_status(task: sqlite3.Row, now: float) -> str:
     return task["status"] if (task["heartbeat_at"] or 0) >= now - ONLINE_SECONDS else "closed"
 
 
+def _access_column(db: sqlite3.Connection) -> str:
+    # This reader also opens mailboxes that have not been upgraded by a running session.
+    return "p.agent_read_only" if "agent_read_only" in _columns(db, "peers") else "NULL AS agent_read_only"
+
+
 def _tasks(db: sqlite3.Connection, branch: str, window: dict, now: float):
     thread = _thread(db)
     owner = thread.version(branch)
@@ -131,7 +138,7 @@ def _tasks(db: sqlite3.Connection, branch: str, window: dict, now: float):
             GROUP BY m.task_id
         ), tasks AS (
             SELECT t.task_id, t.item_id, t.title, t.state, t.accepted_at, t.assignee_name, t.updated_at, t.requester,
-                   p.agent, p.status, p.heartbeat_at,
+                   p.agent, {_access_column(db)}, p.status, p.heartbeat_at,
                    m.message_id, m.created_at AS returned_at, substr(m.body,1,1024) AS report, last.note,
                    (t.state IN ('submitted','working','input-required')
                     OR (t.state='completed' AND t.accepted_at IS NULL)) AS active
@@ -154,7 +161,7 @@ def _tasks(db: sqlite3.Connection, branch: str, window: dict, now: float):
         report = state in {"accepted", "to-check", "returned"}
         yield {"kind": "task", "id": task["task_id"], "item_id": task["item_id"], "time": task["at_time"],
                "title": _text(task["title"], 100), "state": state,
-               "agent": task["agent"] or "", "with": _text(task["assignee_name"], 64),
+               "agent": task["agent"] or "", **agent_access(task), "with": _text(task["assignee_name"], 64),
                "session_status": _session_status(task, now),
                "delivery_id": task["message_id"] if report else None,
                "summary": _clip(_text(task["report"] or ""), 200) if report else "",
@@ -214,7 +221,20 @@ def today(home: Path, *, period: str = "today", before: list | None = None, bran
             "next": [*key(history[_PAGE - 1]), day.isoformat()] if len(history) > _PAGE and not errors else None}
 
 
-def task_detail(home: Path, task_id: str, *, delivery_id: str | None = None, branch: str = "main") -> dict:
+def closed_items(home: Path, *, limit: int | None) -> dict:
+    """The personal thread's ended items, newest first, further back than its live list goes."""
+    from agent.cli.sessions import session_path
+
+    if type(limit) is not int or not 0 < limit <= MAX_CLOSED:
+        raise ValueError("Invalid number of items")
+    path = _mailbox(home)
+    if not path.is_file():
+        return {"closed": [], "earlier": 0}
+    return WorkItems(path, thread=session_path("personal"), read_only=True).closed(limit=limit)
+
+
+def task_detail(home: Path, task_id: str, *, delivery_id: str | None = None, branch: str = "main",
+                progress: bool = False) -> dict:
     path = _mailbox(home)
     missing = "这项任务或交付已不可用"
     if not path.is_file() or not isinstance(task_id, str) or not task_id or (
@@ -223,7 +243,7 @@ def task_detail(home: Path, task_id: str, *, delivery_id: str | None = None, bra
     with closing(_reader(path)) as db:
         thread = _thread(db)
         owner = thread.version(branch)
-        task = db.execute(f"""SELECT t.*, p.agent, p.conversation, p.workspace, p.model, p.heartbeat_at, p.status
+        task = db.execute(f"""SELECT t.*, p.agent, {_access_column(db)}, p.conversation, p.workspace, p.model, p.heartbeat_at, p.status
                               FROM peer_tasks t LEFT JOIN peers p ON p.peer_id=t.assignee
                               WHERE t.task_id=:task AND {Conversation.ASKED}""", {"task": task_id, **thread.values}).fetchone()
         if task is None:
@@ -252,15 +272,82 @@ def task_detail(home: Path, task_id: str, *, delivery_id: str | None = None, bra
         stamp = datetime.fromtimestamp(result["created_at"], zone).strftime("%Y-%m-%d %H:%M") if result and report else ""
         session, session_branch = _conversation(db, task)
         shown = state if not delivery_id or current else "returned"
-        return {"id": task_id, "title": _text(task["title"], 100),
+        attempts: list[tuple[str, dict]] = []
+        detail = {"id": task_id, "title": _text(task["title"], 100),
                 "item": _text(item["title"], 120) if item else "",
                 "goal": _text(item["goal"], 1000) if item else "",
                 "state": shown, **_elsewhere(task, owner, shown),
-                "agent": task["agent"] or "", "with": _text(task["assignee_name"], 64),
+                "agent": task["agent"] or "", **agent_access(task), "with": _text(task["assignee_name"], 64),
                 "session": session, "session_branch": session_branch,
                 "model": _text(task["model"] or "", 100),
                 "delivery_id": result["message_id"] if result and (current or delivery_id) else None,
                 "session_status": _session_status(task, datetime.now(zone).timestamp()),
                 "report": _text(report, MAX_TEXT), "report_stamp": stamp,
                 "review": _text(task["review"], MAX_TEXT) if current else "",
-                "workspace": _redact_text(task["workspace"] or "")}
+                "workspace": _redact_text(task["workspace"] or ""),
+                **_delivery_history(db, task, owner, result["message_id"] if result and (current or delivery_id) else None,
+                                    attempts)}
+    if progress and attempts:  # peer_list uses this same function. Never put the display stream in a model turn.
+        from agent.ui.execution import add_progress
+
+        add_progress(home, task["assignee"], attempts)
+    return detail
+
+
+def _delivery_history(db: sqlite3.Connection, task: sqlite3.Row, owner: str, selected: str | None,
+                      records: list[tuple[str, dict]]) -> dict:
+    """One read snapshot. Only reports from the assignee to this requester are versions."""
+    task_id = task["task_id"]
+    zone = user_zone()
+
+    def stamp(value: float) -> str:
+        return datetime.fromtimestamp(value, zone).strftime("%Y-%m-%d %H:%M")
+
+    rows = db.execute("SELECT seq, message_id, created_at FROM peer_messages "
+                      "WHERE task_id=? AND sender=? AND recipient=? AND state='completed' ORDER BY seq",
+                      (task_id, task["assignee"], task["requester"])).fetchall()
+    current = next((r for r in rows if r["message_id"] == selected), None)
+    numbers = {r["message_id"]: i for i, r in enumerate(rows, 1)}
+    history: dict = {"deliveries": [{"id": r["message_id"], "number": numbers[r["message_id"]],
+                                     "stamp": stamp(r["created_at"])} for r in rows],
+                     "latest_delivery_id": rows[-1]["message_id"] if rows else None,
+                     "number": numbers.get(selected or ""), "created": stamp(task["created_at"])}
+    # Databases from the read-only release have neither the columns nor the ledger. Display only evidence.
+    if "versioned" not in task.keys() or not task["versioned"]:
+        return history
+    if task["requester"] == owner and _state(task, "") in _OPEN and (not selected or selected == task["current_delivery"]):
+        history["version"] = version(task)
+    snapshot = db.execute("SELECT * FROM peer_deliveries WHERE task_id=? AND delivery_id=?", (task_id, selected)).fetchone()
+    decisions = {r["delivery_id"]: r for r in db.execute("SELECT * FROM peer_decisions WHERE task_id=?", (task_id,))}
+    for entry in history["deliveries"]:
+        if decision := decisions.get(entry["id"]):
+            entry["action"] = decision["action"]
+    if selected and (decision := decisions.get(selected)):
+        history["decision"] = {"action": decision["action"], "reason": _text(decision["reason"], MAX_TEXT),
+                               "stamp": stamp(decision["decided_at"])}
+    if snapshot:
+        history.update(item=_text(snapshot["item"], 120), goal=_text(snapshot["goal"], 1000),
+                       model=_text(snapshot["model"], 100), workspace=_redact_text(snapshot["workspace"]),
+                       agent=snapshot["agent"], **{"with": _text(snapshot["worker"], 64)})
+    history["work_branch"] = _text(snapshot["branch"] if snapshot else task["work_branch"], 200)
+    instructions = db.execute(
+        "SELECT seq,body,created_at,state FROM peer_messages WHERE task_id=? AND sender=? AND recipient=? "
+        "AND state IS NOT 'canceled' AND (? IS NULL OR seq<?) ORDER BY seq",
+        (task_id, task["requester"], task["assignee"], current and current["seq"], current and current["seq"])).fetchall()
+    history["instructions"] = [
+        {"text": _text((task["original_request"] or r["body"]) if i == 0 else r["body"], MAX_TEXT),
+         "stamp": stamp(r["created_at"])} for i, r in enumerate(instructions)]
+    # Failed and interrupted runs may have no delivery_id. They still belong to
+    # the interval of messages leading up to that report, never to later work.
+    first_seq = snapshot["first_seq"] if snapshot else (rows[-1]["seq"] + 1 if rows else 0)
+    last_seq = snapshot["last_seq"] if snapshot else None
+    attempts = db.execute("SELECT * FROM peer_attempts WHERE task_id=? AND "
+                          "(delivery_id=? OR (delivery_id IS NULL AND first_seq>=? AND (? IS NULL OR first_seq<=?))) "
+                          "ORDER BY rowid", (task_id, selected, first_seq, last_seq, last_seq))
+    for r in attempts:
+        run = {"status": r["status"], "stamp": stamp(r["started_at"]), "seconds": r["seconds"], "cost": r["cost"],
+               "currency": r["currency"], "denials": [_text(s, 160) for s in json.loads(r["denials"])],
+               "recovery": r["recovery"], "model": _text(r["model"], 100), "agent": r["agent"]}
+        records.append((r["attempt_id"], run))
+    history["attempts"] = [run for _, run in records]
+    return history

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from agent.ui.session_ownership import SessionLease
-from .history_receipts import AppendCapture
+from .history_receipts import PENDING_APPEND as _PENDING, AppendCapture
+from .utf8_text import utf8_values
 from .json_preferences import _replace as replace_with_retry
 from .process_env import pid_alive
 from .session_journal import JournalState, SessionWriteConflict, session_journal
@@ -46,7 +47,6 @@ _MESSAGE_PREFIXES = (b'{"type": "message"', b'{"type":"message"')
 _REPLACE_PREFIXES = (b'{"type": "replace"', b'{"type":"replace"')
 _STATE_PREFIXES = (b'{"type": "state"', b'{"type":"state"')
 
-_PENDING = "_pending_journal_append"
 _LEASED_APPEND = "_leased_journal_append"
 
 
@@ -60,7 +60,7 @@ def _publish_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".session-{os.getpid()}-{_staging_key(path)}-", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
         replace_with_retry(temporary, path)
     finally:
@@ -69,6 +69,10 @@ def _publish_json(path: Path, data: dict) -> None:
 
 class _HeaderChanged(OSError):
     """A concurrent publication invalidated the read before journal replay."""
+
+
+class _PendingJournalChanged(OSError):
+    """A well-formed commit boundary outlived its original file or full length."""
 
 
 class SessionStore:
@@ -95,6 +99,9 @@ class SessionStore:
         self.session_scope = branch_scope(self.logical_path, self.branch_id)
         self.jsonl_path = self.legacy_path.with_suffix(".jsonl")
         self._journal = session_journal(self.legacy_path)
+        self._observed_state: JournalState | None = None
+        self._preview_start: tuple[tuple[int, int, int] | None, ...] | None = None
+        self._snapshot_only_inode: int | None = None
         self.write_conflicted = False
         self.snapshot_path = self.legacy_path.with_name(f"{self.legacy_path.stem}.snapshot.json")
         self.header_path = self.header_path_for(self.legacy_path)
@@ -137,12 +144,41 @@ class SessionStore:
         ] | None = None
         self._cached_message_count: int | None = None
         self._pending_view: list[int] | None = None
+        self._preview_warning = ""
         self._tool_archive_offsets: dict[str, int] = {}
         self._recovered_jsonl_signature: tuple[int, int, int] | None = None
         self._last_start_bytes: int | None = None
         if self.branch_id != "main":
             for related in self.related_paths(include_branches=False):
                 self._branches._safe(related)
+
+    def matches_saved_head(self, path: Path) -> bool:
+        """May an idle writer be reused for another request to this name?
+
+        Changes on the same journal still go through the usual conflict check
+        before dispatch. A deleted, replaced or deselected journal must never
+        supply the previous conversation to a new request.
+        """
+        if path != self.logical_path or self._branches.resolve() != (self.branch_id, self.legacy_path):
+            return False
+        with self._journal.lock:
+            saved = self._observed_state
+            if saved is None or saved != self._journal.seen or saved[0] is None:
+                return False
+            current = self._journal.state()[0]
+            return current is not None and current[0] == saved[0][0] and current[1] >= saved[0][1]
+
+    def after_rename(self, path: str | Path) -> "SessionStore":
+        """Follow a completed, leased file move without starting a new writer run."""
+        moved = SessionStore(path)
+        moved._run_id = self._run_id
+        moved._closed = self._closed
+        moved._pending_view = self._pending_view
+        moved._preview_warning = self._preview_warning
+        moved._observed_state = self._observed_state
+        moved._snapshot_only_inode = self._snapshot_only_inode
+        moved.write_conflicted = self.write_conflicted
+        return moved
 
     @staticmethod
     def header_path_for(head_path: Path) -> Path:
@@ -217,7 +253,7 @@ class SessionStore:
     def append_diagnostic(self, event: dict[str, Any]) -> Path:
         """Persist non-canonical provider/tool diagnostics for audit."""
         self.diagnostic_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.diagnostic_path, "a", encoding="utf-8") as handle:
+        with open(self.diagnostic_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(event, ensure_ascii=False) + "\n")
         return self.diagnostic_path
 
@@ -226,7 +262,7 @@ class SessionStore:
         payload = dict(event)
         payload["recorded_at"] = time.time()
         self.context_index_feedback_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.context_index_feedback_path, "a", encoding="utf-8") as handle:
+        with open(self.context_index_feedback_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return self.context_index_feedback_path
 
@@ -235,7 +271,7 @@ class SessionStore:
         payload = dict(event)
         payload.setdefault("recorded_at", time.time())
         self.subagent_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.subagent_path, "a", encoding="utf-8") as handle:
+        with open(self.subagent_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return self.subagent_path
 
@@ -244,7 +280,7 @@ class SessionStore:
         payload = dict(event)
         payload.setdefault("recorded_at", time.time())
         self.approval_audit_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.approval_audit_path, "a", encoding="utf-8") as handle:
+        with open(self.approval_audit_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return self.approval_audit_path
 
@@ -257,7 +293,7 @@ class SessionStore:
         payload = dict(event)
         payload.setdefault("recorded_at", time.time())
         self.raw_tool_calls_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.raw_tool_calls_path, "a", encoding="utf-8") as handle:
+        with open(self.raw_tool_calls_path, "a", encoding="utf-8", errors="backslashreplace") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return self.raw_tool_calls_path
 
@@ -329,17 +365,18 @@ class SessionStore:
         except OSError:
             return None, False
 
-    def load(self, *, readonly: bool = False) -> dict[str, Any]:
+    def load(self, *, readonly: bool = False, allow_partial: bool = True) -> dict[str, Any]:
+        """Only display readers may use a damaged journal's surviving committed prefix."""
         with self._journal.lock:
             # A reply can be durable at done while another process publishes
             # its final bookkeeping. Only a read-only view can be discarded.
             if readonly:
                 for _ in range(2):
                     try:
-                        return self._load(readonly=True)
+                        return self._load(readonly=True, allow_partial=allow_partial)
                     except _HeaderChanged:
                         continue
-            data = self._load(readonly=readonly)
+            data = self._load(readonly=readonly, allow_partial=allow_partial)
             if not readonly:
                 try:
                     self.discard_abandoned_saves((self.snapshot_path, self.header_path, self.hindsight_sync_path))
@@ -350,10 +387,43 @@ class SessionStore:
     def observe_staged_load(self) -> None:
         """Use the validated candidate's preloaded state for writing."""
         with self._journal.lock:
+            if self._preview_warning:
+                raise OSError(self._preview_warning)
+            if self._preview_start is None:
+                return
+            observed = self._observe_loaded_head(self._preview_start)
             if self._cached_signature is not None and self._journal.seen != self._journal.state():
                 # Use the signature that was read. A newer local save may already
                 # have refreshed the journal while the candidate was validated.
-                self._journal.seen = self._journal_state(self._cached_signature)
+                self._journal.seen = observed
+
+    def _observe_loaded_head(self, storage: tuple[tuple[int, int, int] | None, ...]) -> JournalState:
+        state = self._journal_state(storage)
+        self._observed_state = state
+        # Old snapshot-only sessions have neither a journal nor a legacy
+        # dialogue. Only in that case is the snapshot itself the authority.
+        snapshot = storage[2]
+        self._snapshot_only_inode = snapshot[0] if state == (None, None) and snapshot else None
+        return state
+
+    def _lost_writer_head(self, current: JournalState) -> bool:
+        # A writer that already holds history cannot recreate it after a
+        # concurrent delete or rename. A shared journal may already have
+        # observed the move through a different writer. Before the first
+        # journal append, older conversations live in the legacy file.
+        saved = self._observed_state
+        if saved is None:
+            return False
+        # An interrupted first read may have no complete process-local
+        # observation. It still cannot overwrite a concurrent append.
+        if self._journal.seen is None and current != saved:
+            return True
+        if saved == (None, None) and self._snapshot_only_inode is not None:
+            snapshot = self._file_signature(self.snapshot_path)
+            return snapshot is None or snapshot[0] != self._snapshot_only_inode
+        index = 0 if saved[0] is not None else 1
+        previous, now = saved[index], current[index]
+        return previous is not None and (now is None or now[0] != previous[0])
 
     @staticmethod
     def _journal_state(storage: tuple[tuple[int, int, int] | None, ...]) -> JournalState:
@@ -369,15 +439,73 @@ class SessionStore:
         return header if isinstance(header, dict) else {}
 
     @staticmethod
-    def _pending_offset(header: dict, info: os.stat_result) -> int | None:
+    def _pending_marker(header: dict) -> list[int] | None:
         if _PENDING not in header:
             return None
         marker = header[_PENDING]
         if (not isinstance(marker, list) or len(marker) != 5
                 or not all(type(item) is int for item in marker)
-                or marker[3] <= 0 or marker[:2] != [info.st_dev, info.st_ino] or not 0 <= marker[2] <= info.st_size):
+                or min(marker) < 0 or marker[3] == 0):
             raise OSError("Session journal changed during an incomplete save")
+        return marker
+
+    @classmethod
+    def _pending_offset(cls, header: dict, info: os.stat_result) -> int | None:
+        marker = cls._pending_marker(header)
+        if marker is None:
+            return None
+        if marker[:2] != [info.st_dev, info.st_ino] or marker[2] > info.st_size:
+            raise _PendingJournalChanged("Session journal changed during an incomplete save")
         return marker[2]
+
+    def missing_journal_warning(self, header: dict | None = None) -> str:
+        """A snapshot-only legacy conversation is healthy unless a save was pending."""
+        if self._pending_marker(self._header() if header is None else header) is None:
+            return ""
+        try:
+            self.jsonl_path.lstat()
+        except FileNotFoundError:
+            if self.exists:
+                return "上次保存未完成，日志文件缺失。现有历史仅供只读预览，无法继续写入。"
+        raise _HeaderChanged("Session changed during preview")
+
+    def preview_size(self, info: os.stat_result, *, header: dict | None = None) -> tuple[int, str]:
+        """Use the smaller of the original commit boundary and the remaining file size."""
+        header = self._header() if header is None else header
+        try:
+            offset = self._pending_offset(header, info)
+        except _PendingJournalChanged:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self.jsonl_path.is_symlink():
+                raise
+            end = self._complete_prefix(info, min(header[_PENDING][2], info.st_size))
+            logger.warning("Session journal changed during an incomplete save. Showing a read-only prefix.")
+            return end, "上次保存未完成，日志已复制或截短。当前只显示可确认的历史，无法继续写入。"
+        return (info.st_size if offset is None else offset), ""
+
+    def _complete_prefix(self, info: os.stat_result, end: int) -> int:
+        # A truncated UTF-8 sequence must not reach a streaming history decoder.
+        # A missing final newline alone, however, does not lose a valid record.
+        with self.jsonl_path.open("rb") as source:
+            current = os.fstat(source.fileno())
+            if not os.path.samestat(current, info) or current.st_size < end:
+                raise _HeaderChanged("Session changed during preview")
+            cursor = end
+            start = 0
+            while cursor:
+                length = min(cursor, 64 * 1024)
+                cursor -= length
+                source.seek(cursor)
+                newline = source.read(length).rfind(b"\n")
+                if newline >= 0:
+                    start = cursor + newline + 1
+                    break
+            if start < end:
+                source.seek(start)
+                try:
+                    json.loads(source.read(end - start))
+                except (ValueError, RecursionError):
+                    return start
+            return end
 
     def committed_size(self, info: os.stat_result) -> int:
         """Pin a reader to the last published batch, including during a writer crash."""
@@ -421,7 +549,7 @@ class SessionStore:
         self._journal.seen = self._journal.state()
         self._invalidate_message_count_cache()
 
-    def _load(self, *, readonly: bool) -> dict[str, Any]:
+    def _load(self, *, readonly: bool, allow_partial: bool) -> dict[str, Any]:
         custom_recover = type(self).recover_interrupted is not SessionStore.recover_interrupted
         if not readonly and custom_recover:
             self.recover_interrupted()
@@ -454,10 +582,16 @@ class SessionStore:
         if header_stamp != self._file_signature(self.header_path):
             raise _HeaderChanged("Session changed during load; reopen the conversation")
         jsonl_existed = sig_before[0] is not None
+        warning = ""
         if _PENDING in header:
             # A batch can end in the middle of an otherwise valid call chain.
             # Keep its physical signature for conflict detection on the next save.
-            end = self._pending_offset(header, self.jsonl_path.stat())
+            if readonly and allow_partial and not jsonl_existed:
+                end, warning = 0, self.missing_journal_warning(header)
+            elif readonly and allow_partial:
+                end, warning = self.preview_size(self.jsonl_path.stat(), header=header)
+            else:
+                end = self._pending_offset(header, self.jsonl_path.stat())
             track_lifecycle = False
         else:
             end = sig_before[0][1] if sig_before[0] is not None else 0
@@ -469,10 +603,22 @@ class SessionStore:
                 complete = False
 
         sig_after_replay = self._storage_signature()
-        stable_read = complete and sig_after_replay == sig_before
+        if warning and (sig_after_replay != sig_before or header_stamp != self._file_signature(self.header_path)
+                        or self._header().get(_PENDING) != header[_PENDING]):
+            # Never use the previous file's limit to expose a replacement's pending tail.
+            raise _HeaderChanged("Session changed during preview")
+        stable_read = complete and not warning and sig_after_replay == sig_before
+        # Even a partial replay belongs to the head it started from.
+        # Ordinary previews never change the writer. A staged preview can
+        # be adopted explicitly once the caller has validated its history.
+        self._preview_warning = warning
+        if readonly:
+            self._preview_start = sig_before
+        else:
+            observed = self._observe_loaded_head(sig_before)
+            if stable_read:
+                self._journal.seen = observed
         if stable_read:
-            if not readonly:
-                self._journal.seen = self._journal_state(sig_after_replay)
             self._cached_message_count = len(data["messages"])
             self._cached_signature = sig_after_replay
         else:
@@ -505,13 +651,20 @@ class SessionStore:
                 data["system_prompt_projection"] = {}
             data.pop("work_prompt", None)
 
+        # Legacy JSON may have legal \u escapes that decode to lone surrogates.
+        # Keep workspace paths intact, but never replay invalid text to a provider.
+        data["messages"] = utf8_values(data["messages"])
+        data["system_prompt"] = utf8_values(data["system_prompt"])
         return data
 
     def save(self, data: dict[str, Any], append_from: int = 0, snapshot: bool = False,
              *, lease: SessionLease | None = None) -> None:
         with self._journal.lock:
+            if self._preview_warning:
+                raise OSError(self._preview_warning)
             previous = self._header()
-            if (self._journal.changed(self._journal.state())
+            current = self._journal.state()
+            if (self._lost_writer_head(current) or self._journal.changed(current)
                     or self._pending_view is not None and self._pending_view != previous.get(_PENDING)):
                 self.write_conflicted = True
                 raise SessionWriteConflict(self.logical_path, data)
@@ -528,6 +681,7 @@ class SessionStore:
                     logger.debug("History index receipt sampling unavailable", exc_info=True)
             self._save(data, append_from, snapshot, capture, previous, leased)
             self._journal.seen = self._journal.state()
+            self._observed_state = self._journal.seen
             self.write_conflicted = False
             if capture is not None and capture.end is not None:
                 try:
@@ -572,7 +726,7 @@ class SessionStore:
             existing_count = self._cached_message_count
             baseline_sig = post_start_sig
         else:
-            existing_count = len(self.load(readonly=True).get("messages", []))
+            existing_count = len(self.load(readonly=True, allow_partial=False).get("messages", []))
             baseline_sig = self._cached_signature
         replace = existing_count > append_from
 
@@ -661,7 +815,8 @@ class SessionStore:
     ) -> tuple[int, tuple[int, int, int] | None]:
         with self._journal.lock:
             pre_sig = self._storage_signature()
-            if self._journal.changed(self._journal_state(pre_sig)) or _PENDING in self._header():
+            current = self._journal_state(pre_sig)
+            if self._lost_writer_head(current) or self._journal.changed(current) or _PENDING in self._header():
                 # Leave the foreign journal and the last trusted observation alone.
                 return 0, None
             return self._write_lifecycle(event_type, expected_jsonl_sig=expected_jsonl_sig, **payload)
@@ -684,6 +839,7 @@ class SessionStore:
         post_sig = self._storage_signature()
         if self._same_file_grew_by(pre_sig[0], post_sig[0], written) and post_sig[1] == pre_sig[1]:
             self._journal.seen = self._journal_state(post_sig)
+            self._observed_state = self._journal.seen
         if cache_valid:
             if self._same_file_grew_by(pre_sig[0], post_sig[0], written) and post_sig[1:] == pre_sig[1:]:
                 self._cached_signature = post_sig
@@ -716,7 +872,7 @@ class SessionStore:
                         capture.observe(b"\n")
                     bytes_written += 1
             for record in records:
-                encoded = record.encode("utf-8") + b"\n"
+                encoded = record.encode("utf-8", "backslashreplace") + b"\n"
                 handle.write(encoded)
                 if capture is not None:
                     capture.observe(encoded)
@@ -725,10 +881,11 @@ class SessionStore:
             capture.end = start + bytes_written
         return bytes_written
 
-    def committed_lines(self) -> Iterator[bytes]:
+    def committed_lines(self, *, preview: bool = False) -> Iterator[bytes]:
         """Raw published lines for importers which also count malformed records."""
         with self.jsonl_path.open("rb") as stream:
-            end = self.committed_size(os.fstat(stream.fileno()))
+            info = os.fstat(stream.fileno())
+            end = self.preview_size(info)[0] if preview else self.committed_size(info)
             if end:
                 yield from self._lines_until(stream, end)
 
@@ -890,14 +1047,16 @@ class SessionStore:
 
     def markdown(self, name: str) -> str:
         """Render the complete existing export without mutating session storage."""
-        data = self.load(readonly=True)
+        from agent.cli.images import message_display_text
+
+        data = self.load(readonly=True, allow_partial=False)
         lines = [f"# Session: {name}", ""]
         for msg in data.get("messages", []):
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
+            content = message_display_text(msg.get("content", ""))
             if not content and msg.get("tool_calls"):
                 content = "[tool calls]"
-            lines.extend([f"## {role}", "", str(content), ""])
+            lines.extend([f"## {role}", "", content, ""])
         subagent_events = self.load_subagent_events()
         if subagent_events:
             lines.extend(["# Subagent transcripts", ""])
@@ -911,7 +1070,8 @@ class SessionStore:
                 ):
                     value = event.get(key)
                     if value not in (None, "", [], {}):
-                        lines.extend([f"**{key}:**", "", str(value), ""])
+                        text = message_display_text(value) if key == "content" else str(value)
+                        lines.extend([f"**{key}:**", "", text, ""])
         return "\n".join(lines).rstrip() + "\n"
 
     def export_markdown(self, name: str, out: Path) -> Path:
@@ -935,6 +1095,7 @@ class SessionStore:
             "runtime_context_projection": data.get("runtime_context_projection", {}),
             "standing_memory_projection": data.get("standing_memory_projection", {}),
             "plan_projection": data.get("plan_projection", {}),
+            "recent_chat_projection": data.get("recent_chat_projection", {}),
             "guidance_snapshot": data.get("guidance_snapshot", {}),
             "workspace": data.get("workspace", ""),
             "skill_evidence": data.get("skill_evidence", []),

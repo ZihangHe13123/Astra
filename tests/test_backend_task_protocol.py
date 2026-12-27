@@ -15,6 +15,7 @@ from queue import Empty, Queue
 
 import pytest
 
+from turn_fixture import simulate_backend_exit
 from agent.runtime import session_recall
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.session_store import SessionStore
@@ -333,6 +334,8 @@ def test_backend_history_preserves_message_timestamps_and_tool_activity(tmp_path
     assert [item["source_ref"]["index"] for item in history["messages"]] == [0, 1, 3]
     assert all(len(item["source_ref"]["digest"]) == 64 for item in history["messages"])
     assert history["branch_id"] == "main"
+    session = next(event for event in events if event.get("type") == "session_info")
+    assert history["storage_scope"] == session["storage_scope"] == history["session_id"]
     if surface == "gui":
         assert history["messages"][1]["reasoning_content"] == "Saved thinking"
     else:
@@ -1183,6 +1186,8 @@ class _OneToolCallHandler(_SlowOpenAIHandler):
                                      "message": {"role": "assistant", "content": "ok"}}]})
             return
         self.server.offered = [tool["function"]["name"] for tool in payload["tools"]]
+        if hasattr(self.server, "prompts"):
+            self.server.prompts.append(payload["messages"])
         if self.server.call is None or any(message.get("role") == "tool" for message in payload.get("messages") or []):
             delta, finish = {"content": "checked"}, "stop"
         else:
@@ -1662,6 +1667,9 @@ def test_question_answer_does_not_approve_following_write(tmp_path: Path):
 
         approval = wait_for(lambda event: event.get("type") == "tool_approval_request")
         assert approval["call_id"] == "call-write-after-question"
+        assert approval["owner_task"] == next(e["task"]["id"] for e in seen if e["type"] == "task_started")
+        assert approval["owner_task"] == next(e["owner_task"] for e in seen if e["type"] == "tool_calls"
+                                              and any(c["id"] == approval["call_id"] for c in e["calls"]))
         assert approval["tool_name"] == "write_file"
         assert not target.exists()
         assert not any(event.get("type") == "approval_resolved" for event in seen)
@@ -1676,6 +1684,8 @@ def test_question_answer_does_not_approve_following_write(tmp_path: Path):
             lambda event: event.get("type") == "tool_result"
             and event.get("name") == "write_file"
         )
+        assert result["opening_event_id"] == next(e["event_id"] for e in seen if e["type"] == "tool_calls"
+                                                  and any(c["id"] == result["call_id"] for c in e["calls"]))
         assert result["error"] == ""
         assert target.read_text(encoding="utf-8") == content
         wait_for(lambda event: event.get("type") == "done", timeout=20)
@@ -2001,7 +2011,7 @@ def test_backend_cancel_clears_pending_approval_without_side_effects(tmp_path: P
     server.target_content = "must not be written"
     server.call_number = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    proc, _, _, wait_for = _start_question_protocol_backend(
+    proc, _, seen, wait_for = _start_question_protocol_backend(
         tmp_path,
         server.server_port,
         f"backend_approval_cancel_{uuid.uuid4().hex}",
@@ -2026,6 +2036,12 @@ def test_backend_cancel_clears_pending_approval_without_side_effects(tmp_path: P
         )
         assert status["task"]["id"] == started["task"]["id"]
         assert status["task"]["status"] == "cancelled"
+        interrupted = next(e for e in seen if e["type"] == "error" and not e.get("recoverable"))
+        assert interrupted["owner_task"] == approval["owner_task"] == started["task"]["id"]
+        assert interrupted["request_id"] == started["task"]["request_id"] != approval["request_id"]
+        receipt = next(e for e in seen if e["type"] == "tool_result" and e.get("call_id") == approval["call_id"])
+        assert receipt["opening_event_id"] == next(e["event_id"] for e in seen if e["type"] == "tool_calls"
+                                                   and any(c["id"] == receipt["call_id"] for c in e["calls"]))
         assert not target.exists()
 
         persisted_task = TaskStore(tmp_path / "tasks.db").get_task(started["task"]["id"])
@@ -2155,6 +2171,35 @@ def test_backend_can_cancel_an_active_stream_and_persist_status(tmp_path: Path):
         server.server_close()
 
 
+@pytest.mark.parametrize("startup", ["shared", "other"])
+def test_work_recovery_defers_while_a_same_named_minimal_writer_is_alive(tmp_path, startup):
+    from agent.ui.session_ownership import claim_session
+
+    sessions = tmp_path / "conversations"
+    owner = claim_session(sessions / "minimal" / "shared.json")
+    tasks = TaskStore(tmp_path / "tasks.db")
+    task = tasks.start_run("minimal", "still working", session_id="shared", source="terminal")
+    simulate_backend_exit(tasks.path)
+    proc, _, _, wait = _start_question_protocol_backend(
+        tmp_path, 9, startup, env_overrides={"AGENT_SESSION_DIR": str(sessions)})
+    try:
+        def reopen():
+            proc.stdin.write(json.dumps({"type": "command", "cmd": "/session shared"}) + "\n")
+            proc.stdin.flush()
+            result = wait(lambda e: e["type"] == "tool_result" and e["name"] == "session")
+            assert not result.get("error")
+
+        wait(lambda e: e["type"] == "session_info" and e["name"] == startup)
+        if startup != "shared":
+            reopen()
+        assert tasks.get_task(task["id"])["status"] == "running"
+        del owner
+        reopen()
+        assert tasks.get_task(task["id"])["status"] == "interrupted"
+    finally:
+        _stop_protocol_backend(proc)
+
+
 def test_plain_continue_reuses_budget_interrupted_task(tmp_path):
     session = "budget_resume_protocol"
     store = TaskStore(tmp_path / "tasks.db")
@@ -2174,6 +2219,9 @@ def test_plain_continue_reuses_budget_interrupted_task(tmp_path):
         proc.stdin.flush()
         started = wait_for(lambda e: e.get("type") == "task_started")
         assert started["task"]["id"] == task["id"]
+        done = wait_for(lambda e: e.get("type") == "done")
+        assert done["owner_task"] == task["id"]
+        assert done["request_id"] and done["request_id"] != task["request_id"]
         finished = wait_for(lambda e: e.get("type") == "task_status"
                             and e.get("task", {}).get("status") == "completed")
         assert finished["task"]["resume_count"] == 1
@@ -2227,7 +2275,9 @@ def test_time_budget_interrupts_real_backend_and_only_explicit_continue_restarts
             if task_id:
                 assert started["id"] == task_id
             task_id = started["id"]
-            wait_for(lambda e: e.get("code") == "turn_budget_exhausted")
+            interrupted = wait_for(lambda e: e.get("code") == "turn_budget_exhausted")
+            assert interrupted["owner_task"] == task_id
+            assert interrupted["request_id"] == next(e["request_id"] for e in reversed(seen) if e["type"] == "chunk")
             finished = wait_for(lambda e: e.get("type") == "task_status")["task"]
             assert finished["status"] == "interrupted"
             assert finished["checkpoint"]["resume_kind"] == "time_budget"
@@ -2415,3 +2465,35 @@ runpy.run_module("agent.cli.backend", run_name="__main__")
         _stop_protocol_backend(proc)
         server.shutdown()
         server.server_close()
+
+
+def test_backend_binds_history_and_live_reports_to_the_selected_branch(tmp_path: Path):
+    from agent.runtime.conversation_branches import ConversationBranches, branch_scope
+
+    path = tmp_path / "sessions" / "branched.json"
+    SessionStore(path).save({"messages": [
+        {"role": "user", "content": "question"}, {"role": "assistant", "content": "first"},
+        {"role": "user", "content": "follow-up"},
+    ]})
+    branches = ConversationBranches(path)
+    page = branches.rewind_page("main")
+    fork, revision = branches.create_prompt_fork(page["prompts"][0]["source_ref"], branch_id="main",
+                                                 expected_revision=page["revision"])
+    branches.select_head(fork, branch_id="main", expected_revision=revision)
+    env = backend_environment(tmp_path)
+    env.update(ASTRA_HOME=str(tmp_path / "home"), AGENT_SESSION_DIR=str(path.parent),
+               AGENT_SESSION=path.stem, ASTRA_UI_SURFACE="gui", LEARNING_REVIEW_AUTO="0",
+               ASTRA_APPROVAL_DB=str(tmp_path / "approvals.db"), ASTRA_EVENT_DB=str(tmp_path / "events.db"),
+               AGENT_TASK_DB=str(tmp_path / "tasks.db"), AGENT_MEMORY_PATH=str(tmp_path / "memory.db"),
+               AGENT_LEARNING_PATH=str(tmp_path / "learning.db"), AGENT_SKILLS_PATH=str(tmp_path / "skills"),
+               AGENT_SETTINGS_PATH=str(tmp_path / "settings.json"), AGENT_LOG_DIR=str(tmp_path / "logs"),
+               AGENT_MCP_CONFIG=str(tmp_path / "missing-mcp.json"), SANDBOX_DOCKER="false")
+    completed = subprocess.run([sys.executable, "-m", "agent.cli.backend"], input='{"type":"exit"}\n',
+                               text=True, capture_output=True, timeout=60, env=env, check=True)
+    events = [json.loads(line) for line in completed.stdout.splitlines() if line.startswith("{")]
+    selected = next(event for event in events if event.get("type") == "session_info")
+    restored = next(event for event in events if event.get("type") == "history")
+    plan = next(event for event in events if event.get("type") == "working_memory")
+    assert selected["name"] == restored["session_id"] == plan["session_name"] == path.stem
+    assert selected["branch_id"] == restored["branch_id"] == plan["branch_id"] == fork
+    assert selected["storage_scope"] == restored["storage_scope"] == plan["session_id"] == branch_scope(path, fork)

@@ -1506,7 +1506,8 @@ private final class KeyboardExecutorFixture {
         captureSheetDismissal: (() -> (() -> Bool)?)? = nil,
         captureSheetOpening: (() -> (() -> Bool)?)? = nil,
         captureWindowOpening: (() -> (() -> Bool)?)? = nil,
-        experimentalUnicodeChunkGraphemes: Int = 1
+        experimentalUnicodeChunkGraphemes: Int = 1,
+        keyboardLayout: @escaping KeyboardLayout.Reader = { .testUS }
     ) {
         self.activity = activity
         expectedFocus = KeyboardFocusAuthority(
@@ -1559,7 +1560,8 @@ private final class KeyboardExecutorFixture {
                 defer { last += clockStep }
                 return last
             },
-            experimentalUnicodeChunkGraphemes: experimentalUnicodeChunkGraphemes
+            experimentalUnicodeChunkGraphemes: experimentalUnicodeChunkGraphemes,
+            keyboardLayout: keyboardLayout
         )
     }
 }
@@ -1792,4 +1794,52 @@ private final class KeyboardActivity: UserActivityMonitoring {
         #expect((result.error == nil) == owner)
         #expect(fixture.heldInputs.heldCount == 0)
     }
+}
+
+extension KeyboardLayout {
+    static let testUS = KeyboardLayout(plain: [0: "a", 1: "s", 5: "g", 6: "z", 8: "c", 12: "q", 16: "y", 40: "k"])
+}
+
+@Test func layoutSpecificApprovedKeysUseTheirActualPhysicalCodes() throws {
+    for (key, map, expected) in [
+        ("a", KeyboardLayout(plain: [0: "q", 12: "a"]), CGKeyCode(12)),
+        ("z", KeyboardLayout(plain: [6: "y", 16: "z"]), CGKeyCode(16)),
+        ("z", KeyboardLayout(plain: [6: ";", 44: "z"], command: [6: "z", 44: "/"]), CGKeyCode(6)),
+    ] {
+        let fixture = KeyboardExecutorFixture(genericForegroundEnabled: true, keyboardLayout: { map })
+        let prepared = try fixture.executor.preflight(
+            expected: fixture.guardValue, application: fixture.application, marker: fixture.lease.marker,
+            entries: [keyboardEntry(.keypress(key: key, modifiers: ["command"]))]
+        )
+        let result = fixture.executor.executePrepared(
+            sourceIndex: 0, from: prepared, expected: fixture.guardValue, lease: fixture.lease
+        )
+        #expect(result.error == nil)
+        #expect(fixture.poster.events.map(\.event) == [
+            .virtualKeyDown(expected, .maskCommand), .virtualKeyUp(expected, .maskCommand)
+        ])
+    }
+}
+
+@Test func layoutSpecificUncertainOrChangedMappingsCannotDispatch() throws {
+    let entries = [keyboardEntry(.keypress(key: "a", modifiers: ["command"]))]
+    for candidate in [nil, KeyboardLayout(plain: [0: "q"]), KeyboardLayout(plain: [0: "a", 12: "a"])] {
+        let fixture = KeyboardExecutorFixture(keyboardLayout: { candidate })
+        #expect(throws: (any Error).self) {
+            try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+                                            marker: fixture.lease.marker, entries: entries)
+        }
+        #expect(fixture.poster.events.isEmpty)
+    }
+    var current = KeyboardLayout.testUS
+    let fixture = KeyboardExecutorFixture(keyboardLayout: { current })
+    let prepared = try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+                                                   marker: fixture.lease.marker, entries: entries)
+    current = KeyboardLayout(plain: [0: "q", 12: "a"])
+    let result = fixture.executor.executePrepared(
+        sourceIndex: 0, from: prepared, expected: fixture.guardValue, lease: fixture.lease
+    )
+    #expect(result.error != nil)
+    #expect(fixture.poster.events.isEmpty)
+    #expect(fixture.heldInputs.heldCount == 0)
 }

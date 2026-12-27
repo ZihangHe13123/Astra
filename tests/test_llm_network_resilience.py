@@ -2,6 +2,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 import agent.runtime.llm as llm_module
@@ -135,10 +136,15 @@ def test_empty_heartbeats_do_not_reset_progress_deadline(chunk, provider_read_cl
     assert stream.closed
 
 
-@pytest.mark.parametrize("kind", ["text", "reasoning", "tool"])
+@pytest.mark.parametrize("kind", ["text", "reasoning", "reasoning_alias", "reasoning_details", "tool"])
 def test_meaningful_progress_allows_stream_longer_than_idle_limit(kind, provider_read_clock):
     chunk = {"text": content_chunk("text"), "reasoning": reasoning_chunk("think"),
-             "tool": tool_call_chunk()}[kind]
+             "tool": tool_call_chunk()}.get(kind, content_chunk(None))
+    if kind == "reasoning_alias":
+        chunk.choices[0].delta.reasoning = "think"
+    elif kind == "reasoning_details":
+        chunk.choices[0].delta.reasoning_details = [{"type": "reasoning.text", "text": "think"}]
+
     class Progress(SequenceStream):
         closed = False
 
@@ -159,7 +165,9 @@ def test_meaningful_progress_allows_stream_longer_than_idle_limit(kind, provider
     assert provider_read_clock.now > provider.config.idle_timeout
     assert events[-1]["type"] == ("tool_calls" if kind == "tool" else "done")
     assert events[-1]["content"] == ("text" * 12 + "answer" if kind == "text" else "answer")
-    assert events[-1]["reasoning_content"] == ("think" * 12 if kind == "reasoning" else "")
+    expected = "think" * 12 if kind.startswith("reasoning") else ""
+    assert events[-1]["reasoning_content"] == expected
+    assert "".join(e["content"] for e in events if e["type"] == "reasoning") == expected
     if kind == "tool":
         assert events[-1]["calls"][0]["arguments"] == "{" * 12
     assert len(created) == 1
@@ -296,6 +304,53 @@ def test_stream_never_retries_after_any_observable_delta(
 
     with pytest.raises(FakeTransportError, match="reset"):
         run(scenario())
+    assert len(created) == 1
+
+
+@pytest.mark.parametrize("phase", ["read", "close"])
+@pytest.mark.parametrize("kind", ["text", "tools", "usage", "length", "refused"])
+def test_transport_reset_after_terminal_keeps_the_original_outcome(phase, kind):
+    closed = []
+
+    class ResetStream(SequenceStream):
+        async def aclose(self):
+            closed.append(True)
+            if phase == "close":
+                raise ConnectionResetError("late reset")
+
+    terminal = {"tools": "tool_calls", "length": "length", "refused": "content_filter"}.get(kind, "stop")
+    items = [content_chunk("answer", terminal)]
+    if kind == "tools":
+        items[0] = tool_call_chunk()
+        items[0].choices[0].delta.tool_calls[0].function.arguments = "{}"
+        items[0].choices[0].finish_reason = terminal
+    if kind == "usage":
+        items.append(usage_chunk())
+    if phase == "read":
+        items.append(httpx.RemoteProtocolError("late reset"))
+    provider, created = provider_with_streams([ResetStream(items)])
+    if kind in {"length", "refused"}:
+        code = "response_truncated" if kind == "length" else "incomplete_response"
+        with pytest.raises(llm_module.LLMResponseError, match=code):
+            run(collect(provider.chat_stream([])))
+    else:
+        events = run(collect(provider.chat_stream([])))
+        if kind == "tools":
+            assert events[-1]["type"] == "tool_calls"
+            assert events[-1]["calls"] == [{"id": "call-1", "name": "execute_shell", "arguments": "{}"}]
+        else:
+            assert events[-1]["type"] == "done" and events[-1]["content"] == "answer"
+            assert [e["content"] for e in events if e["type"] == "chunk"] == ["answer"]
+        if kind == "usage":
+            assert events[-1]["usage"]["prompt_tokens"] == 1
+    assert len(created) == len(closed) == 1
+
+
+@pytest.mark.parametrize("fault", [asyncio.CancelledError, ValueError, httpx.DecodingError, httpx.TooManyRedirects])
+def test_terminal_does_not_hide_cancellation_or_decoding_errors(fault):
+    provider, created = provider_with_streams([SequenceStream([content_chunk("answer", "stop"), fault("fixture")])])
+    with pytest.raises(fault):
+        run(collect(provider.chat_stream([])))
     assert len(created) == 1
 
 
@@ -788,3 +843,34 @@ def test_retry_after_date_or_expired_hint(monkeypatch):
     assert llm_module._retry_after_seconds(response, 2) == 20
     response.headers["Retry-After"] = "Thu, 01 Jan 1970 00:00:00 GMT"
     assert llm_module._retry_after_seconds(response, 2) == 2
+
+
+@pytest.mark.parametrize(("fields", "expected"), [
+    ({"reasoning": "one"}, "one"),
+    ({"reasoning_content": "one", "reasoning": "two",
+      "reasoning_details": [{"type": "reasoning.text", "text": "three"}]}, "one"),
+    ({"reasoning_content": "", "reasoning": "two",
+      "reasoning_details": [{"type": "reasoning.text", "text": "three"}]}, "two"),
+    ({"reasoning_details": [{"type": "reasoning.text", "text": "a"},
+                            SimpleNamespace(type="reasoning.summary", summary="b"),
+                            {"type": "reasoning.encrypted", "data": "opaque", "text": "hidden"}]}, "ab"),
+    ({"reasoning": {"hidden": True}, "reasoning_details": [
+        None, "raw", {"text": "private"}, {"type": "reasoning.text", "text": [1]}]}, ""),
+])
+def test_reasoning_aliases_agree_for_stream_and_completion_without_duplicates(fields, expected):
+    packet = content_chunk("answer", "stop")
+    delta = packet.choices[0].delta
+    vars(delta).update(fields)
+    llm, _ = provider_with_streams([SequenceStream([packet])])
+    events = run(collect(llm.chat_stream([])))
+    assert events[-1]["content"] == "answer"
+    assert "".join(e["content"] for e in events if e["type"] == "reasoning") == expected
+    assert events[-1]["reasoning_content"] == expected
+
+    async def complete(kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(message=delta, finish_reason="stop")])
+
+    llm._create_completion = complete
+    response = run(llm.chat([]))
+    assert response["reasoning_content"] == expected
+    assert response["content"] == "answer"

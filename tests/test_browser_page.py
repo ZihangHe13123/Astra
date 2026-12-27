@@ -214,3 +214,169 @@ def test_cdp_wait_timeout_reports_the_time_actually_waited_and_no_observation():
         assert result['status'] == 'timeout' and 'after 100 ms' in result['message']
         assert 'after' not in result
     asyncio.run(check())
+
+
+class _DialogSocket:
+    """Fake CDP endpoint. A click cannot complete until the dialog is answered."""
+
+    url = "https://example.test/fixture"
+
+    def __init__(self, dialogs):
+        self.pending = list(dialogs)
+        self.responses = asyncio.Queue()
+        self.answers = []
+        self.clicks = 0
+        self.blocked = None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return json.dumps(await self.responses.get())
+
+    async def close(self):
+        pass
+
+    def _advance(self):
+        if self.pending:
+            kind, message = self.pending.pop(0)
+            self.responses.put_nowait({"method": "Page.javascriptDialogOpening",
+                                       "params": {"type": kind, "message": message, "defaultPrompt": "unused"}})
+        else:
+            self.responses.put_nowait({"id": self.blocked, "result": {"result": {"value": {
+                "status": "observed", "after": {"url": self.url, "title": "Page", "text": "done"},
+            }}}})
+            self.blocked = None
+
+    async def send(self, raw):
+        message = json.loads(raw)
+        method, params = message["method"], message.get("params", {})
+        result = {}
+        if method == "Page.getFrameTree":
+            result = {"frameTree": {"frame": {"id": "main", "url": self.url}}}
+        elif method == "Page.createIsolatedWorld":
+            result = {"executionContextId": 11}
+        elif method == "Page.handleJavaScriptDialog":
+            self.answers.append(params)
+            self._advance()  # Chrome can unblock evaluation before the command acknowledgement.
+        elif method == "Runtime.evaluate":
+            expression = params["expression"]
+            if expression.startswith('globalThis.__astraBrowserPage("click"'):
+                self.clicks += 1
+                self.blocked = message["id"]
+                self._advance()
+                return
+            if expression == "window.location.href":
+                result = {"result": {"value": self.url}}
+            elif expression.startswith("document.body"):
+                result = {"result": {"value": "ready" if self.blocked is None else "blocked"}}
+        self.responses.put_nowait({"id": message["id"], "result": result})
+
+
+@pytest.mark.parametrize(("kind", "accept"), [
+    ("alert", True), ("confirm", False), ("prompt", False), ("beforeunload", False),
+])
+def test_cdp_click_answers_dialog_and_returns_its_message_only_with_this_action(monkeypatch, kind, accept):
+    async def scenario():
+        peer = _DialogSocket([(kind, "确认这一步？")])
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            result = json.loads(await asyncio.wait_for(conn.click("#next"), timeout=1))
+            assert result["status"] == "observed" and result["after"]["text"] == "done"
+            assert result["dialogs"] == [{"type": kind, "message": "确认这一步？",
+                                           "action": "accepted" if accept else "dismissed"}]
+            assert peer.answers == [{"accept": accept}] and peer.clicks == 1
+            assert await conn.get_text() == "ready"
+            assert "dialogs" not in json.loads(await conn.click("#other"))
+            assert not conn._pending
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_browser_click_preserves_multiple_dialog_receipts_without_replaying_input(tmp_path, monkeypatch):
+    from agent.runtime.browser_session import BrowserSessionManager
+    from agent.runtime.tools.browser import register_browser_tools
+    from agent.runtime.tools.registry import ToolRegistry
+
+    async def scenario():
+        peer = _DialogSocket([("alert", "Please review"), ("confirm", "Proceed with submission?")])
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            registry = ToolRegistry()
+            backend = CdpBrowserBackend("/fake/chrome")
+            manager = BrowserSessionManager(path=tmp_path / "browser.db")
+            register_browser_tools(registry, manager=manager, backend=backend)
+            session = manager.create_session()
+            manager.lifecycle.active["session_id"] = session.session_id
+            tab = manager.open_tab(session.session_id, peer.url)
+            backend._connections[tab.tab_id] = conn
+            result = await asyncio.wait_for(registry.execute("browser_click", {"selector": "#next"}), timeout=1)
+            assert not result["error"] and "Please review" in result["output"]
+            assert "Proceed with submission?" in result["output"] and "dismissed" in result["output"]
+            assert peer.answers == [{"accept": True}, {"accept": False}] and peer.clicks == 1
+            assert await conn.get_text() == "ready" and not conn._pending
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_missing_dialog_acknowledgement_is_not_retried_and_leaves_no_pending_calls(monkeypatch, cancel):
+    class NoAck(_DialogSocket):
+        async def send(self, raw):
+            message = json.loads(raw)
+            if message["method"] != "Page.handleJavaScriptDialog":
+                return await super().send(raw)
+            self.answers.append(message["params"])
+            sent.set()
+            if not cancel:
+                self._advance()
+
+    async def scenario():
+        peer = NoAck([("confirm", "x" * 5000)])
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            call = asyncio.create_task(conn.click("#next"))
+            await asyncio.wait_for(sent.wait(), timeout=1)
+            if cancel:
+                call.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+            else:
+                result = json.loads(await asyncio.wait_for(call, timeout=1))
+                [dialog] = result["dialogs"]
+                assert dialog["action"] == "unconfirmed" and dialog["truncated"] and len(dialog["message"]) < 5000
+            assert peer.answers == [{"accept": False}] and peer.clicks == 1
+            assert not conn._pending and not conn._dialog_tasks
+        finally:
+            await conn.close()
+
+    sent = asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_idle_attached_page_does_not_answer_human_dialogs(monkeypatch):
+    async def scenario():
+        peer = _DialogSocket([])
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", headless=False, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            opened = conn._event_future("Page.javascriptDialogOpening")
+            peer.responses.put_nowait({"method": "Page.javascriptDialogOpening",
+                                        "params": {"type": "alert", "message": "User's dialog"}})
+            await asyncio.wait_for(opened, timeout=1)
+            assert not peer.answers and not conn._dialog_tasks
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())

@@ -112,11 +112,15 @@ notices, senders who are not admitted, group chat without a mention) are
 discarded on arrival.
 
 Only one service may own port 2280. Stop or reconfigure AstrBot before enabling
-the native QQ adapter. Adapter startup failure is reported without taking down
-the TUI, and all adapters are closed when the Astra backend exits. A QQ turn's
-step that needs approval is not asked in the chat: it goes to Astra's approval
-inbox and to the open window of the backend that runs the channel, which can
-approve it, and what is allowed there applies to that QQ chat only. No answer
+the native QQ adapter. If QQ cannot bind the port, Astra logs the failure
+and still starts WeChat or puts it on standby. When the port becomes free,
+restart the affected backend to try QQ again. It does not automatically take
+over the port. A failed WeChat startup also leaves QQ running. The backend
+closes the channels it started when it exits.
+
+When a QQ task needs approval, Astra sends the request to its approval inbox
+and the window running the channel. A grant there applies only to that QQ chat.
+No answer
 within five minutes counts as a denial, so a request nobody sees never holds
 the channel; without a working approval inbox the step is denied at once.
 
@@ -194,12 +198,18 @@ in `.astra/channels.json`. `/weixin status`, `/weixin off`, `/weixin on`,
   saving) changes nothing: running channels keep their settings, the WeChat
   model included, `/weixin status` says the file cannot be read, and Astra
   saves no setting over it until it is fixed.
-- **Nothing taken is lost.** Messages already taken from WeChat stay saved
-  until they are answered. If the channel stops first (switched off, or Astra
-  quitting or restarting), the next backend to receive WeChat answers them.
-  The one being answered at that moment is not run again, since what it did
-  may already have happened; WeChat gets a note asking to send it again, or,
-  if WeChat does not take it then, right before the person's next answer.
+- **Interrupted work.** Before handling a message, Astra records on disk that
+  work is starting. If the write fails, processing pauses while Astra retries
+  the write. Check `/weixin status` for updates. The next backend picks up
+  saved messages that have not started. A task already in progress may have
+  had effects, so Astra reports the interruption and leaves the decision to
+  repeat it to the sender.
+- **Undelivered replies.** A refused progress message does not stop the task.
+  Astra keeps the tool results and retries the unsent text at the end. If
+  WeChat still refuses it, Astra saves that text locally for the next message
+  from the same authorized contact on the same account. Astra skips accepted
+  parts and reports uncertain delivery without sending that part again.
+  Sending the remaining reply never runs the tools again.
 - **How it answers.** WeChat conversations are told to talk like a chat: short,
   casual, no Markdown, one thought per message. A reply goes out as several
   short messages the way people text (at most `max_bubbles`; `chat_bubbles:
@@ -457,6 +467,10 @@ repository. Windows image paths and shell commands use `AGENT_WSL_DISTRO` for
 WSL selection.
 
 ## Read-only 163 mail
+
+IMAP connections and socket operations time out after 30 seconds of
+inactivity. The desktop scheduler and `astra jobs serve` check event
+triggers separately so a slow inbox does not hold up due reminders.
 
 Astra reads the configured mailbox itself with its read-only `mail` tool: recent
 mail (or only unread), search, and one message's text, in any conversation or a

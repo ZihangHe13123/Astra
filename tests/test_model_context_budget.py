@@ -24,9 +24,9 @@ from agent.runtime.subagent_replay import replay_budget
     ("codex::gpt-6-astra", "openai-codex"),
     ("custom-codex-model", "openai-codex"),
 ])
-def test_gpt_budget_uses_window_minus_output_reserve(model, provider):
-    assert prompt_token_budget(272_000, 4_096, model=model, provider=provider) == 263_808
-    assert prompt_token_budget(1_000_000, 32_768, model=model, provider=provider) == 967_232
+def test_gpt_budget_leaves_the_output_reserve_and_room_for_the_summary_request(model, provider):
+    assert prompt_token_budget(272_000, 4_096, model=model, provider=provider) == 272_000 - 8_192 - 17_000
+    assert prompt_token_budget(1_000_000, 32_768, model=model, provider=provider) == 1_000_000 - 32_768 - 62_500
 
 
 @pytest.mark.parametrize("model", ["deepseek-flash", "qwen3.8-flash", "not-gpt-5", "local-model", ""])
@@ -79,8 +79,8 @@ def test_every_entry_compacts_a_claude_code_conversation_at_the_same_point(tmp_p
 
 
 def test_small_gpt_window_still_reserves_room_for_output():
-    assert prompt_token_budget(16_384, 12_000, model="gpt-4") == 4_384
-    assert prompt_token_budget(4_096, 8_192, model="gpt-4") == 2_048
+    assert prompt_token_budget(16_384, 12_000, model="gpt-4") == 4_384 - 1_024
+    assert prompt_token_budget(4_096, 8_192, model="gpt-4") == 2_048 - 256
 
 
 def test_refresh_and_model_switch_recompute_family_budget():
@@ -88,7 +88,7 @@ def test_refresh_and_model_switch_recompute_family_budget():
     agent = SimpleNamespace(llm=SimpleNamespace(config=config), context=SimpleNamespace(max_prompt_tokens=1))
     codex = ModelProfile(base_url="https://chatgpt.com/backend-api/codex", context_limit=272_000,
                          provider="openai-codex", model_id="gpt-6-astra")
-    assert sync_context_budget(agent, codex) == 263_808
+    assert sync_context_budget(agent, codex) == 246_808
     assert config.context_limit == 272_000
 
     config.model, config.provider = "deepseek-flash", "openai-compatible"
@@ -97,8 +97,8 @@ def test_refresh_and_model_switch_recompute_family_budget():
 
     config.model = "openai/gpt-5.5"
     gpt = ModelProfile(base_url="https://example.test/v1", context_limit=252_000, model_id=config.model)
-    assert sync_context_budget(agent, gpt) == 243_808
-    assert agent.context.max_prompt_tokens == 243_808
+    assert sync_context_budget(agent, gpt) == 228_058
+    assert agent.context.max_prompt_tokens == 228_058
     assert config.context_limit == 252_000
 
 
@@ -110,7 +110,7 @@ def test_gpt_history_is_not_compacted_at_half_the_window(monkeypatch):
 
     asyncio.run(context.compress_if_needed(measure_tokens=lambda: 200_000))
     compress.assert_not_awaited()
-    asyncio.run(context.compress_if_needed(measure_tokens=lambda: 263_808))
+    asyncio.run(context.compress_if_needed(measure_tokens=lambda: 246_808))
     compress.assert_awaited_once()
 
 

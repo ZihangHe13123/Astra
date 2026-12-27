@@ -154,21 +154,50 @@ export function MemoryPanel({ fail }: { fail: (error: unknown) => void }) {
   const [view, setView] = React.useState<MemoryOverview>();
   const [history, setHistory] = React.useState(false);
   const [filter, setFilter] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
+  const [writing, setWriting] = React.useState(false);
+  const [stale, setStale] = React.useState(false);
+  const busy = writing || stale;
   const [notice, setNotice] = React.useState("");
-  const load = React.useCallback(async () => setView(await window.astra.query("memory", { history }) as MemoryOverview), [history]);
-  React.useEffect(() => { void load().catch(fail); }, [load, fail]);
+  const read = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const request = ++read.current;
+    try {
+      const next = await window.astra.query("memory", { history }) as MemoryOverview;
+      if (request !== read.current) return;
+      if (!Array.isArray(next?.proposals)) throw new Error("未能读取最新记忆。");
+      setView(next); setStale(false);
+    } catch (error) {
+      if (request === read.current) { setStale(true); fail(error); }
+    }
+  }, [history, fail]);
+  React.useEffect(() => { void load(); return () => { read.current++; }; }, [load]);
   const change = async (action: Change, ...values: string[]) => {
-    setBusy(true); setNotice("");
-    try { await window.astra.memory(action, ...values); await load(); setNotice("已保存。下一轮对话起生效。"); return true; }
-    catch (error) { fail(error); return false; }
-    finally { setBusy(false); }
+    if (busy) return false;
+    // A proposal can become a revision under the same ID. Never let an earlier history
+    // query put the old action back, or offer it again after a failed refresh.
+    read.current++;
+    setWriting(true); setNotice("");
+    try {
+      const receipt = await window.astra.memory(action, ...values);
+      if (!receipt) throw new Error("没有收到记忆变更回执，请重新载入核对。");
+      setNotice(action === "accept" || action === "dismiss" ? receipt : "已保存。下一轮对话起生效。");
+      await load();
+      return true;
+    } catch (error) {
+      if (action === "accept" || action === "dismiss") setStale(true);
+      fail(error);
+      return false;
+    } finally {
+      setWriting(false);
+    }
   };
-  if (!view) return <p className="muted small memory-page">正在读取记忆…</p>;
+  const retry = stale && <p role="alert">当前内容可能已过期。<button disabled={writing} onClick={() => void load()}>重新载入记忆</button></p>;
+  if (!view) return retry || <p className="muted small memory-page">正在读取记忆…</p>;
   const saved = filterMemories(view.saved, filter);
   return <div className="memory-page">
     <p className="muted small">这里是 Astra 记着的关于你的东西。改动是你自己的，不需要批准，从下一轮对话起生效。删除一段对话不会删掉从中记下的记忆，要在这里忘记它。</p>
     {notice && <p className="small" role="status">{notice}</p>}
+    {retry}
     {view.standing_usage && <p className="small">{standingUsage(view.standing_usage)}</p>}
     <section className="memory-core" data-scope="critical">
       <h3>{STANDING_LABELS.critical}</h3>
@@ -181,19 +210,19 @@ export function MemoryPanel({ fail }: { fail: (error: unknown) => void }) {
       <p className="muted small">每条有一句摘要总在她眼前，需要时再读全文。</p>
       <div className="memory-filter">
         <input aria-label="搜索记忆" placeholder="搜索…" value={filter} onChange={event => setFilter(event.target.value)}/>
-        <label className="activity-toggle small"><input type="checkbox" checked={history} onChange={event => setHistory(event.target.checked)}/> 显示旧版本和已忘记的</label>
+        <label className="activity-toggle small"><input type="checkbox" disabled={writing} checked={history} onChange={event => setHistory(event.target.checked)}/> 显示旧版本和已忘记的</label>
       </div>
       {!saved.length && <p className="muted small">{filter ? "没有匹配的记忆。" : "还没有保存的记忆。"}</p>}
       <ul className="memory-list">{saved.map(memory => <SavedRow key={memory.id} memory={memory} busy={busy} change={change}/>)}</ul>
     </section>
     {!!view.proposals.length && <section className="memory-proposals">
       <h3>待确认的整理建议</h3>
-      <ul className="memory-list">{view.proposals.map(proposal => <li key={proposal.id} className="memory-row" data-proposal={proposal.id}>
+      <ul className="memory-list">{view.proposals.map(proposal => <li key={proposal.decision} className="memory-row" data-proposal={proposal.id}>
         <p><strong>{proposalLabel(proposal)}</strong>：{proposalText(proposal)}</p>
         {proposal.evidence.map((ref, index) => <p key={index} className="muted small">{ref.date} 你说过：{ref.text}</p>)}
         <div className="memory-actions">
-          <button disabled={busy} onClick={() => { void change("accept", String(proposal.id)); }}>采纳</button>
-          <button disabled={busy} onClick={() => { void change("dismiss", String(proposal.id)); }}>不用</button>
+          <button disabled={busy} onClick={() => { void change("accept", proposal.decision); }}>采纳</button>
+          <button disabled={busy} onClick={() => { void change("dismiss", proposal.decision); }}>不用</button>
         </div>
       </li>)}</ul>
     </section>}

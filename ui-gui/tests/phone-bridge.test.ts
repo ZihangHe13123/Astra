@@ -185,6 +185,7 @@ test("the phone's picker sends what was picked to the Mac and the paths come bac
 test("when the Mac cannot be reached the page is told, and told again once it answers", async () => {
   let attempts = 0;
   const client = {
+    invoke: async () => ({ sessions: [], preferences: {} }),
     device: async () => ({ deviceId: "d1", name: "iPhone", privateKey: {} as CryptoKey }),
     signIn: async () => "token-token-token-token",
     follow: async (_token: string, _from: PhoneStreamPosition | undefined, onEvent: (data: string, id?: number) => void) => {
@@ -201,4 +202,81 @@ test("when the Mac cannot be reached the page is told, and told again once it an
   await until(() => links.length === 2, "offline then online");
   assert.deepEqual(links, ["offline", "online"]);
   bridge.dispose();
+});
+
+test("an interrupted initial snapshot is retried after the stream is ready, without retrying writes", async () => {
+  let reads = 0;
+  const { devices, gateway, base, calls } = await setup((_device, method) => {
+    if (method === "bootstrap" && ++reads === 2) return {
+      sessions: [{ id: "r1", revision: 3 }], active: "r1", workspace: "/work", preferences: {},
+    };
+    throw new Error("interrupted");
+  });
+  const client = new PhoneClient(memory(), base);
+  const { env } = environment(client, () => client.pair(devices.startPairing().code, "iPhone"));
+  const bridge = new RemoteBridge(env);
+  const events: DesktopEvent[] = [];
+  bridge.onEvents(batch => events.push(...batch));
+  try {
+    const boot = await bridge.bootstrap();
+    assert.equal(boot.sessions[0].revision, 3);
+    assert.deepEqual(events.filter(event => "link" in event).map(event => event.link), ["offline", "online"]);
+    await assert.rejects(bridge.send("r1", { type: "message", text: "once" }));
+    assert.deepEqual(calls.map(call => call.method), ["bootstrap", "bootstrap", "send"]);
+    gateway.publish({ runtime: "r1", revision: 4, event: { type: "done" } });
+    await until(() => events.some(event => "revision" in event && event.revision === 4), "event after retry");
+  } finally { bridge.dispose(); await gateway.dispose(); }
+});
+
+test("when the first snapshot cannot keep up, refresh it and deliver only newer revisions", async () => {
+  let receive!: (data: string, id?: number) => void;
+  let reads = 0;
+  const client = {
+    device: async () => ({ deviceId: "test" }), signIn: async () => "test",
+    follow: async (_token: string, _from: unknown, notify: typeof receive, signal: AbortSignal) => {
+      receive = notify;
+      receive(JSON.stringify({ ready: true, instance: "desktop", seq: 0 }));
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+    invoke: async (_token: string, method: string) => {
+      assert.equal(method, "bootstrap");
+      const emit = (revision: number) => receive(JSON.stringify({ runtime: "r", revision, event: { type: "done" } }), revision);
+      reads++;
+      if (reads === 1) for (let i = 1; i <= 5000; i++) emit(i);
+      else { emit(5001); emit(5002); }
+      return { sessions: [{ id: "r", revision: reads === 1 ? 0 : 5001 }], active: "r", preferences: {} };
+    },
+  } as unknown as PhoneClient;
+  const { env } = environment(client, async () => assert.fail("no pairing needed"));
+  const bridge = new RemoteBridge(env);
+  const revisions: number[] = [];
+  bridge.onEvents(batch => { for (const event of batch) if ("revision" in event) revisions.push(event.revision); });
+  try {
+    const snapshot = await bridge.bootstrap();
+    assert.equal(snapshot.sessions[0].revision, 5001);
+    assert.deepEqual(revisions, [5002]);
+    assert.equal(reads, 2);
+  } finally { bridge.dispose(); }
+});
+
+test("a 200 response cut off during bootstrap is a failed read, never an empty session list", async () => {
+  let reads = 0;
+  const storage = memory();
+  storage.record = { deviceId: "fixture", name: "fixture", privateKey: {} as CryptoKey };
+  const client = new PhoneClient(storage, "", async (_url, options) => {
+    assert.equal(JSON.parse(String(options?.body)).method, "bootstrap");
+    if (++reads === 1) return new Response('{"result":{"sessions":[', { status: 200 });
+    return Response.json({ result: { sessions: [], workspace: "/current", preferences: {} } });
+  });
+  client.signIn = async () => "test";
+  client.follow = async (_token, _from, notify, signal) => {
+    notify(JSON.stringify({ ready: true, instance: "desktop", seq: 1 }));
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  };
+  const { env } = environment(client, async () => assert.fail("no pairing needed"));
+  const bridge = new RemoteBridge(env);
+  try {
+    assert.equal((await bridge.bootstrap()).workspace, "/current");
+    assert.equal(reads, 2);
+  } finally { bridge.dispose(); }
 });

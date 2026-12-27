@@ -38,6 +38,7 @@ import { PhonePush, phonePushRequest } from "./phone-push.js";
 import { phoneView } from "../phone-view.js";
 import { VapidKey, webPushSender } from "./web-push.js";
 import { tailscaleName } from "./phone-tailscale.js";
+import { localDay } from "../local-day.js";
 import { dataCommand as runDataCommand, DataCommandIncomplete, type WipeAnswer } from "./data-command.js";
 
 const packaged = configurePackagedRuntime({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath,
@@ -325,6 +326,7 @@ register("send", async (id, value) => {
   const command = checkedCommand(value);
   moves.sending(rt, command as UIEvent);
   if (command.type === "image") authorizedFile(id, command.path);
+  for (const path of command.image_paths ?? []) authorizedFile(id, path);
   clipboardFiles.sent(command);
   await routeVoice(rt, command, "mac");
   try { await rt.send(appshot.prepare(rt.id, command as any)); }
@@ -353,15 +355,15 @@ register("permissions", async (id, value) => {
 });
 
 function runQuery(method: any, params: any = {}, id?: unknown, remote = false) {
-  if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory", "today", "today_task"].includes(method)) throw new Error("Unsupported query");
+  if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory", "today", "today_task", "closed_items"].includes(method)) throw new Error("Unsupported query");
   if (!params || typeof params !== "object" || Array.isArray(params) || JSON.stringify(params).length > 32768) throw new Error("Invalid query");
-  if (method === "today" || method === "today_task") {
+  if (method === "today" || method === "today_task" || method === "closed_items") {
     // Never accept the mailbox owner or branch from a client, and let no phone say that it is not one.
     const host = personal;
     if (!host || host.state.status !== "ready") throw new Error("个人对话尚未连接");
     const branch = host.state.branchId || "main";
     const fields = method === "today" ? { period: params.period, before: params.before }
-      : { task_id: params.task_id, delivery_id: params.delivery_id };
+      : method === "today_task" ? { task_id: params.task_id, delivery_id: params.delivery_id } : { limit: params.limit };
     return queries.query(method, { ...fields, branch }).then(data => {
       if (personal !== host || host.state.status !== "ready" || (host.state.branchId || "main") !== branch)
         throw new Error("个人对话已切换");
@@ -480,7 +482,7 @@ let wiping = false;
 async function runData(action: unknown, confirmation?: unknown, browserData?: unknown, personalFiles?: unknown) {
   if (action === "plan") return dataCommand(["plan"], 60_000);
   if (action === "export") {
-    const day = new Date().toISOString().slice(0, 10);
+    const day = localDay(new Date());
     const choice = await dialog.showSaveDialog(window!, { title: "导出我的数据", defaultPath: `astra-data-${day}.zip`,
       filters: [{ name: "Zip", extensions: ["zip"] }] });
     if (choice.canceled || !choice.filePath) return { cancelled: true };
@@ -578,7 +580,7 @@ async function runSessionAction(action: any, entry: any) {
   const mode = checkedString(entry.mode, "mode", 20);
   if (!/^[\p{L}\p{N}_.-]+$/u.test(name) || [".", ".."].includes(name) || !["work", "minimal", "bar"].includes(mode)) throw new Error("Invalid session");
   const key = `${mode}:${name}`;
-  if (action === "delete" && name === PERSONAL_SESSION && mode === "work") throw new Error(`和 ${PERSONAL_NAME} 的对话不能删除；可以在对话里用 /new 从头开始。`);
+  if (action === "delete" && name === PERSONAL_SESSION && mode === "work") throw new Error(`和 ${PERSONAL_NAME} 的对话不能删除。需要空白历史时可新建项目对话。`);
   if (sessionOperations.has(key)) throw new Error("该会话的操作尚未完成。");
   sessionOperations.add(key);
   try {
@@ -648,6 +650,7 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
     ...(command.type === "tool_approval_response" ? { request: command.request_id, decision: command.decision } : {}),
     ...(command.type.startsWith("user_question") ? { request: command.request_id } : {}) });
   if (command.type === "image") authorizedFile(rt.id, command.path);
+  for (const path of command.image_paths ?? []) authorizedFile(rt.id, path);
   await routeVoice(rt, command, "phone");
   await rt.send(command as any);
 }

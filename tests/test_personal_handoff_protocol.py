@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -702,7 +703,8 @@ def test_the_personal_thread_hears_of_a_stop_before_its_follow_up_restarts_anyth
         task = wait(peer("out", "submitted"), timeout=20)["task_id"]
         wait(lambda e: e.get("type") == "done")
         assert working.wait(20)
-        send(thread, {"type": "message", "text": f"go on with task {task} please"})
+        ref = next(t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task)
+        send(thread, {"type": "message", "text": f"go on with task {ref} please"})
         wait(lambda e: e.get("type") == "task_started" and "go on with task" in str(e["task"]), timeout=20)
         send(worker, {"type": "command", "cmd": "/cancel"})
         wait_worker(lambda e: peer("out", "input-required")(e) and e.get("note") == "stopped")
@@ -757,7 +759,8 @@ def test_reopening_a_conversation_that_died_goes_on_in_one_step_and_says_what_wa
         worker.kill()
         worker.wait(10)
         time.sleep(7.5)
-        send(thread, {"type": "message", "text": f"go on with task {task} please"})
+        ref = next(t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task)
+        send(thread, {"type": "message", "text": f"go on with task {ref} please"})
         asked = wait(lambda e: e.get("type") == "open_conversation_request", timeout=20)
         assert asked["session"] == "session_worker"
         again, _, _, wait_again = start(tmp_path / "again", script.server_port, "session_worker",
@@ -801,7 +804,8 @@ def test_a_message_not_sent_because_of_a_stop_can_be_sent_again_as_it_was(tmp_pa
         task = wait(peer("out", "submitted"), timeout=20)["task_id"]
         wait(lambda e: e.get("type") == "done")
         worker.claim_inbox()
-        send(thread, {"type": "message", "text": f"go on with task {task} please"})
+        ref = next(t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task)
+        send(thread, {"type": "message", "text": f"go on with task {ref} please"})
         wait(lambda e: e.get("type") == "task_started" and "go on with task" in str(e["task"]), timeout=20)
         worker.stop_unfinished([task], "the user stopped it.", words)
         worker.heartbeat("idle")
@@ -879,3 +883,467 @@ def test_cancel_after_claim_before_start(tmp_path, cancel):
     latest_users = [next(m["content"] for m in reversed(p["messages"]) if m["role"] == "user") for p in script.requests]
     started = [marker in str(u) and "task for you" in str(u) for u in latest_users]
     assert sum(started) == int(not cancel), (cancel, started)
+
+
+def test_completed_peer_work_waits_for_the_pending_user_question_and_its_answer(tmp_path, backends):
+    def reply(user, last, messages):
+        if last["role"] == "tool":
+            return "waiting"
+        if "reply on your task" in user:
+            return "received the finished report"
+        if "answered an earlier optional question" in user:
+            return "applied the choice"
+        if "ask for a format" in user:
+            return "ask_user_question", {
+                "mode": "timed", "optional": True, "timeout_seconds": 0.01,
+                "questions": [{"id": "format", "question": "Choose a format", "header": "Format",
+                               "options": [{"label": "PDF"}, {"label": "Text"}], "multi_select": False}],
+            }
+        return "peer_send", {"to": "worker", "text": "check this report"}
+
+    script = Script(reply)
+    try:
+        worker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        worker.join("w", "worker", workspace=str(tmp_path), conversation="w")
+        thread, _, seen, wait = start(tmp_path / "thread", script.server_port, "personal", personal=True,
+                                      ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(thread)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=30)
+        worker.heartbeat("idle")
+        send(thread, {"type": "message", "text": "assign report"})
+        task = wait(peer("out", "submitted"))["task_id"]
+        wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "completed")
+        assert worker.claim_inbox()
+        send(thread, {"type": "message", "text": "ask for a format"})
+        request = wait(lambda e: e.get("type") == "user_question_request")
+        wait(lambda e: e.get("type") == "user_question_pending")
+        wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "completed")
+        worker.update(task, "completed", "finished report")
+        # Wait until the backend has polled the mailbox with the question still outstanding.
+        after = time.time()
+        deadline = time.monotonic() + 12
+        with closing(sqlite3.connect(worker.path)) as db:
+            while time.monotonic() < deadline:
+                stamp, status, read = db.execute(
+                    "SELECT p.heartbeat_at,p.status,m.delivered_at FROM peer_messages m JOIN peers p "
+                    "ON p.peer_id=m.recipient WHERE m.task_id=? AND m.state='completed'", (task,)).fetchone()
+                if read or stamp >= after:
+                    break
+                time.sleep(0.05)
+            assert read is None and stamp >= after and status == "busy"
+        send(thread, {"type": "user_question_response", "request_id": request["request_id"],
+                      "answers": [{"id": "format", "selected": ["PDF"]}]})
+        resolved = wait(lambda e: e.get("type") == "user_question_resolved")
+        assert resolved["request_id"] == request["request_id"] and resolved["state"] == "answered"
+        wait(lambda e: e.get("content") == "applied the choice")
+        assert wait(peer("in", "completed"))["task_id"] == task
+        wait(lambda e: e.get("content") == "received the finished report")
+        assert len([e for e in seen if peer("in", "completed")(e)]) == 1
+    finally:
+        script.shutdown()
+        script.server_close()
+
+
+@pytest.mark.parametrize("when", ["already_open", "during_reopen"])
+def test_gui_delivery_reports_a_different_open_reply_version_without_retrying(tmp_path, backends, when):
+    from agent.runtime.conversation_branches import branch_scope
+
+    refs = []
+
+    def reply(user, last, messages):
+        if "reply on your task" in user:
+            refs.append(re.search(r"reply on your task (\S+)", user)[1])
+            return "checked"
+        if last["role"] == "tool":
+            return "asked"
+        return "peer_send", {"to": "worker", "text": "make a table"}
+
+    script = Script(reply)
+    try:
+        worker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        path = tmp_path / "sessions/w.json"
+
+        def join(branch):
+            worker.join(branch_scope(path, branch), "worker", workspace=str(tmp_path), conversation="w", path=path)
+
+        join("main")
+        thread, _, seen, wait = start(tmp_path / "thread", script.server_port, "personal", personal=True,
+                                      ASTRA_UI_SURFACE="gui", ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(thread)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=30)
+        worker.heartbeat("idle")
+        send(thread, {"type": "message", "text": "ask for a table"})
+        task = wait(peer("out", "submitted"))["task_id"]
+        assert worker.claim_inbox()
+        worker.update(task, "completed", "table ready")
+        wait(lambda e: e.get("content") == "checked")
+        worker.leave()
+        action = {"type": "delivery_action", "action": "supplement", "request_id": "button", "operation_id": "return",
+                  "branch_id": "main", "task_id": task, "version": refs[0], "text": "fix row one"}
+        if when == "already_open":
+            join("a" * 32)
+        send(thread, action)
+        if when == "during_reopen":
+            opening = wait(lambda e: e.get("type") == "open_conversation_request")
+            join("a" * 32)
+            send(thread, {"type": "open_conversation_response", "request_id": opening["request_id"],
+                          "session": "w", "workspace": str(tmp_path)})
+        result = wait(lambda e: e.get("type") in {"open_conversation_request", "delivery_action_result"}, timeout=5)
+        assert result["type"] == "delivery_action_result"
+        assert "回复版本" in result["error"] and "未发送" in result["error"]
+        assert str(tmp_path) not in result["error"] and not worker.has_mail()
+        worker.leave()
+        join("main")
+        send(thread, {**action, "request_id": "again"})
+        assert wait(lambda e: e.get("type") == "delivery_action_result" and e["request_id"] == "again")["result"]
+        assert [m["body"] for m in worker.claim_inbox()] == ["fix row one"]
+        assert len([e for e in seen if e.get("type") == "open_conversation_request"]) == int(when == "during_reopen")
+    finally:
+        script.shutdown()
+        script.server_close()
+
+
+def test_gui_supplement_to_a_closed_worker_preserves_the_stop_notice(tmp_path, backends):
+    busy, release = threading.Event(), threading.Event()
+
+    def reply(user, last, messages):
+        if "hold the thread" in user:
+            busy.set()
+            release.wait(25)
+            return "ready"
+        if "reply on your task" in user or last["role"] == "tool":
+            return "read it"
+        return "peer_send", {"to": "worker", "text": "check Linux"}
+
+    script = Script(reply)
+    try:
+        worker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        worker.join("w", "worker", workspace=str(tmp_path), conversation="w")
+        thread, _, seen, wait = start(tmp_path / "thread", script.server_port, "personal", personal=True,
+                                      ASTRA_UI_SURFACE="gui", ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(thread)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=40)
+        worker.heartbeat("idle")
+        send(thread, {"type": "message", "text": "check it"})
+        task = wait(peer("out", "submitted"), timeout=20)["task_id"]
+        wait(lambda e: e.get("type") == "done")
+        assert worker.claim_inbox()
+        ref = next(t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task)
+        send(thread, {"type": "message", "text": "hold the thread"})
+        assert busy.wait(15)
+        worker.stop_unfinished([task], "stopped at /private/failure")
+        worker.leave()
+        send(thread, {"type": "delivery_action", "action": "supplement", "request_id": "test", "operation_id": "mobile",
+                      "branch_id": "main", "task_id": task, "version": ref, "text": "also Windows"})
+        result = wait(lambda e: e.get("type") in {"delivery_action_result", "open_conversation_request"}, timeout=10)
+        assert result["type"] == "delivery_action_result"
+        assert "补充要求尚未发送" in result["error"] and "/private/" not in result["error"]
+        release.set()
+        assert "stopped at /private/failure" in wait(peer("in", "input-required"), timeout=20)["text"]
+        assert not any(e.get("type") == "open_conversation_request" for e in seen)
+    finally:
+        release.set()
+        script.shutdown()
+
+
+def test_a_button_answer_while_lyra_claims_the_question_reaches_the_same_turn(tmp_path, backends):
+    prompts = []
+
+    def reply(user, last, messages):
+        if last["role"] == "tool":
+            return "asked"
+        if "reply on your task" in user:
+            prompts.append(user)
+            return "read the reply"
+        return "peer_send", {"to": "worker", "text": "prepare the report"}
+
+    script = Script(reply)
+    try:
+        worker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        worker.join("w", "worker", workspace=str(tmp_path), conversation="w")
+        thread, _, seen, wait = start(tmp_path / "thread", script.server_port, "personal", personal=True,
+                                      ASTRA_UI_SURFACE="gui", ASTRA_TOOL_DISCLOSURE="full",
+                                      CLAIM_GAP=str(tmp_path), bootstrap=_CLAIM_GAP)
+        backends.append(thread)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=30)
+        worker.heartbeat("idle")
+        send(thread, {"type": "message", "text": "delegate"})
+        task = wait(peer("out", "submitted"))["task_id"]
+        wait(lambda e: e.get("type") == "done")
+        assert worker.claim_inbox()
+        worker.update(task, "input-required", "Which format?")
+        limit = time.monotonic() + 7
+        while not (tmp_path / "claimed").exists() and time.monotonic() < limit:
+            time.sleep(0.02)
+        assert (tmp_path / "claimed").exists() and not prompts
+        ref = next(t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task)
+        send(thread, {"type": "delivery_action", "action": "supplement", "request_id": "answer",
+                      "operation_id": "from-phone", "branch_id": "main", "task_id": task, "version": ref,
+                      "text": "Use a PDF."})
+        assert wait(lambda e: e.get("type") == "delivery_action_result", timeout=5)["result"]
+        assert [m["body"] for m in worker.claim_inbox()] == ["Use a PDF."]
+        (tmp_path / "resume").touch()
+        wait(lambda e: e.get("content") == "read the reply", timeout=10)
+        [prompt] = prompts
+        assert "Which format?" in prompt and "Use a PDF." in prompt
+        assert "answer a question" not in prompt and task + "#" not in prompt
+        assert not worker.has_mail()
+    finally:
+        (tmp_path / "resume").touch()
+        script.shutdown()
+        script.server_close()
+
+
+@pytest.mark.parametrize("progress", [False, True], ids=["answered", "answered-with-progress"])
+def test_lyra_reads_what_the_person_added_and_answered_before_she_can_answer(tmp_path, backends, progress):
+    busy, release = threading.Event(), threading.Event()
+    prompts = []
+
+    def reply(user, last, messages):
+        if last["role"] == "tool":
+            return "done"
+        if "hold the thread" in user:
+            busy.set()
+            release.wait(25)
+            return "ready"
+        if "reply on your task" in user:
+            prompts.append(user)
+            # Try the actionable reference if any, even if it came from a later status line.
+            refs = re.findall(r"reply on your task (\S+)", user)
+            return "peer_send", {"task_id": next((r for r in refs if "#" in r), refs[0]), "text": "follow the red template"}
+        return "peer_send", {"to": "worker", "text": "make a chart"}
+
+    script = Script(reply)
+    try:
+        worker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        worker.join("w", "worker", workspace=str(tmp_path), conversation="w")
+        thread, _, seen, wait = start(tmp_path / "thread", script.server_port, "personal", personal=True,
+                                      ASTRA_UI_SURFACE="gui", ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(thread)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=40)
+        worker.heartbeat("idle")
+        send(thread, {"type": "message", "text": "ask for a chart"})
+        task = wait(peer("out", "submitted"), timeout=20)["task_id"]
+        wait(lambda e: e.get("type") == "done")
+        assert worker.claim_inbox()
+        send(thread, {"type": "message", "text": "hold the thread"})
+        assert busy.wait(15)
+
+        def add(number, text):
+            ref = [t["version"] for e in seen if e["type"] == "peer_tasks" for t in e["tasks"] if t["task_id"] == task][-1]
+            send(thread, {"type": "delivery_action", "action": "supplement", "request_id": number, "operation_id": number,
+                          "branch_id": "main", "task_id": task, "version": ref, "text": text})
+            assert wait(lambda e: e.get("type") == "delivery_action_result" and e["request_id"] == number)["result"] is True
+            assert [m["body"] for m in worker.claim_inbox()] == [text]
+
+        add("one", "only blue, no red")
+        worker.update(task, "input-required", "the template is red, follow it?")
+        add("two", "no template, stay with blue")
+        if progress:
+            worker.update(task, "working", "drawing the chart")
+        release.set()
+        wait(peer("in", "input-required"), timeout=20)
+        wait(lambda e: e.get("content") == "done", timeout=20)
+        [prompt] = prompts
+        order = [prompt.index(text) for text in ("follow it?", "only blue, no red", "Sent to it after", "no template, stay with blue")]
+        assert order == sorted(order)
+        assert not worker.has_mail()  # and what it tried to send against that was refused
+        assert "answer a question" not in prompt
+        if progress:
+            assert "drawing the chart" in prompt
+            assert prompt.count("only blue, no red") == prompt.count("no template, stay with blue") == 1
+    finally:
+        release.set()
+        script.shutdown()
+
+
+def test_person_can_finish_delegated_work_in_the_reopened_project(tmp_path, backends):
+    def reply(user, last, messages):
+        if last["role"] == "tool":
+            return "noted"
+        task = re.findall(r"task for you (\S+)", json.dumps(messages))[-1]
+        if "continue here" in user:
+            return "peer_task_update", {"task_id": task, "state": "completed", "text": "resumed result"}
+        return "peer_task_update", {"task_id": task, "state": "working", "text": "started"}
+
+    script = Script(reply)
+    try:
+        asker = PeerLink(os.environ["ASTRA_PEER_DB"])
+        asker.join("personal", "Lyra", path=tmp_path / "sessions/personal.json")
+        original = tmp_path / "worker"
+        worker, _, _, wait = start(original, script.server_port, "project", workdir=tmp_path,
+                                    ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(worker)
+        wait(lambda e: e.get("type") == "peer_tasks", timeout=40)
+        [project] = asker.peers()
+        task = asker.send("check both platforms", to=project["peer_id"])
+        assert task["version"]
+        wait(peer("out", "working"), timeout=20)
+        wait(lambda e: e.get("type") == "done")
+        _stop_protocol_backend(worker)
+        assert [r["state"] for r in asker.claim_inbox()] == ["working"]
+        reopened, _, _, wait = start(tmp_path / "again", script.server_port, "project", workdir=tmp_path,
+                                      AGENT_SESSION_DIR=str(original / "sessions"), ASTRA_TOOL_DISCLOSURE="full")
+        backends.append(reopened)
+        wait(lambda e: e.get("type") == "peer_tasks" and e.get("tasks"), timeout=40)
+        send(reopened, {"type": "message", "text": "continue here"})
+        assert wait(peer("out", "completed"), timeout=20)["task_id"] == task["task_id"]
+        results = [m for m in asker.claim_inbox() if m["state"] == "completed"]
+        assert [m["body"] for m in results] == ["resumed result"]
+        assert asker.unchecked()[0]["version"] == results[0]["version"]
+    finally:
+        script.shutdown()
+
+
+def test_an_unstarted_review_waits_if_an_interactive_turn_wins_the_race(tmp_path, backends):
+    # The inbox read runs on a thread. Stop it after taking the reminder, before admission.
+    gate = """
+import os, time
+from pathlib import Path
+from agent.runtime.peer_link import PeerLink
+take = PeerLink.take_review
+def pause(self):
+    review = take(self)
+    folder = Path(os.environ["REVIEW_GATE"])
+    if review and not (folder/"taken").exists():
+        (folder/"taken").touch()
+        limit = time.monotonic() + 20
+        while not (folder/"resume").exists() and time.monotonic() < limit:
+            time.sleep(.02)
+    return review
+PeerLink.take_review = pause
+runpy.run_module("agent.cli.backend", run_name="__main__")
+"""
+    busy, release = threading.Event(), threading.Event()
+
+    def reply(user, last, messages):
+        if "interactive turn" in user:
+            busy.set()
+            release.wait(20)
+            return "first"
+        return "reviewed"
+
+    script = Script(reply)
+    try:
+        home = tmp_path / "thread"
+        asker, worker = (PeerLink(os.environ["ASTRA_PEER_DB"]) for _ in range(2))
+        asker.join("personal", "Lyra", path=home / "sessions/personal.json")
+        worker.join("w", "worker")
+        task = asker.send("review this", to="worker")["task_id"]
+        worker.claim_inbox()
+        worker.update(task, "completed", "report")
+        [report] = asker.claim_inbox()
+        asker.request_review(task, report["version"], "from-phone")
+        asker.leave()
+        thread, _, _, wait = start(home, script.server_port, "personal", personal=True, bootstrap=gate,
+                                   REVIEW_GATE=str(tmp_path))
+        backends.append(thread)
+        limit = time.monotonic() + 30
+        while not (tmp_path / "taken").exists() and time.monotonic() < limit:
+            time.sleep(.02)
+        assert (tmp_path / "taken").exists()
+        send(thread, {"type": "message", "text": "interactive turn"})
+        assert busy.wait(10)
+        (tmp_path / "resume").touch()
+        # Observe the durable release while the interactive turn still owns the session.
+        with closing(sqlite3.connect(os.environ["ASTRA_PEER_DB"])) as db:
+            limit = time.monotonic() + 8
+            while time.monotonic() < limit:
+                if db.execute("SELECT pending FROM peer_operations WHERE operation_id='from-phone'").fetchone() == (1,):
+                    break
+                time.sleep(.02)
+            else:
+                pytest.fail("review was never released")
+        release.set()
+        wait(lambda e: e.get("content") == "reviewed", timeout=20)
+        wait(lambda e: e.get("type") == "done")
+        assert sum("The person asked you to review" in str(r["messages"][-1]) for r in script.requests) == 1
+    finally:
+        (tmp_path / "resume").touch()
+        release.set()
+        script.shutdown()
+
+
+def test_one_long_supplement_is_shared_by_the_whole_backlog_and_the_next_turn(tmp_path, backends):
+    from agent.runtime.token_estimator import estimate_messages_tokens
+
+    script = Script(lambda user, *_: "report received" if "FINAL_REPORT" in user else "back to chat")
+    try:
+        home = tmp_path / "thread"
+        asker, worker = (PeerLink(os.environ["ASTRA_PEER_DB"]) for _ in range(2))
+        asker.join("personal", "Lyra", path=home / "sessions/personal.json")
+        worker.join("w", "worker")
+        sent = asker.send("write the summary", to="worker")
+        task = sent["task_id"]
+        correction = "Keep this note. " + "图表只用蓝色，保留季度数据。" * 1100
+        asker.send(correction, task_id=task, version=sent["version"], operation_id="phone")
+        assert worker.claim_inbox()[-1]["body"] == correction
+        for i in range(12):
+            worker.update(task, "working", f"step-{i:02d}")
+        worker.update(task, "completed", "FINAL_REPORT")
+        asker.leave()
+
+        thread, _, _, wait = start(home, script.server_port, "personal", personal=True)
+        backends.append(thread)
+        wait(lambda e: e.get("content") == "report received", timeout=40)
+        wait(lambda e: e.get("type") == "done")
+        send(thread, {"type": "message", "text": "next turn"})
+        wait(lambda e: e.get("content") == "back to chat", timeout=20)
+        wait(lambda e: e.get("type") == "done")
+        # Inspect both actual conversation requests, independent of any extra summarization calls.
+        turns = [r["messages"] for r in script.requests
+                 if "reply on your task" in str(r["messages"][-1]["content"]) or "next turn" in str(r["messages"][-1]["content"])]
+        for messages in (turns[0], turns[-1]):
+            body = json.dumps(messages, ensure_ascii=False)
+            assert body.count("Keep this note.") == 1
+            assert correction in body
+            assert "step-00" in body and "step-11" in body and "FINAL_REPORT" in body
+            assert estimate_messages_tokens(messages) < 131072
+        assert "reply on your task" in str(turns[0][-1]["content"])
+        assert "next turn" in str(turns[-1][-1]["content"])
+    finally:
+        script.shutdown()
+
+
+def test_peer_notice_marks_only_a_clipped_live_preview_and_restores_the_report(tmp_path, backends):
+    home = tmp_path / "thread"
+    asker, worker = (PeerLink(os.environ["ASTRA_PEER_DB"]) for _ in range(2))
+    asker.join("personal", "Lyra", path=home / "sessions/personal.json")
+    worker.join("w", "worker")
+    task = asker.send("review the change", to="worker")["task_id"]
+    assert worker.claim_inbox()
+    exact = "文" * 4000
+    worker.update(task, "working", exact)
+    worker.update(task, "completed", exact + "END_OF_REPORT")
+    # The sender's original report and its replacement will arrive in the very same turn.
+    asker.send("revise the report", task_id=task, version=asker.unchecked()[0]["version"], operation_id="return-1")
+    assert worker.claim_inbox()
+    worker.update(task, "completed", "replacement report")
+    asker.leave()
+    script = Script(lambda *_: "noted")
+    try:
+        thread, _, _, wait = start(home, script.server_port, "personal", personal=True, ASTRA_UI_SURFACE="gui")
+        backends.append(thread)
+        progress = wait(peer("in", "working"), timeout=40)
+        report = wait(peer("in", "completed"), timeout=20)
+        assert progress["text"] == report["text"] == exact
+        assert not progress.get("truncated") and report.get("truncated") is True
+        assert "delivery_id" not in progress
+        newer = wait(lambda e: peer("in", "completed")(e) and e["text"] == "replacement report", timeout=20)
+        with closing(sqlite3.connect(os.environ["ASTRA_PEER_DB"])) as db:
+            ids = [row[0] for row in db.execute("SELECT delivery_id FROM peer_deliveries WHERE task_id=? ORDER BY last_seq",
+                                                (task,))]
+        assert report["task_id"] == newer["task_id"] == task
+        assert [report.get("delivery_id"), newer.get("delivery_id")] == ids and ids[0] != ids[1]
+        wait(lambda e: e.get("type") == "done")
+        assert "END_OF_REPORT" in str(script.requests[0]["messages"][-1])
+        _stop_protocol_backend(backends.pop())
+        thread, _, _, wait = start(tmp_path / "again", script.server_port, "personal", personal=True,
+                                   ASTRA_UI_SURFACE="gui", AGENT_SESSION_DIR=str(home / "sessions"))
+        backends.append(thread)
+        history = wait(lambda e: e.get("type") == "history" and e.get("messages"), timeout=40)
+        [restored] = [m for m in history["messages"] if "END_OF_REPORT" in str(m["content"])]
+        assert restored["role"] == "system" and restored["content"].startswith("PEER ← worker")
+        assert exact + "END_OF_REPORT" in restored["content"] and restored["content"].endswith("replacement report")
+    finally:
+        script.shutdown()

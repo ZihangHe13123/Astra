@@ -340,6 +340,11 @@ def _count_matches(
     return max(counted, fetched), False
 
 
+def _has_short_quoted_phrase(query: str) -> bool:
+    """A quoted one- or two-character literal must survive the fallback intact."""
+    return any(0 < len(phrase.replace("*", "").strip()) < 3 for phrase, _ in _LIKE_TOKEN.findall(query))
+
+
 def _like_alternatives(query: str) -> List[tuple[List[str], List[str]]]:
     """Read an FTS-style query as OR-alternatives of (required, excluded) substrings."""
     alternatives: List[tuple[List[str], List[str]]] = [([], [])]
@@ -902,15 +907,10 @@ class SessionRecall:
         if stale:
             return like("the full-text index is unavailable")
 
-        # Trigram tokenizer requires >= 3 chars per *search term* for MATCH.
-        # Strip FTS5 boolean operators (OR / NOT / AND) and quoted phrases
-        # before checking lengths so operators don't trigger LIKE fallback.
-        clean = query.strip()
-        _no_quotes = re.sub(r'"[^"]*"', ' ', clean)
-        _no_ops = re.sub(r'\b(?:OR|NOT|AND)\b', '', _no_quotes)
-        _no_ops = _no_ops.replace('*', '')
-        actual_terms = _no_ops.split()
-        if any(len(t) < 3 for t in actual_terms):
+        # A short quoted phrase also has no trigram. MATCH silently drops
+        # those alternatives or exclusions, even beside an indexed term.
+        if any(len(term) < 3 for required, excluded in _like_alternatives(query)
+               for term in (*required, *excluded)):
             return like("a query term is shorter than 3 characters, which the full-text index cannot match")
         # Strip FTS5 prefix operators that trigram doesn't support.
         query = query.replace("*", "")
@@ -1028,7 +1028,10 @@ class SessionRecall:
         rows, total = _run(alternatives) if alternatives else ([], (0, False))
         terms = tuple(term.lower() for required, _ in alternatives for term in required)
         results = SearchResults()
-        if not rows and len(alternatives) == 1 and len(alternatives[0][0]) > 1:
+        # Keep existing partial matches for older substring searches such as
+        # my "forecast". A short quoted phrase was previously handled by MATCH;
+        # accepting another term alone would discard the requested literal.
+        if not rows and len(alternatives) == 1 and len(alternatives[0][0]) > 1 and not _has_short_quoted_phrase(query):
             required, excluded = alternatives[0]
             rows, total = _run([([term], excluded) for term in required], prioritize=prefer_identifiers)
             if rows:

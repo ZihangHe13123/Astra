@@ -22,9 +22,12 @@ from agent.cli.images import message_display_text
 from agent.runtime import file_change_time, history_receipts as receipts
 from agent.runtime.conversation_branches import BranchConflict, ConversationBranches, checked_branch_id
 from agent.runtime.session_store import SessionStore
+from agent.runtime.utf8_text import utf8_values
 from agent.ui.reasoning import legacy_reasoning_text, reasoning_display_fields
 
-_VERSION = receipts.VERSION
+# Display changes invalidate saved rows even when the history itself has
+# not changed. Keep the shared source signatures used by wiki and skills.
+_VERSION = 7  # Rebuild older attachment labels that included URL parameters.
 _CHUNK = 64 * 1024
 
 
@@ -158,6 +161,8 @@ class _Projection:
         self.hidden = False
 
     def add(self, message: object) -> None:
+        # Match SessionStore replay, including legacy escaped filename bytes.
+        message = utf8_values(message)
         if not isinstance(message, dict):
             raise ValueError("Session message must be an object")
         raw_index = self.raw_count
@@ -200,7 +205,7 @@ class _Projection:
         if (message.get("_meta") or {}).get("type") == "reasoning_context" and not legacy_reasoning:
             return
         self.db.execute(f"UPDATE raw_{self.table} SET chat_position=? WHERE position=?", (position, raw_index))
-        payload = {"role": "system" if provenance in {"background_completion", "background_run"} else message["role"],
+        payload = {"role": "system" if provenance in {"peer_message", "background_completion", "background_run"} else message["role"],
                    "content": message_display_text(message.get("display_command", message.get("content", ""))),
                    "timestamp": message.get("timestamp"), "source_ref": reference}
         if legacy_reasoning:
@@ -291,9 +296,9 @@ class _JournalChanged(Exception):
 class _HashedJournal(io.RawIOBase):
     """Hash exactly the bytes supplied to the ordinary streaming text decoder."""
 
-    def __init__(self, source: io.FileIO, limit: int):
+    def __init__(self, source: io.FileIO, store: SessionStore):
         self.source = source
-        self.limit = limit
+        self.limit, self.warning = store.preview_size(os.fstat(source.fileno()))
         self.sha256 = hashlib.sha256()
         self.size = 0
         self.terminated = False
@@ -325,7 +330,7 @@ def _read_document(path: Path, db: sqlite3.Connection, staged: _Projection) -> d
     return value
 
 
-def _rebuild(store: SessionStore, db: sqlite3.Connection) -> _IndexState:
+def _rebuild(store: SessionStore, db: sqlite3.Connection) -> tuple[_IndexState, str]:
     current, staged = _Projection(db, "messages"), _Projection(db, "staged")
     current.reset()
     baseline = store.snapshot_path if store.snapshot_path.exists() else store.legacy_path
@@ -334,10 +339,12 @@ def _rebuild(store: SessionStore, db: sqlite3.Connection) -> _IndexState:
         current.adopt(staged)
     offset: int | None = None
     digest: str | None = None
+    warning = ""
     if store.jsonl_path.exists():
         with io.FileIO(store.jsonl_path, "r") as source, io.TextIOWrapper(
-                io.BufferedReader(journal := _HashedJournal(source, store.committed_size(os.fstat(source.fileno())))),
+                io.BufferedReader(journal := _HashedJournal(source, store)),
                 encoding="utf-8") as handle:
+            warning = journal.warning
             reader = _JSONStream(handle, lines=True)
             complete = False
             while reader.peek():
@@ -373,7 +380,7 @@ def _rebuild(store: SessionStore, db: sqlite3.Connection) -> _IndexState:
         current.adopt(staged)
     staged.reset()
     header_has_messages = None if header is None and store.header_path.exists() else "messages" in (header or {})
-    return _IndexState(current.total, current.raw_count, current.hidden, offset, digest, header_has_messages)
+    return _IndexState(current.total, current.raw_count, current.hidden, offset, digest, header_has_messages), warning
 
 
 def _cache_path(store: SessionStore, *, version: int = _VERSION) -> Path:
@@ -566,7 +573,7 @@ def _advance(store: SessionStore, db: sqlite3.Connection, previous: str, state: 
 
 
 def _refresh(store: SessionStore, db: sqlite3.Connection, row: tuple | None,
-             sources: receipts.Sources) -> _IndexState:
+             sources: receipts.Sources) -> tuple[_IndexState, str]:
     if row:
         db.execute("SAVEPOINT history_append")
         try:
@@ -577,7 +584,7 @@ def _refresh(store: SessionStore, db: sqlite3.Connection, row: tuple | None,
             db.execute("ROLLBACK TO history_append")
         db.execute("RELEASE history_append")
         if state is not None:
-            return state
+            return state, ""
     return _rebuild(store, db)
 
 
@@ -594,11 +601,13 @@ def _read_page(store: SessionStore, path: Path, *, before: int | None, limit: in
             try:
                 changed, revision, reading = _check_sources(store, db, sources, row[0] if row else None)
                 if changed or not row or row[0] != signature:
-                    state = _refresh(store, db, None if changed else row, sources)
+                    state, warning = _refresh(store, db, None if changed else row, sources)
                     total = state.total
                     db.execute("INSERT OR REPLACE INTO metadata VALUES (1,?,?,?,?,?,?,?)", (signature, *state))
                 else:
-                    total = row[1]
+                    total, warning = row[1], ""
+                if sources.journal is None and sources.header is not None:
+                    warning = store.missing_journal_warning()
             except (FileNotFoundError, _JournalChanged):
                 # A snapshot/legacy baseline may remain after the journal
                 # disappeared. Recompute the entire source generation.
@@ -630,7 +639,11 @@ def _read_page(store: SessionStore, path: Path, *, before: int | None, limit: in
             if stale:
                 db.rollback()
                 continue
-            db.commit()
+            if warning:
+                # A partial projection must not become a complete warm-cache hit.
+                db.rollback()
+            else:
+                db.commit()
             return {"messages": messages, "before": start, "has_more": start > 0, "total": total,
-                    "revision": revision, **target}
+                    "revision": revision, **target, **({"warning": warning} if warning else {})}
     raise OSError("Session changed while loading history; retry the page")

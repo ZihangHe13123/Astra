@@ -15,7 +15,9 @@ type Source = Pick<SessionState, "busy" | "approvals" | "questions" | "tools" | 
 
 /** The calls and the question the person has not answered yet; a question to answer later keeps nothing waiting. */
 export function askingOf(state: Pick<SessionState, "approvals" | "questions">): Asking | undefined {
-  const approvals = new Set(state.approvals.map(approval => String(approval.call_id || "")).filter(Boolean));
+  // An independent worker can reuse a foreground call id. Its card still counts in workState.
+  const approvals = new Set(state.approvals.filter(approval => approval.owner_task !== "")
+    .map(approval => String(approval.call_id || "")).filter(Boolean));
   const question = state.questions.some(question => question.state !== "pending");
   return approvals.size || question ? { approvals, question } : undefined;
 }

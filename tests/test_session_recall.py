@@ -771,3 +771,42 @@ def test_browse_reports_how_many_sessions_exist(monkeypatch, tmp_path):
     result, everything = call(limit=20)
     assert everything["returned"] == everything["total_sessions"] == 5
     assert "partial" not in everything and not result.get("partial")
+
+
+@pytest.mark.parametrize("mode", ["legacy", "hybrid"])
+@pytest.mark.parametrize(("query", "expected", "indexed"), [
+    ('"面"', [0, 2, 3], False),
+    ('"面试"', [0, 2], False),
+    ('"AI"', [1, 2], False),
+    ('"面试官"', [2], True),
+    ('"面试" OR "AI"', [0, 1, 2], False),
+    ('"面试官" OR "AI"', [1, 2], False),
+    ('"面试官" NOT "AI"', [], False),
+    ('"AI" NOT "面试"', [1], False),
+    ('"AI" AND "面试"', [2], False),
+    ('"AI" "天气"', [], False),
+    ('"AI" AND "天气"', [], False),
+    ('"AI" forecast', [], False),
+    ('"面试" NOT "AI" forecast', [], False),
+    ('"AI" NOT "面试" OR "天气"', [1, 4], False),
+    ('"OR"', [5], False),
+])
+def test_quoted_search_terms_keep_exact_boolean_semantics(monkeypatch, tmp_path, mode, query, expected, indexed):
+    monkeypatch.setenv("ASTRA_SESSION_SEARCH_MODE", mode)
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    with closing(recall):
+        sid = recall.create_session("phrases")
+        texts = ["明天面试", "ai lab", "面试官讨论 AI", "面向新手的考试", "天气", "OR"]
+        ids = [recall.log_message(sid, "user", text, timestamp=1000 + i) for i, text in enumerate(texts)]
+        expected_ids = {ids[i] for i in expected}
+        direct = recall.search(query, window=0, limit=10)
+        assert {row["message_id"] for row in direct} == expected_ids
+        assert direct.matching == ("fts" if indexed else "substring")
+        _, result = call(query=query, window=0, limit=10)
+        assert {row["message_id"] for row in result["results"]} == expected_ids
+        assert result["total_matches"] == len(expected_ids)
+        if not indexed:
+            assert result["matching"] == "substring" and "any one of them" not in result["matching_note"]
+        hidden = recall.search(query, hide={ids[2]}, window=1, limit=10)
+        assert hidden.total == len(expected_ids - {ids[2]})
+        assert all(item["id"] != ids[2] for hit in hidden for item in hit["window_context"])

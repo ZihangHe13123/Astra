@@ -1,8 +1,10 @@
 import base64
 import binascii
+import codecs
 import quopri
 import re
 import unicodedata
+from email.errors import HeaderParseError
 from email.header import decode_header
 from email.utils import collapse_rfc2231_value, decode_params, unquote
 from html.parser import HTMLParser
@@ -12,6 +14,9 @@ from .models import BodyPart
 
 _SExpression: TypeAlias = bytes | int | None | list["_SExpression"]
 _MAX_BODYSTRUCTURE_DEPTH = 100
+_ENCODED_WORD = re.compile(rb"=\?[^?\s]+\?[bBqQ]\?[^?\r\n]*\?=")
+MALFORMED_BODYSTRUCTURE = "BODYSTRUCTURE could not be parsed"
+MALFORMED_BASE64 = "body base64 transfer encoding was malformed"
 _WINDOWS_UNSAFE_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
@@ -197,7 +202,9 @@ def _collect_parts(node: list[_SExpression], *, prefix: str, output: list[BodyPa
     parameters = _parameter_map(node[2])
     charset = parameters.get("charset", "")
     transfer_encoding = _as_text(node[5]).lower()
-    encoded_size = node[6] if isinstance(node[6], int) else 0
+    encoded_size = node[6]
+    if not isinstance(encoded_size, int):
+        raise MailProtocolError("BODYSTRUCTURE leaf size is invalid")
 
     if media_type == "text":
         extension_start = 8
@@ -255,30 +262,63 @@ def _parameter_map(value: _SExpression) -> dict[str, str]:
     return result
 
 
+def _decode_bytes(data: bytes, charset: str = "") -> str:
+    if not charset or charset.lower() == "unknown-8bit":
+        for codec in ("utf-8", "gb18030"):
+            try:
+                return data.decode(codec)
+            except UnicodeDecodeError:
+                continue
+        return data.decode("utf-8", errors="replace")
+    # Many senders label GB18030 extensions as GB2312 or GBK.
+    codec = codecs.lookup(charset).name
+    return data.decode("gb18030" if codec in {"gb2312", "gbk"} else codec, errors="replace")
+
+
 def _as_text(value: _SExpression) -> str:
     if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
+        return _decode_bytes(value)
     if isinstance(value, int):
         return str(value)
     return ""
 
 
-def _decode_mime_header(value: str) -> tuple[str, tuple[str, ...]]:
-    fragments: list[str] = []
+def _decode_mime_header(value: str | bytes) -> tuple[str, tuple[str, ...]]:
+    raw = value if isinstance(value, bytes) else value.encode("utf-8")
+    raw = re.sub(rb"\r?\n(?=[ \t])", b"", raw)  # Unfold only actual continuation lines.
     warnings: list[str] = []
-    try:
-        decoded = decode_header(value)
-    except (LookupError, ValueError):
-        return value, ("MIME header could not be decoded",)
-    for fragment, charset in decoded:
-        if isinstance(fragment, str):
-            fragments.append(fragment)
-            continue
-        codec = charset or "ascii"
+    parts: list[tuple[bytearray, str]] = []
+    end = 0
+    # Give decode_header only ASCII encoded words. Its splitlines() treats
+    # 0x85 inside an ordinary UTF-8 or GB18030 character as a line boundary.
+    for word in _ENCODED_WORD.finditer(raw):
         try:
-            fragments.append(fragment.decode(codec, errors="replace"))
-        except LookupError:
-            fragments.append(fragment.decode("utf-8", errors="replace"))
+            data, charset = decode_header(word[0].decode("ascii"))[0]
+            if not charset or not isinstance(data, bytes) or not data:
+                raise HeaderParseError("Empty or invalid encoded word")
+        except (HeaderParseError, ValueError):
+            # Keep a malformed word in the plain span without losing its neighbours.
+            warnings.append("MIME header could not be decoded")
+            continue
+        plain = raw[end:word.start()]
+        if plain and (not end or not plain.isspace()):
+            parts.append((bytearray(plain), ""))
+        # RFC 2047 ignores whitespace between encoded words. Join adjacent
+        # bytes of the same charset before decoding a possibly split character.
+        if parts and parts[-1][1] == charset:
+            parts[-1][0].extend(data)
+        else:
+            parts.append((bytearray(data), charset))
+        end = word.end()
+    if end < len(raw):
+        parts.append((bytearray(raw[end:]), ""))
+
+    fragments: list[str] = []
+    for payload, charset in parts:
+        try:
+            fragments.append(_decode_bytes(bytes(payload), charset))
+        except (LookupError, ValueError):
+            fragments.append(_decode_bytes(bytes(payload)))
             warnings.append("MIME header used an unknown charset")
     return "".join(fragments), tuple(warnings)
 
@@ -307,7 +347,7 @@ def _decode_transfer(
                     decoded = b""
                 else:
                     return decoded, ("body base64 transfer encoding was truncated",)
-            return b"", ("body base64 transfer encoding was malformed",)
+            return b"", (MALFORMED_BASE64,)
     if encoding == "quoted-printable":
         return quopri.decodestring(payload), ()
     if encoding in {"", "7bit", "8bit", "binary"}:
@@ -334,12 +374,11 @@ def _decode_text_part_with_warnings(
     decoded_truncated = max_decoded_bytes is not None and len(decoded) > max_decoded_bytes
     if max_decoded_bytes is not None:
         decoded = decoded[:max_decoded_bytes]
-    charset = part.charset or "utf-8"
     try:
-        text = decoded.decode(charset, errors="replace")
-    except LookupError:
-        text = decoded.decode("utf-8", errors="replace")
-        warnings.append("body used an unknown charset; UTF-8 replacement was used")
+        text = _decode_bytes(decoded, part.charset)
+    except (LookupError, ValueError):
+        text = _decode_bytes(decoded)
+        warnings.append("body used an unknown charset; automatic decoding was used")
     if part.content_type == "text/html":
         parser = _TextExtractor()
         parser.feed(text)

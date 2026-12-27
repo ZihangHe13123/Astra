@@ -327,8 +327,7 @@ class TestBrowserExtract:
 
     def test_extract_empty_url(self, registry_with_backend):
         result = run(registry_with_backend.execute("browser_extract", {"url": ""}))
-        out = result.get("output", "") + result.get("error", "")
-        assert "url is required" in out
+        assert "url is required" in result["error"] and not result["output"]
 
 
 # ---------------------------------------------------------------------------
@@ -519,11 +518,8 @@ class TestWslExtractFactories:
         )
         result = run(reg.execute("browser_open", {"url": "https://example.com", "extract": True}))
         assert not result.get("error")
-        # echo produces <200 chars so the fallback ladder escalates past static;
-        # either "Extracted" (static rung) or the fallback error is acceptable —
-        # the point is the factory backend integration does not crash.
         out = result["output"]
-        assert "Extracted" in out or "All extraction rungs failed" in out
+        assert "Extracted" in out and "example.com" in out
 
     def test_browser_status_through_factory(self, tmp_path):
         """browser_status runs without error through factory-created backend."""

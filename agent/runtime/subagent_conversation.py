@@ -18,6 +18,7 @@ from .instance_lock import InstanceLock
 from .compacted_results import journal_groups
 from .session_journal import SessionWriteConflict, session_journal
 from .session_store import SessionStore
+from .utf8_text import utf8_values
 
 
 class ConversationCorrupt(ValueError):
@@ -154,7 +155,7 @@ class SubagentConversation:
                         raise ConversationCorrupt(f"line {line_number}: {exc}") from exc
                     needs_newline = not complete
                     offset += len(line)
-        self._messages = messages
+        self._messages = utf8_values(messages)
         self._state = state
         self._torn_offset = torn_offset
         self._needs_newline = needs_newline
@@ -192,7 +193,7 @@ class SubagentConversation:
             self._read()
         # Snapshot before comparisons/serialization so callers cannot mutate the
         # cached baseline by retaining references to their own messages/state.
-        saved_messages = deepcopy(messages)
+        saved_messages = utf8_values(deepcopy(messages))
         saved_state = deepcopy(state)
         _validate_messages(saved_messages)
         if not isinstance(saved_state, dict):
@@ -205,7 +206,7 @@ class SubagentConversation:
             index += 1
         event = {"type": "subagent_checkpoint", "version": 1, "index": index,
                  "messages": saved_messages[index:], "state": saved_state}
-        encoded = (json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        encoded = (json.dumps(event, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8", "backslashreplace")
         path = self.store.jsonl_path
         path.parent.mkdir(parents=True, exist_ok=True)
         new_file = not path.exists()
@@ -220,7 +221,7 @@ class SubagentConversation:
                     handle.write(b"\n")
                 if archives:
                     for record in journal_groups(self.store, archives):
-                        handle.write(record.encode("utf-8") + b"\n")
+                        handle.write(record.encode("utf-8", "backslashreplace") + b"\n")
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())

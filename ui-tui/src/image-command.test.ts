@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   formatImageInputDisplay,
-  normalizeImageInputValue,
+  insertImageInputValue,
   parseImageInput,
+  pastedImages,
+  reconcileImageInput,
   resolveImageInputSubmitText,
-  shouldNormalizeImageInputValue,
-  updateImageInputValue,
-  normalizeMultilineInputValue,
 } from "./image-command.js";
 
 assert.deepEqual(
@@ -36,80 +38,43 @@ assert.deepEqual(
 assert.deepEqual(parseImageInput("hello.png is a file name in text"), null);
 assert.deepEqual(parseImageInput("/image"), null);
 
-assert.equal(
-  formatImageInputDisplay(
-    "D:\\测试资料\\图片\\first.pngD:\\测试资料\\图片\\second.png",
-  ),
-  "[Image #1] [Image #2]",
-);
-
-assert.equal(
-  formatImageInputDisplay(
-    "/image D:\\测试资料\\图片\\first.pngD:\\测试资料\\图片\\second.png 分析这两张图",
-  ),
-  "分析这两张图\n[Image #1] [Image #2]",
-);
-
-assert.equal(formatImageInputDisplay("hello.png is a file name in text"), null);
-
-const normalized = normalizeImageInputValue(
-  "D:\\images\\first.pngD:\\images\\second.png",
-);
-assert.deepEqual(normalized, {
-  displayText: "[Image #1] [Image #2]",
-  attachments: [
-    { label: "[Image #1]", path: "D:\\images\\first.png" },
-    { label: "[Image #2]", path: "D:\\images\\second.png" },
-  ],
-});
-
-assert.equal(
-  resolveImageInputSubmitText("[Image #1] [Image #2] 分析这两张图", normalized?.attachments ?? []),
-  "D:\\images\\first.png D:\\images\\second.png 分析这两张图",
-);
-
-const appended = updateImageInputValue("[Image #1] D:\\images\\second.png", [
-  { label: "[Image #1]", path: "D:\\images\\first.png" },
-]);
-assert.deepEqual(appended, {
-  displayText: "[Image #1] [Image #2]",
-  attachments: [
-    { label: "[Image #1]", path: "D:\\images\\first.png" },
-    { label: "[Image #2]", path: "D:\\images\\second.png" },
-  ],
-});
-
-assert.equal(
-  resolveImageInputSubmitText(`${appended.displayText} 逐个分析`, appended.attachments),
-  "D:\\images\\first.png D:\\images\\second.png 逐个分析",
-);
-
-assert.deepEqual(
-  updateImageInputValue("[Image #1] [Image #2", appended.attachments),
-  {
-    displayText: "[Image #1]",
-    attachments: [{ label: "[Image #1]", path: "D:\\images\\first.png" }],
-  },
-);
-
-assert.equal(
-  shouldNormalizeImageInputValue("[Image #1] 读取", [{ label: "[Image #1]", path: "D:\\images\\first.png" }]),
-  false,
-);
-
-assert.equal(
-  shouldNormalizeImageInputValue("[Image #1] D:\\images\\second.png", [
-    { label: "[Image #1]", path: "D:\\images\\first.png" },
-  ]),
-  true,
-);
-
-assert.equal(
-  shouldNormalizeImageInputValue("[Image #1] [Image #2", appended.attachments),
-  true,
-);
-
-assert.equal(
-  normalizeMultilineInputValue("第一行\r\n第二行\n\n第三行"),
-  "第一行 / 第二行 / 第三行",
-);
+const workspace = mkdtempSync(join(tmpdir(), "astra-image-"));
+try {
+  const [first, second] = process.platform === "win32"
+    ? [join(workspace, "first  image.PNG"), join(workspace, "second.jpg")]
+    : [String.raw`D:\cards\first  image.PNG`, String.raw`D:\cards\second.jpg`];
+  for (const name of [first, second, "real.png"]) writeFileSync(resolve(workspace, name), "test");
+  assert.deepEqual(pastedImages(first + second, workspace), [first, second]);
+  assert.deepEqual(pastedImages(`"${first}" "${second}"`, workspace), [first, second]);
+  assert.equal(parseImageInput("/reset /tmp/first.png"), null);
+  const question = "  对比  第一张和第二张。  ";
+  const initial = insertImageInputValue(question, first, 3, [], workspace);
+  const both = insertImageInputValue(initial.value, second, initial.cursor, initial.attachments, workspace);
+  assert.equal(both.value, "[Image #1] [Image #2] " + question);
+  assert.equal(resolveImageInputSubmitText(both.value, both.attachments), `${first} ${second} ${question}`);
+  assert.equal(formatImageInputDisplay(`${first} ${second} ${question}`, [first, second]),
+    question + "\n[Image #1] [Image #2]");
+  const single = insertImageInputValue("", first, 0, [], workspace);
+  const replacement = reconcileImageInput(single.value, "other text", single.attachments);
+  assert.deepEqual(replacement, { displayText: "other text", attachments: [] });
+  const changed = reconcileImageInput(single.value, "[Ima你好ge #1]", single.attachments);
+  assert.deepEqual(changed, { displayText: "你好", attachments: [] });
+  const edited = reconcileImageInput(both.value, both.value.replace("[Image #2]", "[Image #2"), both.attachments);
+  assert.equal(edited.displayText, "[Image #1] " + question);
+  assert.deepEqual(edited.attachments, initial.attachments);
+  for (const value of ["https://example.com/a.png", "http://example.com/a.png", "file:///tmp/m.jpg", "BUG: icon.png",
+    "real.png is a file", "show real.png", "missing.png", 'do not send "real.png"', "a  b", "/image real.png"]) {
+    assert.deepEqual(pastedImages(value, workspace), []);
+    assert.equal(formatImageInputDisplay(value), null);
+    assert.deepEqual(insertImageInputValue("ab", value, 1, [], workspace),
+      { value: "a" + value + "b", cursor: value.length + 1, attachments: [] });
+  }
+  assert.deepEqual(pastedImages("real.png", workspace), ["real.png"]);
+  assert.deepEqual(pastedImages('"real.png" "missing.jpg"', workspace), []);
+  assert.deepEqual(pastedImages(String.raw`\\server\share\a.png`, workspace), []);
+  const literal = insertImageInputValue("literal [Image #1]", "real.png", 0, [], workspace);
+  assert.equal(resolveImageInputSubmitText(literal.value, literal.attachments), "real.png literal [Image #1]");
+  assert.equal(resolveImageInputSubmitText("  one\n    second   line\n", []), "  one\n    second   line\n");
+} finally {
+  rmSync(workspace, { recursive: true, force: true });
+}

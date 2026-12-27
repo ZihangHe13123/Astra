@@ -9,15 +9,16 @@ import { responseControlsBusy, responseOperationActive, type ResponseSource, typ
 import { EarlierResponseVersions, type ResponseControls } from "./response-versions.js";
 import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
-import { PERSONAL_NAME, channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
+import { PERSONAL_NAME, channelSessionLabel, type CommandDescription, type CreateSessionOptions, type DesktopEvent, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
 import { Details, PlanProgress, type Panel } from "./details.js";
 import { docPathFromTool, latestDoc } from "./doc-preview.js";
 import { modelConnection } from "./model-connection.js";
+import { HistoryBanner, readHistory, prependHistory, previewWarning, type HistoryPreview } from "./history-preview.js";
 import { SessionMenu, SessionActionDialog, type SessionAction } from "./session-actions.js";
 import { modeCommand, modeChoices, modeName, modePhrase, localCommandEntry } from "../local-mode.js";
 import type { ChangeTarget } from "./change-navigation.js";
-import { migrateBlankDraft } from "./drafts.js";
+import { clearSubmittedDraft, composerDraft, composerMessage, migrateBlankDraft, pastedAttachments } from "./drafts.js";
 import { ToolPreparation } from "./tool-preparation.js";
 import { SessionLogPanel, sameSource, recordChatSource, supportsSessionLog, type LogTarget, type SessionLogRecord, type SourceRef } from "./session-log.js";
 import { MessageList, type OpenPanel, type Recovery } from "./messages.js";
@@ -68,7 +69,7 @@ function App() {
   const selectedRuntime = useRef(active);
   selectedRuntime.current = active;
   const [history, setHistory] = useState<SessionEntry[]>([]);
-  const [preview, setPreview] = useState<any>();
+  const [preview, setPreview] = useState<HistoryPreview>();
   const previewChannel = channelSessionLabel(preview?.session_id);
   const [missing, setMissing] = useState<{ session: string; mode: string; folder: string }>();
   const [workspace, setWorkspace] = useState("");
@@ -119,20 +120,21 @@ function App() {
   const scrolledTop = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  const loaded = useRef(false);
+  const [loaded, setLoaded] = useState(false);
   const earlyEvents = useRef<Record<string, any[]>>({});
   const retriedFolders = useRef(new Set<string>());
   const pendingFolderRetries = useRef(new Map<string, Pick<SessionState, "session" | "mode" | "workspace">>());
   const createRef = useRef<(options: CreateSessionOptions) => Promise<SessionState | undefined>>();
   const historyRequest = useRef(0);
-  const [sending, setSending] = useState(false);
-  const [opening, setOpening] = useState(false);
+  const [submitting, setSubmitting] = useState<string>();
+  const sending = submitting !== undefined;
+  const [selecting, setSelecting] = useState(false);
   const fail = useCallback((e: unknown) => setToast(e instanceof Error ? e.message : String(e)), []);
   const state = states[active];
   const approvalTier = state?.approvalTier ?? "manual";
   const approvalLabel = (approvalTierChoices.find(choice => choice.tier === approvalTier) ?? approvalTierChoices[0]).label;
   const missingPreview = missing?.session === preview?.session_id && missing?.mode === preview?.mode ? missing : undefined;
-  const logCandidate = preview ? { name: preview.session_id as string, mode: preview.mode as string } : state && !state.isDraft ? { name: state.session, mode: state.mode } : undefined;
+  const logCandidate = preview ? { name: preview.session_id, mode: preview.mode } : state && !state.isDraft ? { name: state.session, mode: state.mode } : undefined;
   const logSession = logCandidate?.name && supportsSessionLog(logCandidate.mode) ? logCandidate : undefined;
   const responseVersions = state?.responseVersions;
   const responsePending = responseOperationActive(state);
@@ -150,7 +152,7 @@ function App() {
   useEffect(() => {
     logNavigation.current++; setChatLocation(undefined); setOlderLoading(false);
     setPanel(old => old === "logs" ? undefined : old);
-    setPreview((old: any) => old?.locatedFromRuntime === active ? undefined : old);
+    setPreview(old => old?.locatedFromRuntime === active ? undefined : old);
   }, [active, state?.branchId, responseVersions?.revision]);
   // The local mode belongs to the installation, so every live backend reports the same one. A page
   // without its own backend (a blank draft or a history preview) can still offer it.
@@ -170,13 +172,12 @@ function App() {
     setPanel("files");
   }, [newestDoc?.path, newestDoc?.index]);
   const leaveDoc = () => { if (docTarget) leftDoc.current = docTarget.path; };
-  const key = preview ? `${preview.mode}:${preview.session_id}` : state && !state.isDraft ? `${state.mode}:${state.session}` : `new:${state?.workspace || workspace}`;
+  const { key, draft, files, ready } = composerDraft(loaded ? prefs : undefined, workspace, state, preview, submitting);
+  const opening = !ready || selecting;
   const move = state?.info.gui_move_status;
   const moveAction = (action: string) => {
     if (state && move) void window.astra.send(state.id, { type: "gui_move_action", move_id: move.move_id, action }).catch(fail);
   };
-  const draft = prefs.drafts[key] || "";
-  const files = prefs.attachments[key] || [];
   const hasAppshot = !!state?.info.gui_appshot?.attachments?.length;
   const [listed, setListed] = useState(0);
   const refresh = useCallback(() => { setListed(n => n + 1); void window.astra.query("sessions").then(setHistory).catch(fail); }, []);
@@ -200,14 +201,13 @@ function App() {
     return { ...projectEvent(runtime, event), revision };
   };
   useEffect(() => {
-    const buffered: any[] = [];
+    let buffered: DesktopEvent[] | undefined = [];
     const apply = (events: any[]) => setStates(old => {
       const next = { ...old };
       for (const message of events) {
         if (message.locatePersonal) { setPersonalTarget("followup:" + message.locatePersonal); continue; }
         if (message.refresh) { refresh(); continue; }
         if (message.appshot) { setNativeCapture(message.appshot); continue; }
-        if (message.link) { setMacOffline(message.link === "offline"); continue; }
         if (message.opened) {
           // Started by the background host, not by this window: join what arrived before it was known.
           let current = next[message.opened.id]?.revision > message.opened.revision ? next[message.opened.id] : message.opened;
@@ -236,10 +236,22 @@ function App() {
       }
       return next;
     });
-    const stop = window.astra.onEvents(events => { if (!loaded.current) buffered.push(...events); else apply(events); });
+    const stop = window.astra.onEvents(events => {
+      // Reachability is about the connection itself. It must be visible even before the first snapshot.
+      const updates = events.filter(message => {
+        if (!("link" in message)) return true;
+        setMacOffline(message.link === "offline");
+        return false;
+      });
+      if (buffered) buffered.push(...updates);
+      else if (updates.length) apply(updates);
+    });
     void window.astra.bootstrap().then(boot => {
       setStates(Object.fromEntries(boot.sessions.map(s => [s.id, s]))); setActive(boot.active); setWorkspace(boot.workspace); setNativeCapture(boot.appshot); setPrefs(migrateBlankDraft(boot.preferences, boot.workspace));
-      loaded.current = true; if (buffered.length) apply(buffered); refresh();
+      if (buffered?.length) apply(buffered);
+      buffered = undefined;
+      setLoaded(true);
+      refresh();
       if (boot.notice) setToast(boot.notice);
       if (boot.locatePersonal) setPersonalTarget("followup:" + boot.locatePersonal);
       if (!boot.active && boot.preferences.lastSession) void create(boot.preferences.lastSession).catch(fail);
@@ -250,14 +262,15 @@ function App() {
   useLayoutEffect(() => { document.documentElement.dataset.theme = prefs.theme; }, [prefs.theme]);
   const theme = useTheme();
   useEffect(() => {
-    if (!loaded.current) return;
+    if (!loaded) return;
     const timer = setTimeout(() => { void window.astra.preferences(prefs).catch(fail); }, 250);
     return () => clearTimeout(timer);
-  }, [prefs]);
+  }, [loaded, prefs]);
   useEffect(() => {
-    const flush = () => { if (loaded.current) window.astra.flushPreferences(prefsRef.current); };
+    if (!loaded) return;
+    const flush = () => window.astra.flushPreferences(prefsRef.current);
     window.addEventListener("beforeunload", flush); return () => window.removeEventListener("beforeunload", flush);
-  }, []);
+  }, [loaded]);
   useEffect(() => {
     const listener = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
@@ -311,19 +324,31 @@ function App() {
   const showHistory = (name: string, mode: string, deselect: boolean, branch_id?: string) => {
     const request = ++historyRequest.current;
     setHistoryLoading(true);
-    void window.astra.query("history", { name, mode, branch_id }).then(page => {
+    void readHistory({ name, mode, branch_id }).then(page => {
       if (request !== historyRequest.current) return;
+      if (branch_id) {
+        if (page.session_id !== name || page.mode !== mode || page.branch_id !== branch_id) {
+          throw new Error("对话已切换回复分支，请在原分支查看。");
+        }
+        setModal(undefined); setPanel(undefined);
+      }
       if (deselect) { setActive(""); void window.astra.select("").catch(fail); }
       setPreview({ ...page, request }); setHistoryLoading(false);
-    }).catch(e => { if (request === historyRequest.current) { setHistoryLoading(false); fail(e); } });
+    }).catch(e => {
+      if (request !== historyRequest.current) return;
+      setHistoryLoading(false);
+      fail(branch_id ? "无法打开原回复版本，请检查对话是否仍在、是否已切换回复分支。" : e);
+    });
   };
   const create = async (options: CreateSessionOptions = {}) => {
+    const warning = previewWarning(preview, options.session, options.mode);
+    if (warning) throw new Error(warning);
     if (options.session && channelSessionLabel(options.session)) {
       showHistory(options.session, options.mode || "work", true);
       return;
     }
     const request = ++historyRequest.current;
-    setOpening(true);
+    setSelecting(true);
     try {
     const rt = await window.astra.create({ workspace, ...options });
     if ("missingWorkspace" in rt) {
@@ -344,7 +369,7 @@ function App() {
     const sessionKey = `${options.mode || "work"}:${options.session || rt.session}`;
     if (options.session || rt.session) setPrefs(old => ({ ...old, workspaces: { ...old.workspaces, [sessionKey]: options.workspace || workspace } }));
     return rt;
-    } finally { setOpening(false); }
+    } finally { setSelecting(false); }
   };
   createRef.current = create;
   const ensureSession = async () => {
@@ -371,10 +396,10 @@ function App() {
     requestAnimationFrame(() => input.current?.focus());
   };
   useEffect(() => {
-    if (!loaded.current || active || preview || captureStarting.current || !nativeCapture.enabled || nativeCapture.connection !== "connected") return;
+    if (!loaded || active || preview || captureStarting.current || !nativeCapture.enabled || nativeCapture.connection !== "connected") return;
     captureStarting.current = true;
     void create().catch(fail).finally(() => { captureStarting.current = false; });
-  }, [active, preview, nativeCapture.connection, nativeCapture.enabled, workspace]);
+  }, [loaded, active, preview, nativeCapture.connection, nativeCapture.enabled, workspace]);
   const select = (id: string, refused: (error: unknown, request: number) => void = fail) => { const request = ++historyRequest.current; setChatLocation(undefined); setActive(id); setPreview(undefined); setMissing(undefined); setHistoryLoading(false); void window.astra.select(id).catch(error => refused(error, request)); };
   const send = async (command: UIEvent) => {
     try {
@@ -525,8 +550,8 @@ function App() {
     let submittedRuntime = "";
     if (responsePending || state && responseRequest.current.has(state.id)) { fail("回复版本操作进行中，草稿已保留；请完成或停止后再发送。"); return; }
     if (!preview && ["moving", "recover"].includes(move?.phase)) { fail("请先完成移动或恢复，草稿已保留。"); return; }
-    if (sending || (!draft.trim() && !files.length && !hasAppshot)) return;
-    setSending(true);
+    if (opening || sending || (!draft.trim() && !files.length && !hasAppshot)) return;
+    setSubmitting(key);
     try {
       const target = !state || preview ? await create(preview ? { session: preview.session_id, mode: preview.mode, workspace: openingFolder(history, prefs.workspaces, workspace, preview.session_id, preview.mode) } : { workspace }) : state;
       if (!target) return;
@@ -537,28 +562,23 @@ function App() {
         attachments: { ...old.attachments, [submittedKey]: files } }));
       if (draft.trim().startsWith("/") && !files.length) { if (await command(draft.trim(), target) === false) return; }
       else {
-        const text = [draft.trim(), ...files.map(p => `"${p.replaceAll('"', '\\"')}"`)].filter(Boolean).join("\n");
-        await window.astra.send(target.id, { type: "message", text, submission_id: crypto.randomUUID() });
+        await window.astra.send(target.id, { type: "message", ...composerMessage(draft, files), submission_id: crypto.randomUUID() });
         if (!prefs.titles[`${target.mode}:${target.session}`]) setPrefs(old => ({ ...old, workspaces: { ...old.workspaces, [`${target.mode}:${target.session}`]: target.workspace }, titles: { ...old.titles, [`${target.mode}:${target.session}`]: autoTitle(draft) } }));
       }
-      setPrefs(old => ({ ...old, drafts: { ...old.drafts, [key]: old.drafts[key] === draft ? "" : old.drafts[key],
-        [submittedKey]: old.drafts[submittedKey] === draft ? "" : old.drafts[submittedKey] } }));
-      setPrefs(old => ({ ...old, attachments: { ...old.attachments, [key]: (old.attachments[key] || []).filter(p => !files.includes(p)),
-        [submittedKey]: (old.attachments[submittedKey] || []).filter(p => !files.includes(p)) } })); setFollow(true);
+      setPrefs(old => clearSubmittedDraft(old, [key, submittedKey], draft, files));
+      setFollow(true);
     } catch (e) {
       // Before admission the blank page still owns its draft. If a real turn
       // was created, the session copy owns it instead. Never hide either copy.
       if (submittedRuntime && submittedKey !== key) {
         try {
           const rt = (await window.astra.bootstrap()).sessions.find(s => s.id === submittedRuntime);
-          if (rt && !rt.isDraft) setPrefs(old => ({ ...old,
-            drafts: { ...old.drafts, [key]: old.drafts[key] === draft ? "" : old.drafts[key] },
-            attachments: { ...old.attachments, [key]: (old.attachments[key] || []).filter(p => !files.includes(p)) } }));
+          if (rt && !rt.isDraft) setPrefs(old => clearSubmittedDraft(old, [key], draft, files));
         } catch { /* Retain both copies when receipt ownership is unknown. */ }
       }
       fail(e);
     }
-    finally { setSending(false); }
+    finally { setSubmitting(undefined); }
   };
   const attach = (paths: string[]) => setPrefs(old => ({ ...old, attachments: { ...old.attachments, [key]: [...new Set([...(old.attachments[key] || []), ...paths])] } }));
   const browse = (entry: SessionEntry) => {
@@ -576,22 +596,16 @@ function App() {
       if (!closed) fail(error); else if (request === historyRequest.current) showHistory(entry.name, entry.mode, true);
     });
   };
-  const openTaskSession = (name: string, branch?: string) => {
-    const session = Object.values(states).find(s => s.mode === "work" && s.session === name && s.status !== "disconnected");
-    if (session && branch && (session.branchId || "main") !== branch) {
-      setToast("执行任务的对话已切换回复分支，请在原分支查看。"); return;
+  const openScopedSession = (name: string, mode: string, branch?: string) => {
+    if (!name || !branch) { setToast("无法定位原对话和回复版本。"); return; }
+    const session = Object.values(states).find(s => s.mode === mode && s.session === name && s.status !== "disconnected");
+    if (!session?.branchId || channelSessionLabel(name)) {
+      showHistory(name, mode, true, branch); return;
     }
-    setPanel(undefined);
-    if (session) select(session.id);
-    else showHistory(name, "work", true, branch);
+    if (session.branchId !== branch) { setToast("对话已切换回复分支，请在原分支查看。"); return; }
+    setModal(undefined); setPanel(undefined); select(session.id);
   };
-  /** Shows a conversation another place names. A turn names its scope, where a branch adds to the file's name. */
-  const openByName = (name: string) => {
-    const entry = history.find(item => item.name === name) || history.find(item => name.startsWith(`${item.name}`));
-    if (entry) { setModal(undefined); browse(entry); return; }
-    const open = Object.values(states).find(s => s.session === name && s.status !== "disconnected");
-    if (open) { setModal(undefined); select(open.id); } else fail(new Error("找不到这次对话，它可能已被删除。"));
-  };
+  const openTaskSession = (name: string, branch?: string) => openScopedSession(name, "work", branch);
   const messages: Message[] = useMemo(() => preview ? preview.messages.map((m: Message) => ({ ...m, content: textContent(m.content) })) : state?.messages || [], [preview?.messages, state?.messages]);
   // Tool results the conversation cannot place (a backend that gives a restored result no place) keep their one-line summary.
   // From a row in the conversation the tools panel opens at that row's call, as `/tool <n>` does.
@@ -608,14 +622,14 @@ function App() {
     const source = recordChatSource(record);
     if (!source || !logSession) throw new Error("此记录没有可验证的聊天位置。");
     const generation = ++logNavigation.current, scope = logScope, historyGeneration = historyRequest.current;
-    const page = await window.astra.query("history", { name: logSession.name, mode: logSession.mode, branch_id: logBranch, source_ref: source, limit: 80 });
+    const page = await readHistory({ name: logSession.name, mode: logSession.mode, branch_id: logBranch, source_ref: source, limit: 80 });
     if (!isCurrent() || generation !== logNavigation.current || scope !== logScopeRef.current || historyGeneration !== historyRequest.current) return;
     if (page.revision !== revision) throw new Error("会话记录已更新，请刷新记录后重新定位。");
     if (page.target_status !== "found" || !page.target_id) throw new Error(page.target_status === "stale" ? "此记录已变化或被压缩，原位置不再匹配。" : "此记录无法唯一关联到可见聊天消息。");
     const existing = messages.find(message => ["user", "assistant"].includes(message.role) && sameSource(message.source_ref, source));
     if (window.matchMedia("(max-width: 1100px)").matches) setPanel(undefined);
     setFollow(false);
-    if (existing) setChatLocation({ id: existing.id, serial: generation });
+    if (existing && page.warning === preview?.warning) setChatLocation({ id: existing.id, serial: generation });
     else {
       // A read-only window leaves the live runtime and its task untouched.
       setPreview({ ...page, request: historyGeneration, locatedFromLog: true, locatedFromRuntime: active || undefined });
@@ -626,14 +640,14 @@ function App() {
     if (!preview?.has_more || olderLoading) return;
     const request = historyRequest.current, scope = logScope; const before = preview.before; setOlderLoading(true); setFollow(false);
     try {
-      let page = await window.astra.query("history", { name: preview.session_id, mode: preview.mode, branch_id: preview.branch_id, before });
+      let page = await readHistory({ name: preview.session_id, mode: preview.mode, branch_id: preview.branch_id, before });
       if (request !== historyRequest.current || scope !== logScopeRef.current) return;
       if (page.revision !== preview.revision) {
-        page = await window.astra.query("history", { name: preview.session_id, mode: preview.mode, branch_id: preview.branch_id });
+        page = await readHistory({ name: preview.session_id, mode: preview.mode, branch_id: preview.branch_id });
         if (request === historyRequest.current && scope === logScopeRef.current) { setPreview({ ...page, request }); setFollow(true); setToast("历史已在其他窗口更新，已载入最新记录。"); }
         return;
       }
-      if (request === historyRequest.current && scope === logScopeRef.current) setPreview((old: any) => old?.session_id === page.session_id && old?.mode === page.mode && old?.before === before ? { ...old, ...page, request: old.request, messages: [...page.messages, ...old.messages] } : old);
+      if (request === historyRequest.current && scope === logScopeRef.current) setPreview(old => prependHistory(old, page, before));
     } catch (error) { fail(error); } finally { if (request === historyRequest.current) setOlderLoading(false); }
   };
   const currentTitle = preview?.run ? `${preview.run.name} · ${runTitle(preview.run)}` : preview ? sessionTitle({ name: preview.session_id, mode: preview.mode, modified: 0 }, prefs.titles) : state?.personal ? PERSONAL_NAME : !state || state.isDraft ? "新对话" : sessionTitle({ name: state.session, mode: state.mode, modified: 0 }, prefs.titles);
@@ -733,6 +747,8 @@ function App() {
   const work = state && !preview ? workState(state) : undefined;
   const reasoning = model?.show_reasoning !== false;
   // A run was not in the open project: it has its job's folder, or none.
+  const previousRuntime = preview?.locatedFromRuntime;
+  const returnToOpen = previousRuntime && states[previousRuntime] && <button onClick={() => select(previousRuntime)}>返回已打开的会话</button>;
   const shownFolder = preview?.run ? preview.run.folder : state?.workspace || workspace;
   const runTools = useMemo(() => preview?.run ? restoredTools(preview.tool_results, 0) : undefined, [preview]);
   const transcript = useMemo(() => conversationRows(messages, preview ? runTools : state?.tools, preview ? undefined : state?.turnChanges, chat, reasoning),
@@ -784,6 +800,8 @@ function App() {
           await window.astra.close(live.id);
         }
       } else {
+        const warning = previewWarning(preview, entry.name, entry.mode);
+        if (warning) throw new Error(warning);
         const result = await window.astra.sessionAction("export", entry);
         if (result.path) setToast(`已导出：${result.path}`);
       }
@@ -897,9 +915,9 @@ function App() {
             : <Welcome info={preview ? undefined : state?.info.startup_banner} openModels={() => { void openModels(); }} showCommands={showCommands} run={value => { void command(value).catch(fail); }}/>)}
           <EarlierResponseVersions messages={messages} controls={responseControls}/>
           {preview?.has_more && <button className="load-more" disabled={olderLoading} onClick={() => { void loadOlder(); }}>{olderLoading ? "加载中…" : "加载更早历史"}</button>}
-          <WorkspaceContext.Provider value={preview ? "" : state?.workspace || ""}><MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} transcript={transcript} activityStatus={inlineStatus ? status : undefined} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={reasoning} scroller={scroller} scrolledTop={scrolledTop} follow={follow} setFollow={setFollow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} openPanel={preview ? undefined : openPanelAt} chat={chat}
+          <WorkspaceContext.Provider value={preview ? "" : state?.workspace || ""}><MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} transcript={transcript} activityStatus={inlineStatus ? status : undefined} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={reasoning} scroller={scroller} scrolledTop={scrolledTop} follow={follow} setFollow={setFollow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} openPanel={preview ? undefined : openPanelAt} openDelivery={chat ? showWork : undefined} chat={chat}
             busy={!preview && !!state?.busy} streamId={preview ? undefined : state?.stream} asking={asking} recovery={preview || !state || state.status !== "ready" ? undefined : recovery}/></WorkspaceContext.Provider>
-          {preview?.delegates?.length > 0 && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
+          {!!preview?.delegates?.length && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
           {state && !preview && <><ToolPreparation preparation={state.preparation}/>{unplacedTools.length > 0 && <button className="execution-summary" onClick={() => setPanel("tools")}><Terminal size={15}/>{unplacedTools.some(t => t.status === "running") ? "工具正在执行" : `${unplacedTools.length} 项工具结果`}<ChevronRight size={15}/></button>}
             <DelegateSummary delegates={state.delegates} teams={state.teams} line={chat} open={() => setPanel("subagents")}/>
             {state.approvals.map((e, index) => <Approval key={e.request_id} event={e} send={respond} windowKeys={index === 0 && !modal && !sessionDialog && !showingToday && !(narrow && details)}/>)}{state.questions.map(e => <Question key={e.request_id} event={e} send={respond}/>)}
@@ -929,16 +947,17 @@ function App() {
           {managing && <div className="connection-status managed-banner" role="status"><span>{PERSONAL_NAME} 正在管理这个任务：{managing.title}</span>
             <button onClick={() => { void command("/peers takeover").catch(fail); }}>接管</button></div>}
           {macOffline && <div className="connection-status" role="status"><span>连不上 Mac：它可能休眠了、Astra 没开，或手机没连上 Tailscale。恢复后会自动接上。</span></div>}
+          {!loaded && !macOffline && <div className="connection-status" role="status">正在载入对话和草稿…</div>}
           {!preview && currentConnection.configured === false && <div className="connection-status" role="status"><span>当前模型尚未连接，请先登录或配置 API Key。</span><button onClick={() => configureModels(model?.model_key)}>连接模型</button></div>}
           {!preview && voiceLine && <div className="connection-status" role="status"><span>{voiceLine.text}</span>{voiceLine.action === "stop" ? <button onClick={() => { void send({ type: "command", cmd: "/voice stop" }); }}>停止朗读</button> : <button onClick={() => { void openVoice(); }}>语音设置</button>}</div>}
           {!preview && appshotUnavailable && <div className="connection-status" role="status"><span>窗口捕获暂不可用，不影响对话。</span><button onClick={() => { void window.astra.appshot(active, "command", "/appshot status").catch(fail); }}>检查连接</button></div>}
           {!preview && state?.info.working_memory?.memory?.steps?.length > 0 &&
             <PlanProgress key={state.id + "/" + state.session + "/" + state.branchId} memory={state.info.working_memory.memory}/>}
-          {preview?.run ? <div className="history-banner"><RunBanner key={preview.run.id} run={preview.run} proceed={continueRun} fail={fail}
-            removed={() => { setPreview(undefined); void background.refresh(); }}/></div> : preview ? <div className="history-banner">
-            {previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
+          {preview ? <HistoryBanner warning={preview.warning} returnToOpen={returnToOpen}>
+            {preview.run ? <RunBanner key={preview.run.id} run={preview.run} proceed={continueRun} fail={fail}
+              removed={() => { setPreview(undefined); void background.refresh(); }}/> : previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
             <span>{missingPreview ? `原文件夹 ${missingPreview.folder} 不在了。` : <>{preview.locatedFromLog ? "只读定位窗口，显示该记录附近的消息。" : "只读浏览历史，不会启动模型。"}{preview.response_versions?.groups?.some((group: ResponseGroup) => group.versions.filter(v => v.status === "completed").length > 1) && " 有已保存的回复版本，继续会话后可切换。"}</>}</span>
-            {preview.locatedFromRuntime && states[preview.locatedFromRuntime] && <button onClick={() => select(preview.locatedFromRuntime)}>返回已打开的会话</button>}
+            {returnToOpen}
             {missingPreview ? <button className="primary" onClick={() => {
               const { session, mode, folder } = missingPreview;
               void create({ session, mode, workspace, moveFrom: mode === "work" ? folder : undefined }).catch(fail);
@@ -946,7 +965,7 @@ function App() {
               void create({ session: preview.session_id, mode: preview.mode, workspace: openingFolder(history, prefs.workspaces, workspace, preview.session_id, preview.mode) }).catch(fail);
             }}>继续此会话 <ArrowUp size={14}/></button>}
             </>}
-          </div> : <div className="composer" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); attach(window.astra.droppedPaths([...e.dataTransfer.files])); }}>
+          </HistoryBanner> : <div className="composer" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (!opening) attach(window.astra.droppedPaths([...e.dataTransfer.files])); }}>
             {!!state?.info.gui_appshot?.attachments?.length && <div className="attachment-list">{state.info.gui_appshot.attachments.map((a: UIEvent) => <span key={a.id}>{a.label}<button className="icon" aria-label="移除窗口捕获" onClick={() => { void window.astra.appshot(active, "remove", a.id).catch(fail); }}><X size={12}/></button></span>)}</div>}
             {state?.info.gui_appshot?.pending && <div className="attachment-list"><span>窗口捕获：{state.info.gui_appshot.pending.status === "unknown" ? "接收状态未知" : "等待接收确认"}</span><button onClick={() => command("/appshot pending status")}>查询状态</button><button onClick={() => command("/appshot pending discard")}>丢弃附件</button></div>}
             {!!files.length && <div className="attachment-list">{files.map(path => <span key={path}><Paperclip size={12}/>{path.split(/[\\/]/).pop()}<button className="icon" aria-label="移除附件" onClick={() => setPrefs(old => ({ ...old, attachments: { ...old.attachments, [key]: files.filter(f => f !== path) } }))}><X size={12}/></button></span>)}</div>}
@@ -954,12 +973,10 @@ function App() {
               commands={commands} modes={commandModes} mode={state?.mode || "work"} attachments={!!files.length || hasAppshot}
               onChange={value => savePrefs({ drafts: { ...prefs.drafts, [key]: value } })} onSubmit={() => { void submit(); }}
               onPaste={e => {
-                // On a phone the pasted picture itself is sent to the Mac; the desktop reads its own clipboard.
-                const pasted = [...e.clipboardData.files];
-                if (window.astra.upload && pasted.length) { e.preventDefault(); void window.astra.upload(pasted).then(attach).catch(fail); return; }
-                if ([...e.clipboardData.items].some(i => i.type.startsWith("image/"))) { e.preventDefault(); void window.astra.clipboardImage().then(p => { if (p) attach([p]); }).catch(fail); } }}/></div>
+                void pastedAttachments(e, window.astra).then(paths => { if (paths.length) attach(paths); }).catch(fail);
+              }}/></div>
             {/* Settings on the left, the model and sending on the right. On a phone the two switches keep only their icons. */}
-            <div className="composer-bottom"><div className="composer-tools">{(!window.astra.remote || window.astra.upload) && <button className="icon composer-attach" aria-label="添加附件" title="添加附件" onClick={() => { void window.astra.choose("files").then(attach).catch(fail); }}><Plus size={18}/></button>}
+            <div className="composer-bottom"><div className="composer-tools">{(!window.astra.remote || window.astra.upload) && <button className="icon composer-attach" aria-label="添加附件" title="添加附件" disabled={opening} onClick={() => { void window.astra.choose("files").then(attach).catch(fail); }}><Plus size={18}/></button>}
               <button className={`permission ${approvalTier === "yolo" ? "yolo" : ""}`} onClick={() => { void openSessionSettings("permissions"); }} title="工具审批设置">
                 {approvalTier === "yolo" ? <ShieldAlert size={15}/> : <ShieldCheck size={15}/>}<span>{approvalLabel}</span>
               </button>
@@ -970,7 +987,7 @@ function App() {
                 {(responsePending || state?.busy && !draft.trim() && !files.length && !hasAppshot) ? <button className="send" aria-label="停止" onClick={() => command("/cancel")}><Square size={16} fill="currentColor"/></button> : <button className="send" aria-label="发送" disabled={sending || opening || responsePending || (!draft.trim() && !files.length && !hasAppshot)} onClick={() => { void submit(); }}><ArrowUp size={19}/></button>}
               </div></div>
           </div>}
-          <div className="composer-foot"><span>{state?.status === "ready" ? state.info.context_compaction?.status === "started" ? COMPACTION_LABEL : work?.foot ?? (state.busy ? "运行中" : "就绪") : state ? state.status === "disconnected" ? "后端已断开" : "连接后端中…" : "本地运行 · 模型自主选择工具"}</span><span>Enter 发送 · Shift Enter 换行</span></div>
+          {!preview?.warning && <div className="composer-foot"><span>{state?.status === "ready" ? state.info.context_compaction?.status === "started" ? COMPACTION_LABEL : work?.foot ?? (state.busy ? "运行中" : "就绪") : state ? state.status === "disconnected" ? "后端已断开" : "连接后端中…" : "本地运行 · 模型自主选择工具"}</span><span>Enter 发送 · Shift Enter 换行</span></div>}
         </div>
       </div>{panel === "logs" && logSession ? <SessionLogPanel key={logScope} session={logSession.name} mode={logSession.mode} branchId={logBranch} responseRevision={logResponseRevision} target={logTarget} width={prefs.detailWidth || 420} close={() => { logNavigation.current++; setPanel(undefined); }} locate={locateLog}/> : details && state && <Details workFocus={workFocus} key={`${state.id}:${state.mode}:${state.session}:${state.branchId || ""}`} changeTarget={changeTarget} state={state} panel={panel} setPanel={next => { if (next === "logs") { openLog(); return; } if (next !== "files") leaveDoc(); setPanel(next); }} selection={selection} width={prefs.detailWidth || 420} onWidth={detailWidth => savePrefs({ detailWidth })} close={() => { leaveDoc(); setPanel(undefined); }} fail={fail} openSession={openTaskSession} doc={docTarget && leftDoc.current !== docTarget.path ? docTarget : undefined} onDocDismiss={leaveDoc} openLog={logSession ? call_id => openLog({ call_id }) : undefined} wide={detailsWide} onWide={setDetailsWide} onAttach={attach}/>}</div>
     </main>
@@ -991,7 +1008,7 @@ function App() {
     {modal === "suggestions" && chat && !window.astra.remote && <Modal title="建议" close={() => setModal(undefined)}>
       <Suggestions list={suggestions} busy={!!personal?.busy} close={() => setModal(undefined)} fail={fail}/>
     </Modal>}
-    {modal === "activity" && <Modal title="活动" wide close={() => setModal(undefined)}><ActivityPanel fail={fail} openSession={name => openByName(name)}/></Modal>}
+    {modal === "activity" && <Modal title="活动" wide close={() => setModal(undefined)}><ActivityPanel fail={fail} openSession={openScopedSession}/></Modal>}
     {modal === "voice" && <VoiceSettings status={voiceStatus} ready={state?.status === "ready"} run={cmd => { void send({ type: "command", cmd }); }} close={() => setModal(undefined)}/>}
     {modal === "permissions" && <PermissionsDialog key={JSON.stringify([active, preview?.session_id, state?.session, state?.mode, responseVersions?.branch_id])} state={preview ? undefined : state}
       contextLabel={preview?.session_id || workspace} connect={() => { void ensureSession().catch(fail); }} close={() => setModal(undefined)} command={value => { void command(value); }} fail={fail}>{leave => <>

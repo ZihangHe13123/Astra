@@ -12,6 +12,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING, cast
 
 from .idle_compaction import cache_seconds_for, model_identity
@@ -22,10 +23,13 @@ from .conversation_folder import current_folder
 from .async_io import durable_io
 from . import compacted_results, review_sources
 from .token_estimator import estimate_value_tokens
+from .utf8_text import utf8_values
 from .persona import PersonaState, parse_persona_metadata, split_persona_prompt
 from .prompts import get_prompt_profile, is_legacy_persona_prompt, normalize_system_prompt
 from .system_prompt_projection import SystemPromptProjection
-from .runtime_context_projection import PlanProjection, RuntimeContextProjection, StandingMemoryProjection, history_anchors
+from .runtime_context_projection import (
+    PlanProjection, RecentChat, RecentChatProjection, RuntimeContextProjection, StandingMemoryProjection, history_anchors,
+)
 from .system_suffix import split_legacy_suffix
 from .time_utils import message_times_need_date_anchor, relative_date_anchor, relative_date_metadata, weekday_label
 
@@ -208,7 +212,7 @@ def _written_from(report: dict) -> str:
     return "".join(f" {name}={value}" for name, value in (report.get("summary") or {}).items())
 
 
-def _strip_orphan_tool_calls(messages: list[dict]) -> list[dict]:
+def _strip_orphan_tool_calls(messages: list[dict], *, journaled: dict | None = None) -> list[dict]:
     """Clean malformed and orphaned tool-call chains before provider replay.
 
     Provider APIs validate historical function arguments again. A single
@@ -229,6 +233,8 @@ def _strip_orphan_tool_calls(messages: list[dict]) -> list[dict]:
             sanitized.append(original)
             continue
 
+        # A later assistant batch can legitimately reuse these call IDs.
+        invalid_ids.clear()
         valid_calls = []
         invalid_names = []
         for tc in original.get("tool_calls") or []:
@@ -301,6 +307,10 @@ def _strip_orphan_tool_calls(messages: list[dict]) -> list[dict]:
                 result.extend(tool_messages)
                 i = j
                 continue
+            if msg is journaled and j == len(sanitized):
+                # The task journal owns this unfinished batch. Even a repair
+                # notice would change the prefix required by crash recovery.
+                break
             repaired = copy.deepcopy(msg)
             repaired.pop("tool_calls", None)
             notice = "[Session recovery: removed an incomplete or cancelled tool call.]"
@@ -346,6 +356,8 @@ class AgentContext:
     compressor: "ContextCompressor | None" = field(default=None, init=False, repr=False)
     compaction_observer: Callable[[dict], None] | None = field(default=None, init=False, repr=False)
     _last_compaction_report: dict | None = field(default=None, init=False, repr=False)
+    # The size the last compaction of the current turn left (``compaction_threshold``).
+    _compacted_to: int | None = field(default=None, init=False, repr=False)
     # Resolves a tool name to its risk tier ("read"/"network"/"write"/"execute"/
     # "secret") for the deterministic compaction layers. None treats every tool
     # as read. Installed by the owning agent, which knows the tool registry.
@@ -368,6 +380,7 @@ class AgentContext:
     # Detached admission previews still render references for the head they are sizing.
     _session_branch_id: str = field(default="main", init=False, repr=False)
     _pending_tool_archives: dict[str, dict] = field(default_factory=dict, init=False, repr=False)
+    _journaled_assistant: dict | None = field(default=None, init=False, repr=False, compare=False)
     _saved_message_count: int = field(default=0, init=False, repr=False)
     _edit_revision: int = field(default=0, init=False, repr=False)
     _save_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
@@ -387,6 +400,8 @@ class AgentContext:
     # Core memory, sent once and again only when it changes (not inside every turn snapshot).
     memory_projection: StandingMemoryProjection = field(default_factory=StandingMemoryProjection, init=False, repr=False)
     plan_projection: PlanProjection = field(default_factory=PlanProjection, init=False, repr=False)
+    # An excerpt of the owner's other conversation (runtime/followups/recent.py), resent when something new was said there.
+    recent_projection: RecentChatProjection = field(default_factory=RecentChatProjection, init=False, repr=False)
     # The last request sent for this conversation, as the provider received it, so a
     # compaction summary can replay it and reuse its cached prefix (see summary_replay).
     _sent_request: dict | None = field(default=None, init=False, repr=False)
@@ -408,12 +423,18 @@ class AgentContext:
             if override.isdigit() and int(override) > 0:
                 self.max_prompt_tokens = int(override)
         if self.messages:
+            self.messages = utf8_values(self.messages)
             self._review_returns = review_sources.ReturnIndex(self.messages)
         self._system_token_cost = _estimate_value_tokens(self.effective_system_prompt)
 
     @property
     def session_path(self) -> str:
         return self._session_path
+
+    def tool_batch_checkpoint(self) -> dict:
+        """Keep interim saves at the task's last complete history until results arrive."""
+        self._journaled_assistant = self.messages[-1]
+        return {"assistant": self._journaled_assistant, "saved_prefix": self.saved_prefix()}
 
     def saved_prefix(self) -> dict:
         """Identify the committed history, excluding any pending assistant call."""
@@ -434,6 +455,9 @@ class AgentContext:
     def branch_id(self) -> str:
         return self._session_branch_id
 
+    def matches_saved_head(self, path: Path) -> bool:
+        return self._session_store is not None and self._session_store.matches_saved_head(path)
+
     @property
     def session_write_conflicted(self) -> bool:
         return self._session_store is not None and self._session_store.write_conflicted
@@ -453,12 +477,13 @@ class AgentContext:
         return self.total_prompt_tokens + self.total_completion_tokens
 
     def set_session(self, path: str, *, branch_id: str | None = None):
-        store = SessionStore(path, branch_id=branch_id)
         if self.enforce_session_ownership:
             from agent.ui.session_ownership import claim_session
             lease = claim_session(path)
         else:
             lease = None
+        # Resolve the selected head only after another writer can no longer change it.
+        store = SessionStore(path, branch_id=branch_id)
         self._sent_request = None
         self._forget_idle_summary()
         self._system_prompt_migration = {}
@@ -469,15 +494,29 @@ class AgentContext:
         self.runtime_projection.reset()
         self.memory_projection.reset()
         self.plan_projection.reset()
+        self.recent_projection.reset()
         self._review_returns = review_sources.ReturnIndex(self.messages)
         self._session_path = path
         self._session_lease = lease
         self._session_store = store
         self._session_branch_id = store.branch_id
         self._pending_tool_archives = {}
+        self._journaled_assistant = None
         self._saved_message_count = 0
         if self.compressor is not None:
             self.compressor.reset()
+
+    def follow_session_rename(self, path: str) -> None:
+        """Rebind the active writer only. The saved history and applied guidance haven't changed."""
+        from agent.ui.session_ownership import claim_session
+
+        if self._session_store is None:
+            raise ValueError("No active session to rename")
+        lease = claim_session(path) if self.enforce_session_ownership else None
+        store = self._session_store.after_rename(path)
+        self._session_store = store
+        self._session_path = path
+        self._session_lease = lease
 
     def set_system_prompt(self, prompt: str):
         self.system_prompt = prompt
@@ -613,9 +652,10 @@ class AgentContext:
         data = self._prepare_save(allow_empty=allow_empty)
         if data is None or self._session_store is None:
             return
-        _save_session(self._session_store, data, self._saved_message_count, self._session_lease)
+        prefix = self._matching_prefix(data["messages"])
+        _save_session(self._session_store, data, min(prefix, self._saved_message_count), self._session_lease)
         self._forget_saved_archives(data)
-        self._saved_message_count = len(data["messages"])
+        self._saved_message_count = prefix
 
     async def save_async(self, *, allow_empty: bool = False) -> None:
         """Snapshot on the owning loop; only immutable snapshot I/O is threaded."""
@@ -625,7 +665,7 @@ class AgentContext:
             if data is None or store is None:
                 return
             snapshot = copy.deepcopy(data)
-            append_from = self._saved_message_count
+            append_from = min(self._matching_prefix(data["messages"]), self._saved_message_count)
             edit_revision = self._edit_revision
             lease = self._session_lease
             saved = False
@@ -640,26 +680,38 @@ class AgentContext:
             finally:
                 # durable_io drains cancellation, so this flag is settled.
                 if saved and self._session_store is store:
-                    # An edit made after the snapshot still needs a rewrite.
+                    # A compaction may have replaced the history during I/O.
+                    # Compare its live entries with the original projection,
+                    # and keep any shorter cursor set by an in-place edit.
                     if self._edit_revision == edit_revision:
-                        self._saved_message_count = len(snapshot["messages"])
+                        self._saved_message_count = self._matching_prefix(data["messages"])
                     self._forget_saved_archives(snapshot)
 
     def _forget_saved_archives(self, data: dict) -> None:
         for identity in data.get("_pending_tool_archives", {}):
             self._pending_tool_archives.pop(identity, None)
 
+    def _matching_prefix(self, projected: list[dict]) -> int:
+        # Recovery keeps the original objects for intact messages. A temporary
+        # replacement for an in-flight call must be rewritten once its results arrive.
+        for index, (live, saved) in enumerate(zip(self.messages, projected)):
+            if live is not saved:
+                return index
+        return min(len(self.messages), len(projected))
+
     def _prepare_save(self, *, allow_empty: bool) -> dict | None:
         if not self._session_path or not self._session_store:
             return None
         if not self.messages and not allow_empty:
             return None
-        # 保存前清理孤立的 tool_calls 链
-        clean = _strip_orphan_tool_calls(self.messages)
-        for message in clean:
-            message.pop("api_content", None)
-        self.messages = clean
-        self._rebuild_token_cache()
+        # A display setting can be saved while a tool batch is still running.
+        # Repair only the storage projection, leaving the live batch intact.
+        clean = _strip_orphan_tool_calls(self.messages, journaled=self._journaled_assistant)
+        if len(clean) == len(self.messages):
+            self._journaled_assistant = None
+        for i, message in enumerate(clean):
+            if "api_content" in message:
+                clean[i] = {k: v for k, v in message.items() if k != "api_content"}
         if not self.workspace:
             self.workspace = current_folder()
         data = {
@@ -671,6 +723,7 @@ class AgentContext:
             "runtime_context_projection": self.runtime_projection.state,
             "standing_memory_projection": self.memory_projection.state,
             "plan_projection": self.plan_projection.state,
+            "recent_chat_projection": self.recent_projection.state,
             "persona_id": self.persona_id,
             "persona_definition_version": self.persona_definition_version,
             "persona_state_revision": self.persona_state_revision,
@@ -706,10 +759,12 @@ class AgentContext:
         candidate.runtime_projection = RuntimeContextProjection()
         candidate.memory_projection = StandingMemoryProjection()
         candidate.plan_projection = PlanProjection()
+        candidate.recent_projection = RecentChatProjection()
         candidate._sent_request = None
         candidate._forget_idle_summary()
         candidate.kept_idle_summary_id = None
         candidate._last_compaction_report = None
+        candidate._compacted_to = None
         candidate.last_prompt_tokens = 0
         candidate._rebuild_token_cache()
         try:
@@ -717,7 +772,8 @@ class AgentContext:
         except OSError:
             # A late snapshot error can follow a committed journal replacement.
             store = candidate._session_store
-            if store is None or store.write_conflicted or store.load(readonly=True).get("messages") != candidate.messages:
+            if (store is None or store.write_conflicted
+                    or store.load(readonly=True, allow_partial=False).get("messages") != candidate.messages):
                 raise
             store.observe_staged_load()
             candidate._saved_message_count = len(candidate.messages)
@@ -725,13 +781,14 @@ class AgentContext:
             logger.info("idle compaction: summary %s dropped: %s", self._idle_summary["id"], _IDLE_HISTORY_CHANGED)
         return candidate
 
-    def stage_session(self, path: str, *, branch_id: str | None = None):
+    def stage_session(self, path: str, *, branch_id: str | None = None, require_new: bool = False):
         """Load a candidate without resetting the active session on bad media."""
         candidate = copy.copy(self)
         candidate.system_projection = copy.deepcopy(self.system_projection)
         candidate.runtime_projection = copy.deepcopy(self.runtime_projection)
         candidate.memory_projection = copy.deepcopy(self.memory_projection)
         candidate.plan_projection = copy.deepcopy(self.plan_projection)
+        candidate.recent_projection = copy.deepcopy(self.recent_projection)
         candidate.messages = []
         candidate._message_token_costs = []
         candidate.compressor = None  # never reset the live compressor in preview
@@ -739,6 +796,8 @@ class AgentContext:
         candidate.reset()
         assert candidate._session_store is not None  # initialized by set_session
         if candidate._session_store.exists:
+            if require_new:
+                raise FileExistsError("The new session already exists. Try resetting again.")
             if not candidate.load(readonly=True):
                 raise OSError("session_load_failed")
             candidate._session_store.observe_staged_load()
@@ -768,6 +827,7 @@ class AgentContext:
             self.runtime_projection = RuntimeContextProjection(data.get("runtime_context_projection"))
             self.memory_projection = StandingMemoryProjection(data.get("standing_memory_projection"))
             self.plan_projection = PlanProjection(data.get("plan_projection"))
+            self.recent_projection = RecentChatProjection(data.get("recent_chat_projection"))
             guidance = data.get("guidance_snapshot")
             self.guidance_snapshot = copy.deepcopy(guidance) if isinstance(guidance, dict) else {}
             value = data.get("workspace")
@@ -832,6 +892,7 @@ class AgentContext:
             self.messages = normalized
             self._review_returns = review_sources.ReturnIndex(normalized)
             self._pending_tool_archives = {}
+            self._journaled_assistant = None
             self._rebuild_token_cache()
             self.show_reasoning = data.get("show_reasoning", True)
             self.total_prompt_tokens = data.get("total_prompt_tokens", 0)
@@ -863,7 +924,7 @@ class AgentContext:
     def replace_message_content(self, index: int, content: Any):
         if index < 0 or index >= len(self.messages):
             return
-        self.messages[index]["content"] = content
+        self.messages[index]["content"] = utf8_values(content)
         self._edit_revision += 1
         self._saved_message_count = min(self._saved_message_count, index)
         # The sidecar is byte-exact for the old content. Replaying it after a
@@ -908,10 +969,11 @@ class AgentContext:
         if (review_source and review_source.context is self and review_source.call_id == tool_call_id
                 and review_source.scope == (self.session_path, self.branch_id)):
             fact = review_source.fact
-        self._review_returns.note(message, fact)
+        self._review_returns.note(self.messages[-1], fact)
         self.skill_evidence = self.skill_evidence.append(self.workspace or current_folder(), self.messages)
 
     def _append_message(self, msg: dict):
+        msg = utf8_values(msg)
         if msg.get("role") in {"user", "assistant"}:
             msg["timestamp"] = _valid_message_timestamp(msg.get("timestamp")) or time.time()
         self.messages.append(msg)
@@ -936,7 +998,7 @@ class AgentContext:
         # Sessions from 2026-11-13 recorded when an idle summary request had read the cache.
         model_message.pop("cache_read_at", None)
         if content_override is not _NO_OVERRIDE:
-            model_message["content"] = copy.deepcopy(content_override)
+            model_message["content"] = utf8_values(copy.deepcopy(content_override))
         from .appshot_media import hydrate_content
         model_message["content"] = hydrate_content(model_message.get("content"), self.session_path)
         compacted_results.project(model_message, self.branch_id)
@@ -966,6 +1028,7 @@ class AgentContext:
         include_runtime_context: bool = True,
         standing_memory: str | None = None,
         working_plan: dict | None = None,
+        recent_chat: RecentChat | None = None,
     ) -> list[dict]:
         """Build provider context with optional non-canonical message content.
 
@@ -979,7 +1042,8 @@ class AgentContext:
         effective_system = self.effective_system_prompt
         if effective_system:
             result.append({"role": "system", "content": effective_system})
-        inserts = self._projection_inserts(runtime_context, standing_memory, working_plan) if include_runtime_context else {}
+        inserts = self._projection_inserts(
+            runtime_context, standing_memory, working_plan, recent_chat) if include_runtime_context else {}
         result.extend(inserts.get(0, []))
         for index, stored in enumerate(self.messages):
             override = _NO_OVERRIDE
@@ -992,15 +1056,18 @@ class AgentContext:
 
     def _projection_inserts(
         self, runtime_context: str | None = None, standing_memory: str | None = None, working_plan: dict | None = None,
+        recent_chat: RecentChat | None = None,
     ) -> dict[int, list[dict]]:
         """Share history hashes across independent provider-only snapshot streams."""
         anchors = history_anchors(self.messages) if self.messages else {}
         memory = self.memory_projection.project(self.messages, standing_memory, anchors=anchors)
+        latest, excerpt = recent_chat if recent_chat is not None else (0, None)
+        recent = self.recent_projection.project(self.messages, excerpt, anchors=anchors, latest=latest)
         turn = self.runtime_projection.project(self.messages, runtime_context, anchors=anchors)
         missing = self.plan_projection.missing(self.messages, working_plan)
         plan = self.plan_projection.project(self.messages, missing, anchors=anchors)
-        return {after: [*memory.get(after, []), *turn.get(after, []), *plan.get(after, [])]
-                for after in sorted({*memory, *turn, *plan})}
+        return {after: [*memory.get(after, []), *recent.get(after, []), *turn.get(after, []), *plan.get(after, [])]
+                for after in sorted({*memory, *recent, *turn, *plan})}
 
     def _runtime_context_tokens(self) -> int:
         return sum(
@@ -1026,6 +1093,8 @@ class AgentContext:
         cleaned = _strip_orphan_tool_calls(self.messages)
         if cleaned == self.messages:
             return False
+        self._saved_message_count = min(self._saved_message_count, self._matching_prefix(cleaned))
+        self._edit_revision += 1
         self.messages = cleaned
         self._rebuild_token_cache()
         return True
@@ -1071,14 +1140,15 @@ class AgentContext:
             "role_messages": role_messages,
         }
 
-    def estimate_compaction_tokens(self) -> int:
-        """Fresh estimate; never compare old API usage with a cheaper fallback."""
+    def estimate_compaction_tokens(self, *, tool_tokens: int | None = None) -> int:
+        """Fresh request size. A known next tool list replaces the cached catalog cost."""
+        schemas = self._tools_token_cost if tool_tokens is None else tool_tokens
         estimate = getattr(getattr(self.compressor, "llm", None), "estimate_tokens", None)
         if callable(estimate):
-            return max(1, cast(Callable[[list[dict]], int], estimate)(self.get_prompt()))
+            return max(1, cast(Callable[[list[dict]], int], estimate)(self.get_prompt()) + schemas)
         self._ensure_token_cache()
         return max(1, (
-            self._system_token_cost + self._tools_token_cost
+            self._system_token_cost + schemas
             + sum(self._message_token_costs) + self._runtime_context_tokens()
         ))
 
@@ -1094,7 +1164,7 @@ class AgentContext:
         }
 
     def forget_request(self) -> None:
-        """The provider refused the last request as too long: no summary can be asked for by repeating it."""
+        """Discard the replay prefix for an oversized or single-use request."""
         self._sent_request = None
 
     def _forget_idle_summary(self) -> None:
@@ -1203,7 +1273,7 @@ class AgentContext:
             return None
         prepared = pending["prepared"]
         return {"summary": prepared.summary, "carried": prepared.carried, "start": prepared.start,
-                "end": prepared.end, "size": prepared.size, "count": pending["count"],
+                "end": prepared.end, "size": prepared.size, "split": prepared.split, "count": pending["count"],
                 "digest": pending["digest"], "read_at": self._last_cache_read(), "turn_at": pending.get("turn_at"),
                 "id": pending["id"], "report": prepared.report}
 
@@ -1217,7 +1287,8 @@ class AgentContext:
         try:
             prepared = PreparedCompaction(str(state["summary"]), str(state.get("carried") or ""),
                                           int(state["start"]), int(state["end"]), int(state["size"]),
-                                          from_conversation(counts.get("prompt_tokens"), counts.get("cached_tokens")))
+                                          from_conversation(counts.get("prompt_tokens"), counts.get("cached_tokens")),
+                                          None if state.get("split") is None else int(state["split"]))
             count, digest, read_at = int(state["count"]), str(state["digest"]), float(state["read_at"])
             # Neither saved by the versions before 2026-11-17.
             turn_at = None if state.get("turn_at") is None else float(state["turn_at"])
@@ -1262,7 +1333,9 @@ class AgentContext:
         self.last_prompt_tokens = 0
         self._saved_message_count = 0
         self._sent_request = None
-        report["tokens_after"] = self.estimate_compaction_tokens()
+        # Measured on a copy: the turn's own message is still to come, and only after it are the latest
+        # snapshots placed. Placed here, one that changed meanwhile would be sent beside its successor.
+        report["tokens_after"] = self._compaction_preview(self.messages).estimate_compaction_tokens()
         self._last_compaction_report = dict(report)
         self.report_compaction("completed", before, details=report)
         turn_at = pending.get("turn_at")
@@ -1339,12 +1412,14 @@ class AgentContext:
     def reset(self):
         self._sent_request = None
         self._pending_tool_archives = {}
+        self._journaled_assistant = None
         self._forget_idle_summary()
         self.guidance_snapshot = {}
         self.system_projection.reset()
         self.runtime_projection.reset()
         self.memory_projection.reset()
         self.plan_projection.reset()
+        self.recent_projection.reset()
         self.messages.clear()
         self.skill_evidence = SkillEvidence()
         self._review_returns = review_sources.ReturnIndex()
@@ -1356,6 +1431,7 @@ class AgentContext:
         self._saved_message_count = 0
         self._message_token_costs.clear()
         self._last_compaction_report = None
+        self._compacted_to = None
         if self.compressor is not None:
             self.compressor.reset()
         # system + tools token costs are preserved (tied to agent config, not conversation)
@@ -1387,15 +1463,24 @@ class AgentContext:
         each time it reaches the line, and the next turn compacts at the line. A provider that keeps
         a request for ``cache_seconds`` has nothing cached any more after that pause: such a request
         compacts at the line, which then costs nothing more. Without a known window there is no
-        overshoot.
+        overshoot. After a compaction of this turn that left the conversation past that third (a long
+        request in a small window, or nothing that could be summarized), another one at the next
+        request would do no better: the next is due when the window is full.
         """
         line = max(1, int(self.max_prompt_tokens))
-        if not within_turn or not window_limit or window_limit <= line:
+        if window_limit:
+            line = min(line, window_limit)
+        if not within_turn:
+            self._compacted_to = None
+            return line
+        if not window_limit or window_limit <= line:
             return line
         read = self._last_cache_read()
         if cache_seconds is not None and read is not None and time.time() - read >= cache_seconds:
             return line
         ceiling = min(int(window_limit), line + int(line * TURN_OVERSHOOT))
+        if self._compacted_to is not None and self._compacted_to >= ceiling:
+            return int(window_limit)
         if size is not None and line <= size < ceiling and self.compaction_gain() >= int(line * WORTHWHILE_GAIN):
             return line
         return ceiling
@@ -1411,14 +1496,33 @@ class AgentContext:
             logger.warning("could not plan a compaction", exc_info=True)
             return 0
 
+    def _compaction_preview(self, prompt: list[dict]) -> "AgentContext":
+        """Measure a proposed history without rebasing the live conversation's projections."""
+        preview = copy.copy(self)
+        preview._session_store = None
+        preview._session_lease = None
+        preview.messages = prompt[1:] if prompt and prompt[0].get("role") == "system" else prompt
+        preview._message_token_costs = []
+        preview.last_prompt_tokens = 0
+        preview.system_projection = copy.deepcopy(self.system_projection)
+        preview.runtime_projection = copy.deepcopy(self.runtime_projection)
+        preview.memory_projection = copy.deepcopy(self.memory_projection)
+        preview.plan_projection = copy.deepcopy(self.plan_projection)
+        preview.recent_projection = copy.deepcopy(self.recent_projection)
+        return preview
+
     async def compress_if_needed(
         self, force: bool = False, *, preserve_on_failure: bool = False,
         measure_tokens: Callable[[], int] | None = None, threshold: int | None = None,
-        deterministic: bool = False,
+        deterministic: bool = False, tokens_before: int | None = None,
+        fallback_fits: Callable[["AgentContext"], bool] | None = None,
     ):
         """Compact history when enabled and the token budget requires it.
 
         ``threshold`` is the size that triggers it (``compaction_threshold``; the line by default).
+        A caller that just measured the request may pass that value as ``tokens_before`` to avoid
+        another tokenizer call. Rebuilt prompts always go through ``measure_tokens`` again.
+        ``fallback_fits`` can reject a lossy recovery on a detached preview.
         A conversation in use is compacted by a summary only: anything else that rewrites earlier
         messages costs a provider's cached prefix more than it saves. ``deterministic`` (a
         conversation being rebuilt to fit a budget, with nothing cached to keep) first retires
@@ -1427,7 +1531,8 @@ class AgentContext:
         if not self.compaction_enabled:
             return
         measure = measure_tokens or self.estimate_compaction_tokens
-        tokens_before = measure()
+        if tokens_before is None:
+            tokens_before = measure()
         trigger = self.max_prompt_tokens if threshold is None else threshold
         if not force and max(tokens_before, self.last_prompt_tokens) < trigger:
             return
@@ -1446,6 +1551,7 @@ class AgentContext:
             changed = await self._compress_history(
                 force, preserve_on_failure=preserve_on_failure,
                 measure_tokens=measure, target_tokens=target, report=report, deterministic=deterministic,
+                fallback_fits=fallback_fits,
             )
             if changed and original:
                 self._preserve_compacted_results(original)
@@ -1455,7 +1561,7 @@ class AgentContext:
             raise
         finally:
             try:
-                report["tokens_after"] = measure()
+                report["tokens_after"] = self._compacted_to = measure()
                 if report["method"] != "none":
                     self.last_prompt_tokens = report["tokens_after"]
             except Exception:
@@ -1504,6 +1610,7 @@ class AgentContext:
         retired = self.runtime_projection.compact(self.messages)
         retired = self.memory_projection.compact(self.messages) or retired
         retired = self.plan_projection.compact(self.messages) or retired
+        retired = self.recent_projection.compact(self.messages) or retired
         if retired:
             report["method"] = "cleanup"
         return retired
@@ -1511,6 +1618,7 @@ class AgentContext:
     async def _compress_history(
         self, force: bool, *, preserve_on_failure: bool,
         measure_tokens: Callable[[], int], target_tokens: int, report: dict, deterministic: bool = False,
+        fallback_fits: Callable[["AgentContext"], bool] | None = None,
     ):
 
         # Taken before anything below rewrites older messages: the summary may then
@@ -1527,6 +1635,7 @@ class AgentContext:
             changed = self.runtime_projection.compact(self.messages)
             changed = self.memory_projection.compact(self.messages) or changed
             changed = self.plan_projection.compact(self.messages) or changed
+            changed = self.recent_projection.compact(self.messages) or changed
             if changed:
                 report["method"] = "cleanup"
                 if not force and measure_tokens() <= target_tokens:
@@ -1559,6 +1668,8 @@ class AgentContext:
             options: dict[str, Any] = {"force": force}
             if preserve_on_failure:
                 options["preserve_on_failure"] = True
+            if fallback_fits is not None and "fallback_fits" in inspect.signature(self.compressor.compress).parameters:
+                options["fallback_fits"] = lambda proposed: fallback_fits(self._compaction_preview(proposed))
             if replay is not None and "replay" in inspect.signature(self.compressor.compress).parameters:
                 options["replay"] = replay
             compressed = await self.compressor.compress(prompt, target_tokens, **options)

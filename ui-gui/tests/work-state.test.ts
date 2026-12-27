@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { initialSession, projectEvent, type SessionState, type UIEvent } from "@astra/ui-core/session-state";
 import { askingOf, workState } from "../src/renderer/work-state.js";
 import { heldFor } from "../src/renderer/activity.js";
-import { MessageRow, turnEnds } from "../src/renderer/messages.js";
+import { responseControlsBusy } from "@astra/ui-core/response-versions";
+import { ActivitySummary, MessageRow, turnEnds } from "../src/renderer/messages.js";
 import type { Row } from "../src/renderer/activity-state.js";
 
 // States are built from the backend's own events, through the reducer both clients use.
@@ -88,4 +89,33 @@ test("only the reply that ends a turn keeps its actions in sight", () => {
   const writing = render({ streaming: true, turnEnd: true });
   assert.match(writing, /class="message assistant streaming keeps-actions"/);
   assert.doesNotMatch(writing, /message-actions/);
+});
+
+test("an independent worker's approval does not mark the foreground call with the same id as waiting", () => {
+  const worker = { type: "tool_approval_request", request_id: "child", owner_task: "", call_id: "same", tool_name: "write_file" };
+  const state = after(...started, call("same", "read_file"), worker);
+  assert.equal(heldFor(state.tools[0], askingOf(state)), "");
+  assert.equal(workState(state).kind, "approval");
+  const both = projectEvent(state, { ...worker, request_id: "front", tool_name: "read_file", owner_task: "t1" });
+  assert.equal(heldFor(both.tools[0], askingOf(both)), "approval");
+  const remaining = projectEvent(both, { type: "approval_resolved", request_id: "front", state: "approved" });
+  assert.equal(heldFor(remaining.tools[0], askingOf(remaining)), "");
+  assert.deepEqual(remaining.approvals.map(a => a.request_id), ["child"]);
+});
+
+test("a missing result stays visible in both the summary and the tool row without blocking reply retry", () => {
+  const state = after(...started, { type: "message_accepted", submission_id: "m1" },
+    { ...call("repeat", "write_file"), event_id: "first" }, ...ended,
+    { type: "tool_result", call_id: "repeat", opening_event_id: "second", name: "read_file", output: "ok" });
+  const summary = renderToStaticMarkup(React.createElement(ActivitySummary, { tools: state.tools, open: false, toggle() {} }));
+  assert.match(summary, /工具调用 2 次/);
+  assert.match(summary, /1 次结果待核实/);
+  const row = renderToStaticMarkup(React.createElement(MessageRow, {
+    message: { id: "activity:m1", role: "activity", content: "", tools: state.tools },
+    timeline: false, reasoning: true, expanded: new Map(), fail: () => {},
+  }));
+  assert.match(row, /结果待核实/);
+  assert.doesNotMatch(row, /正在执行的工具/);
+  assert.equal(workState(state).kind, "idle");
+  assert.equal(responseControlsBusy(state), false);
 });

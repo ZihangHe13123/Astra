@@ -16,7 +16,7 @@ CHANNELS = frozenset({
 })
 ERROR_CATEGORIES = frozenset({
     "absent", "incompatible_schema", "deadline", "database_error", "dependency_unavailable", "relevance_omitted",
-    "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error", "encode_error",
+    "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error", "encode_error", "external_endpoint",
 })
 STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold", "busy"})
 _OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget", "memory_chain_note"})

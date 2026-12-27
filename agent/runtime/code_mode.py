@@ -275,7 +275,7 @@ _program_path = [entry for entry in sys.path if entry != ""]
 if "" in sys.path:
     _program_path.append("")
 sys.path[:] = [entry for entry in sys.path if _installed_path(entry)]
-import asyncio, json, io, traceback, contextlib
+import ast, asyncio, json, io, traceback, contextlib
 
 _requests = sys.stdin
 if os.name == "nt":
@@ -354,11 +354,10 @@ class _Tools:
     async def gather(self, *coros):
         return list(await asyncio.gather(*coros))
 
-def _observation_program(wrapped):
+def _observation_program(tree):
     # The OS sandbox and normal approvals still apply. A yielded program
     # also needs to be safe to interleave with foreground readers.
-    import ast, builtins, types
-    tree = ast.parse(wrapped, "<run_code>", "exec")
+    import builtins, types
     for node in ast.walk(tree):
         if isinstance(node, ast.Import) and all(a.name == "json" and a.asname is None for a in node.names):
             continue
@@ -397,7 +396,7 @@ def _main():
         if spec.get("progress"):
             logs = _Logs()
             # Resolve interpreter modules before restoring the workspace import path.
-            import ast, types
+            import types
         if spec.get("host_imports"):
             _program_path[:0] = [p for p in os.getenv("PYTHONPATH", "").split(os.pathsep) if p]
             _program_path.append("")
@@ -428,7 +427,10 @@ def _main():
 
         threading.Thread(target=_stdin_reader_loop, daemon=True).start()
         tools = _Tools()
-        wrapped = "async def __ptc_main__():\n" + "\n".join(("    " + line if line.strip() else "") for line in code.splitlines())
+        # Parse before wrapping, just like the host preflight. Never indent a
+        # physical line that might be part of a multi-line literal.
+        wrapped = ast.parse("async def __ptc_main__(): pass")
+        wrapped.body[0].body = ast.parse(code, "<run_code>").body
         # Synchronous programs retain their normal Python environment.
         if spec.get("progress"):
             wrapped, ns = _observation_program(wrapped)

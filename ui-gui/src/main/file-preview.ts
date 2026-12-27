@@ -13,6 +13,21 @@ export const PAGE_PREVIEW_LIMIT = 1024 * 1024;
 export const DOCUMENT_PREVIEW_LIMIT = 32 * 1024 * 1024;
 const IMAGE_PREVIEW_LIMIT = 10 * 1024 * 1024;
 const imageTypes: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+function previewText(bytes: Buffer, extension: string, truncated: boolean): string {
+  // CSV exports from Chinese Windows can use GBK. A partial code point at
+  // the preview limit is not evidence of an encoding mismatch.
+  const options = {stream: truncated};
+  if (extension === '.csv') {
+    for (const encoding of ['utf-8', 'gb18030']) {
+      try { return new TextDecoder(encoding, {fatal:true}).decode(bytes, options); }
+      catch (error) {
+        if (!(error instanceof TypeError || error instanceof RangeError)) throw error;
+      }
+    }
+  }
+  return new TextDecoder().decode(bytes, options);
+}
+
 const cancelled = () => new Error('文件预览已取消。');
 const changed = () => new Error('源文件已变化，请重新预览。');
 function version(info: {dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number}) { return createHash('sha256').update(JSON.stringify([info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs])).digest('hex'); }
@@ -114,7 +129,7 @@ export class DocumentPreviewService {
       if (extension === '.xlsx') return {...base, kind:'spreadsheet', ...spreadsheetPreview(content)};
       const mime = imageTypes[extension]; if (mime) return {...base, kind:'image', data:`data:${mime};base64,${content.toString('base64')}`};
       if (content.subarray(0, 8192).includes(0)) throw new Error('二进制文件请使用系统打开。');
-      const text = new TextDecoder().decode(content, {stream:truncated});
+      const text = previewText(content, extension, truncated);
       if (page && !truncated) return {...base, kind:'page', text};
       const oversized = extension === '.html' || extension === '.htm' ? {warnings:[`页面超过 ${PAGE_PREVIEW_LIMIT / 1024 / 1024} MiB，只显示源码。`]} : {};
       return {...base, kind:'text', text, truncated, ...oversized};

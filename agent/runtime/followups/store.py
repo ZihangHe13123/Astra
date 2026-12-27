@@ -146,6 +146,8 @@ class FollowupStore:
         fields["updated_at"] = now
         if "evidence" in fields:
             fields["evidence"] = _evidence(fields["evidence"])
+        if fields.get("job_id") == "":
+            self.jobs.revoke_reminder(db, identity, now)
         assignments = ",".join(f"{key}=?" for key in fields)
         changed = db.execute(f"UPDATE followups SET {assignments} WHERE id=? AND state!='closed'",
                              (*fields.values(), identity)).rowcount

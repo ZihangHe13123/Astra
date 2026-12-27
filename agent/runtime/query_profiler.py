@@ -20,6 +20,7 @@ from .token_estimator import estimate_value_tokens
 
 _TURN_CONTEXT_MARKER = "[SYSTEM-SUPPLIED TURN CONTEXT — "
 _STANDING_MEMORY_MARKER = "[SYSTEM-SUPPLIED STANDING MEMORY — "
+_RECENT_CHAT_MARKER = "[SYSTEM-SUPPLIED RECENT CHAT — "
 # On a provider's final stream event: named stretches of the request it timed itself, in ms.
 PROVIDER_PHASES_KEY = "_phases_ms"
 
@@ -91,6 +92,7 @@ def _request_segments(messages: list[dict], tools: list[dict]) -> list[dict[str,
         segments.append({
             "kind": "runtime_context" if content.startswith(_TURN_CONTEXT_MARKER)
             else "standing_memory" if content.startswith(_STANDING_MEMORY_MARKER)
+            else "recent_chat" if content.startswith(_RECENT_CHAT_MARKER)
             else str(message.get("role") or "message"),
             "message_index": index,
             "hash": _digest(message),

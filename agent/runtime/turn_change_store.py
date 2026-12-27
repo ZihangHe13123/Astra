@@ -42,6 +42,7 @@ from typing import Any
 from . import turn_diff
 from .process_env import pid_alive
 from .turn_diff import DiffStats
+from .workspace_artifacts import ignore_runtime_files
 
 # 五态
 STATE_MODIFIED = "modified"
@@ -266,11 +267,9 @@ class TurnChangeStore:
         self.workspace = raw_workspace.resolve()
         self.session_id = str(session_id)
         self.limits = limits if limits is not None else TurnChangeLimits()
-        self.root = (
-            Path(root).expanduser().resolve()
-            if root is not None
-            else self.workspace.joinpath(*DEFAULT_ROOT_PARTS).resolve()
-        )
+        self._configured_root = (Path(root).expanduser().absolute() if root is not None
+                                 else self.workspace.joinpath(*DEFAULT_ROOT_PARTS))
+        self.root = self._configured_root.resolve()
         self.session_dir = self.root / _safe_session_name(self.session_id)
         self._differ = differ
         self._clock = clock
@@ -1072,6 +1071,11 @@ class TurnChangeStore:
         created = False
         try:
             try:
+                ignore_runtime_files(self.root, directory_fd=root_fd, configured=self._configured_root)
+            except OSError:
+                logger.warning("turn-change store: cannot protect snapshot area %s", self.root)
+                return False
+            try:
                 session_fd = os.open(
                     session_name,
                     _dir_open_flags() | getattr(os, "O_NOFOLLOW", 0),
@@ -1165,6 +1169,11 @@ class TurnChangeStore:
                 "turn-change store: session directory identity changed for %s; refusing to write",
                 self.session_dir,
             )
+            return False
+        try:
+            ignore_runtime_files(self.root, configured=self._configured_root)
+        except OSError:
+            logger.warning("turn-change store: cannot protect snapshot area %s", self.root)
             return False
         if self._root_anchor is None:
             self._root_anchor = _safe_dir_anchor(self.root)
@@ -2323,7 +2332,9 @@ def _write_json_atomic(
     anchors: dict[Path, tuple[int, int]] | None = None,
 ) -> None:
     """Atomic JSON write (temp + ``os.replace``) through one parent handle (G1)."""
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # The manifest is also the key for load_sides. JSON escapes preserve the
+    # exact surrogateescaped filename, including bytes that are not UTF-8.
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "backslashreplace")
     if not _HANDLE_IO_OK:
         temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         temp.write_bytes(body)

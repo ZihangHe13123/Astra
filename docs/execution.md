@@ -551,6 +551,13 @@ portable `shared-files` placeholder with the host path you intend to expose.
 Add extra roots as `ro` or `rw`; external roots should normally stay read-only.
 `AGENT_FILESYSTEM_CONFIG` can select a different policy file.
 
+For a project mounted in Docker, Astra mounts the existing `.git` directory or
+linked-worktree pointer at the project root read-only. This also applies to
+delegated worktrees. Git commands that update the index or references cannot
+run inside that container, even with approval. Astra reports the restriction
+before launching a hard reset. Ordinary project files retain the workspace's
+configured access. Explicit Git tools keep their own approval requirements.
+
 The default Docker image is the small `python:3.12-slim` base image. For
 Minimal `run_code` checks that need project dependencies or `pytest`, build the
 shared development image and opt into it:
@@ -609,8 +616,10 @@ Windows path such as `D:\\allowed\\outputs`, or a macOS path such as
 `/Users/your-name/allowed/outputs`. The committed channel example uses the
 portable repository-relative `outputs` placeholder.
 
-Paths outside the configured roots are rejected. A read-only root can never be
-written or edited through the file tools.
+File tools need a separate grant for paths outside the configured roots and
+for writes to a read-only root. Manual mode asks you. Auto mode sends the
+request for review first. YOLO skips this grant process, so attempts without
+the necessary access fail. Protected paths keep their own restrictions.
 
 ## Tool policy and tracing
 
@@ -650,7 +659,10 @@ Tool execution uses the following guards and controls:
   request waits until the conversation is a third past the line, within what
   the model's window takes with room for the answer, so a turn over a history
   that was summarized already does not rewrite it each time it reaches the line;
-  the next turn compacts at the line. A request that comes after a
+  the next turn compacts at the line. When a compaction leaves the turn past
+  that third (a long request in a small window), the next one waits until the
+  window is full instead of being repeated at each step, and the turn stops only
+  when the window cannot take its next request. A request that comes after a
   provider with a known cache lifetime has let the conversation go (Claude Code:
   an hour) compacts at the line, which then costs nothing more. The summary is
   asked for by repeating the last request, so the model reads the conversation
@@ -665,8 +677,11 @@ Tool execution uses the following guards and controls:
   conversation which of the two its summary was written from, and why when it
   was a transcript, or how much came from the cache if the
   provider said so; the backend's log line has
-  the same after `method=summary`. The start of a turn too long to keep whole is
-  always summarized from a transcript. A subagent's
+  the same after `method=summary`. The newest messages, about 20,000 estimated
+  tokens in any language, stay word for word. When that part starts inside the
+  current turn, its request stays too, and the one summary covers the turn's
+  earlier work as well; written from a transcript, that work gets a second
+  summary of its own. A subagent's
   conversation rebuilt to fit a smaller budget has nothing cached to keep: there
   completed read steps are dropped and old read results cleared first, oldest
   first, down to `TOOL_RESULT_PROMPT_BUDGET_CHARS=24000` characters, keeping the

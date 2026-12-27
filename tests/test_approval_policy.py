@@ -30,7 +30,7 @@ def set_rules(run, *rules):
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def host(tmp_path, monkeypatch):
     root = tmp_path / "project"
     settings = tmp_path / "installation" / "prefs.json"
     root.mkdir()
@@ -38,11 +38,16 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
     monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("AGENT_TOOL_POLICY", "permissive")
+    return LocalSandbox(workdir=str(root))
+
+
+@pytest.fixture
+def workspace(tmp_path, host):
+    root = tmp_path / "project"
     registry = ToolRegistry()
-    sandbox = LocalSandbox(workdir=str(root))
-    register_file_tools(registry, str(root), sandbox=sandbox)
-    register_code_tools(registry, sandbox)
-    return root, settings, registry
+    register_file_tools(registry, str(root), sandbox=host)
+    register_code_tools(registry, host)
+    return root, tmp_path / "installation" / "prefs.json", registry
 
 
 def put(settings, *rows):
@@ -121,7 +126,7 @@ def test_invalid_installation_never_turns_into_empty_rules(workspace):
         ),
     ],
 )
-def test_path_prefix_actual_operations(workspace, tool, args, monkeypatch):
+def test_path_prefix_actual_operations(workspace, host, tool, args, monkeypatch):
     root, settings, reg = workspace
     if tool == "bash" and sys.platform == "win32":
         # Supply only the live PTY location and its WSL mount. Keep the actual path checks.
@@ -145,11 +150,19 @@ def test_path_prefix_actual_operations(workspace, tool, args, monkeypatch):
     (root / "private-neighbor").write_text("allowed")
     put(settings, rule("path_prefix", root / "private"))
     reg.approval_tier = "yolo"
-    result = execute(reg, tool, **args)
+
+    async def run():
+        try:
+            return await reg.execute(tool, args), await reg.execute("read_file", {"path": "private-neighbor"})
+        finally:
+            # The bash case starts the persistent shell. It can only be stopped from the loop that started it.
+            await host.close()
+
+    result, neighbor = asyncio.run(run())
     denied(result)
     if tool == "bash" and sys.platform == "win32":
         assert result["details"]["cause"] == "matched"
-    assert execute(reg, "read_file", path="private-neighbor")["output"] == "allowed"
+    assert neighbor["output"] == "allowed"
     assert not any((root / item).exists() for item in ("private/new", "copy", "sibling"))
 
 

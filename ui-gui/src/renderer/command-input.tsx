@@ -18,6 +18,8 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
   const visible = focused && !disabled && !attachments && value.startsWith("/") && !/[\r\n]/.test(value) && dismissed !== value;
   const activeIndex = Math.min(active, Math.max(0, items.length - 1));
   const selected = items[activeIndex];
+  const notice = !visible && !disabled && !attachments && selected?.notice && selected.value === value.trim().toLowerCase()
+    ? selected.description : undefined;
   useLayoutEffect(() => { setActive(0); }, [value, mode]);
   useLayoutEffect(() => {
     const el = inputRef.current;
@@ -53,6 +55,7 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
       <div className="command-suggestions-heading"><Command size={13}/><span>{modes.find(item => item.mode === mode)?.label || "全部"}指令</span><small>选中后填入，发送时执行</small></div>
       <div className="command-suggestions-list" id={listId} role="listbox" aria-label="指令建议">
         {items.map((item, index) => <button type="button" key={item.value} id={`${listId}-${index}`} role="option" aria-selected={index === activeIndex}
+          data-notice={item.notice || undefined}
           className={index === activeIndex ? "selected" : ""} tabIndex={-1} onMouseDown={event => event.preventDefault()}
           onMouseMove={() => setActive(index)} onClick={() => choose(item)} title={item.hint || item.description}>
           <span><strong>{item.label}</strong><small>{item.description}</small></span><code>{item.value}</code>{item.more && <ChevronRight size={13}/>}
@@ -61,7 +64,8 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
       </div>
       <div className="command-suggestions-foot">{hint && <span>{hint}</span>}<span>↑↓ 选择 · Tab / Enter 补全 · Esc 关闭</span></div>
     </div>}
-    <textarea ref={inputRef} aria-label="消息" disabled={disabled} placeholder={placeholder} value={value} rows={1} {...({ enterKeyHint: "send" } as object)}
+    {notice && <div id={`${listId}-notice`} role="note" className="command-notice">{notice}</div>}
+    <textarea ref={inputRef} aria-label="消息" aria-describedby={notice ? `${listId}-notice` : undefined} disabled={disabled} placeholder={placeholder} value={value} rows={1} {...({ enterKeyHint: "send" } as object)}
       aria-autocomplete="list" aria-haspopup="listbox" aria-controls={visible ? listId : undefined}
       aria-activedescendant={visible && selected ? `${listId}-${activeIndex}` : undefined}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}

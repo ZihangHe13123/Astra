@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from test_backend_task_protocol import _stop_protocol_backend
 from test_external_agent_acp import install_agy
+from test_external_agent_codex import install_codex
 from test_external_agents import FAKE, Desk, eventually
 from test_personal_handoff_protocol import Script, item_with, peer, send, start
 
@@ -92,6 +93,10 @@ class Side:
         self.ask(tool, **arguments)
         return self.result(tool)
 
+    def pending(self, task):
+        items = json.loads(self.call("peer_list")["output"])["results_to_check"]
+        return next(item["version"] for item in items if item["task_id"] == task)
+
     def asked_desktop(self):
         return [e for e in self.seen if e.get("type") == "open_conversation_request"]
 
@@ -152,17 +157,27 @@ def test_work_is_given_sent_back_and_accepted_without_opening_a_conversation(roo
 
     # Switched off, nothing goes back either. What it was doing is not concerned.
     thread.command("/agents cc off")
-    refused = thread.call("peer_send", task_id=given["task_id"], text="One case is missing.")
+    first_ref = thread.pending(given["task_id"])
+    refused = thread.call("peer_send", task_id=first_ref, text="One case is missing.")
     assert "/agents cc on" in refused["error"] and not room.workers() and len(room.calls()) == 1
     thread.command("/agents cc on")
     thread.command("/agents cc model sonnet")
 
-    again = json.loads(thread.call("peer_send", task_id=given["task_id"], text="One case is missing.")["output"])
+    again = json.loads(thread.call("peer_send", task_id=first_ref, text="One case is missing.")["output"])
     assert (again["task_id"], again["state"]) == (given["task_id"], "working")
     thread.wait(lambda e: peer("in", "completed")(e) and e["text"].startswith("Done, turn 2"), timeout=30)
-    accepted = thread.call("peer_task_update", task_id=given["task_id"], state="accepted", text="Read the diff.")
+    accepted = thread.call("peer_task_update", task_id=thread.pending(given["task_id"]), state="accepted", text="Read the diff.")
     assert json.loads(accepted["output"])["state"] == "accepted"
     assert len(thread.asked_desktop()) == 1
+    first_report = json.loads(thread.call("peer_list", task_id=first_ref)["output"])
+    assert first_report["number"] == 1 and first_report["stale"] and "version" not in first_report
+    assert first_report["decision"]["reason"] == "One case is missing."
+    current = json.loads(thread.call("peer_list", task_id=given["task_id"])["output"])
+    assert current["number"] == 2 and current["state"] == "accepted"
+    for report in (first_report, current):
+        assert report["work_branch"] == "astra/one"
+        assert len(report["attempts"]) == 1 and report["attempts"][0]["seconds"] == 61
+        assert report["attempts"][0]["cost"] == 0.25 and report["attempts"][0]["currency"] == "USD"
 
     one, two = room.calls()
     assert not one["resumed"] and two["resumed"] and one["session"] == two["session"]
@@ -204,13 +219,79 @@ def test_each_agent_has_its_own_switch_and_antigravity_reports_to_the_thread(roo
     assert back["peer"] == "antigravity" and back["text"].startswith("Done, turn 1")
     thread.wait(lambda e: e.get("type") == "chunk" and e.get("content") == "heard the other side", timeout=20)
     eventually(lambda: not room.workers())
-    assert not thread.call("peer_send", task_id=given["task_id"], text="One case is missing.")["error"]
+    assert not thread.call("peer_send", task_id=thread.pending(given["task_id"]), text="One case is missing.")["error"]
     thread.wait(lambda e: peer("in", "completed")(e) and e["text"].startswith("Done, turn 2"), timeout=30)
-    accepted = thread.call("peer_task_update", task_id=given["task_id"], state="accepted", text="Read the diff.")
+    accepted = thread.call("peer_task_update", task_id=thread.pending(given["task_id"]), state="accepted", text="Read the diff.")
     assert json.loads(accepted["output"])["state"] == "accepted" and len(thread.asked_desktop()) == 1
+    report = json.loads(thread.call("peer_list", task_id=given["task_id"])["output"])
+    assert report["number"] == 2 and report["attempts"][0]["cost"] is None
     one, two = [call["params"]["prompt"][0]["text"] for call in room.calls() if call.get("method") == "session/prompt"]
     assert "Fix the test." in one and str(room.copy) in one and "Do not commit" in one
     assert "One case is missing." in two and "Fix the test." not in two
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_codex_dispatch_from_personal_thread_is_opt_in_and_rework_keeps_the_same_mode(room, monkeypatch, review):
+    monkeypatch.setenv("ASTRA_CODEX_COMMAND", str(install_codex(room.bin)))
+    thread = room.open()
+    options = {"agent": "codex", "workspace": "proj", "text": "Verify the change."}
+    if review:
+        options["read_only"] = True
+    assert "/agents codex on" in thread.call("peer_send", **options)["error"]
+    enabled = thread.command("/agents codex on")["output"]
+    assert "OpenAI" in enabled and "read-only" in enabled and "/guidance refresh --now" in enabled
+    assert all(term in enabled.lower() for term in (".rules", "allow", "forbid", "mcp"))
+    assert thread.call("peer_send", agent="cc", workspace="proj", text="Wrong agent.", read_only=True)["error"]
+    assert not thread.asked_desktop() and not room.calls()
+    thread.command("/agents codex model test-model")
+    thread.ask("peer_send", **options)
+    assert thread.answer_copy(room.copy, room.project)["copy_only"]
+    task = json.loads(thread.result()["output"])
+    assert task["to"] == "codex"
+    back = thread.wait(peer("in", "completed"), timeout=30)
+    assert back["peer"] == "codex" and back["text"].startswith("review 🚀")
+    thread.wait(lambda e: e.get("type") == "chunk" and e.get("content") == "heard the other side", timeout=20)
+    eventually(lambda: not room.workers())
+    ref = thread.pending(task["task_id"])
+    assert thread.call("peer_send", task_id=ref, text="Change access.", read_only=not review)["error"]
+    thread.command("/agents codex off")
+    assert "/agents codex on" in thread.call("peer_send", task_id=ref, text="Again.")["error"]
+    assert len(room.calls()) == 1
+    thread.command("/agents codex on")
+    thread.command("/agents codex model another-model")
+    assert not thread.call("peer_send", task_id=ref, text="Again.")["error"]
+    thread.wait(lambda e: peer("in", "completed")(e) and e["text"].startswith("updated report"), timeout=30)
+    accepted = thread.call("peer_task_update", task_id=thread.pending(task["task_id"]), state="accepted", text="Checked.")
+    assert json.loads(accepted["output"])["state"] == "accepted"
+    report = json.loads(thread.call("peer_list", task_id=task["task_id"])["output"])
+    assert report["number"] == 2 and report["attempts"][0]["cost"] is None
+    one, two = room.calls()
+    assert one["model"] == two["model"] == "test-model"
+    assert one["mode"] == two["mode"] == ("read-only" if review else "workspace-write")
+    assert one["session"] == two["session"] and len(thread.asked_desktop()) == 1
+    assert "Verify the change." in one["text"] and "Again." in two["text"]
+    assert not any(e.get("tool_name") == "execute_shell" for e in thread.seen
+                   if e.get("type") == "tool_approval_request")
+
+
+def test_a_default_false_read_only_does_not_change_other_new_assignments(room):
+    room.asker.join("project", "Project")
+    thread = room.open()
+    for agent in ("cc", "antigravity"):
+        options = dict(agent=agent, workspace="proj", text="Fix it.")
+        error = thread.call("peer_send", **options, read_only=False)["error"]
+        assert f"/agents {agent} on" in error  # still subject to that agent's opt-in
+        assert "read_only" in thread.call("peer_send", **options, read_only=True)["error"]
+    assert not thread.asked_desktop() and not room.calls()
+    result = thread.call("peer_send", to=room.asker.peer_id, read_only=False, text="Ordinary task")
+    assert not result["error"]
+    assert [row["body"] for row in room.asker.claim_inbox()] == ["Ordinary task"]
+    thread.command("/agents cc on")
+    thread.ask("peer_send", agent="cc", workspace="proj", read_only=False, text="Fix it.")
+    assert thread.answer_copy(room.copy, room.project)["copy_only"]
+    assert not thread.result()["error"]
+    assert thread.wait(peer("in", "completed"), timeout=30)["peer"] == "cc"
+    assert "--read-only" not in room.calls()[0]["args"]
 
 
 def test_what_cannot_be_done_is_said_before_a_copy_is_made(room, tmp_path):
@@ -231,6 +312,15 @@ def test_what_cannot_be_done_is_said_before_a_copy_is_made(room, tmp_path):
     room.command.rename(room.bin / "elsewhere")
     assert "CLI not found" in refused()
     assert "not found" in thread.command("/agents")["output"]
+    assert not thread.asked_desktop() and not room.workers() and not room.calls() and not room.asker.agents()
+
+
+def test_codex_missing_command_is_detected_before_copy_or_dispatch(room, monkeypatch):
+    monkeypatch.setenv("ASTRA_CODEX_COMMAND", str(room.bin / "missing-codex"))
+    thread = room.open()
+    assert "not found" in thread.command("/agents codex on")["output"]
+    result = thread.call("peer_send", agent="codex", workspace="proj", text="Review", read_only=True)
+    assert "Codex CLI not found" in result["error"]
     assert not thread.asked_desktop() and not room.workers() and not room.calls() and not room.asker.agents()
 
 
@@ -301,7 +391,7 @@ def test_an_ordinary_conversation_cannot_give_an_open_agent_work(room):
     listed = json.loads(other.call("peer_list")["output"])["open_sessions"]
     assert {entry["name"]: entry["agent"] for entry in listed}["cc"] == "cc"
     [offered] = [t for t in room.script.requests[-1]["tools"] if t["function"]["name"] == "peer_send"]
-    assert not {"agent", "workspace"} & set(offered["function"]["parameters"]["properties"])
+    assert not {"agent", "workspace", "read_only"} & set(offered["function"]["parameters"]["properties"])
     for target in ("cc", peer_id):
         assert "personal thread" in other.call("peer_send", to=target, text="do this")["error"]
     # A model may give it all the same. Whether the argument or the request is refused, nothing starts.
@@ -578,7 +668,7 @@ def test_agents_command_switches_and_names_a_model_and_keeps_other_settings(sett
     assert json.loads(settings.read_text()) == {"theme": "nord", "external_agents": {
         "later": {"enabled": True}, "cc": {"note": 1, "enabled": True, "model": "sonnet"}}}
     assert "OFF" in run("cc off")[0] and preferences.load_agent_preference("cc").model == "sonnet"
-    for wrong in ("cc", "cc model", "cc model a b", "cc maybe", "cc on now", "codex on"):
+    for wrong in ("cc", "cc model", "cc model a b", "cc maybe", "cc on now", "unknown-agent on"):
         assert run(wrong)[0] == "" and "Usage" in run(wrong)[1], wrong
     before = settings.read_text()
     assert "not a model name" in run("cc model --resume")[1] and settings.read_text() == before
@@ -586,7 +676,16 @@ def test_agents_command_switches_and_names_a_model_and_keeps_other_settings(sett
 
 def test_the_settings_of_one_agent_leave_the_other_alone(settings, monkeypatch):
     monkeypatch.setenv("ASTRA_ANTIGRAVITY_COMMAND", str(install_agy(settings.parent)))
-    assert run("")[0].count("OFF") == 2 and "Model: the one set in Antigravity itself" in run("")[0]
+    shown = run("")[0]
+    assert "Model: the one set in Antigravity itself" in shown
+    assert "cc (Claude Code): OFF" in shown and "antigravity (Antigravity): OFF" in shown
+    assert "codex (Codex): OFF" in shown and "Model: the one set in Codex itself" in shown
+    assert "OpenAI" in run("codex on")[0]
+    assert preferences.agent_model("codex") == "default"
+    run("codex model first")
+    assert preferences.agent_model("codex") == "first" and preferences.agent_model("codex", "override") == "override"
+    assert "the one set in Codex itself" in run("codex model default")[0]
+    run("codex off")
     run("antigravity on")
     assert preferences.agent_refusal("antigravity") == "" and "not switched on" in preferences.agent_refusal("cc")
     run("cc on")
@@ -638,3 +737,25 @@ def test_only_rules_above_the_copy_are_left_out_wherever_it_lies(tmp_path, monke
     link = tmp_path / "link"
     link.symlink_to(plain)
     assert rules(plain / "sub") == rules(plain) == rules(link / "sub") == found
+
+
+def test_two_runs_after_a_supplement_are_one_version_and_stale_actions_do_not_restart(room):
+    thread = room.open()
+    thread.command("/agents cc on")
+    thread.ask("peer_send", agent="cc", workspace="proj", text="SLOW DENY work")
+    thread.answer_copy(room.copy, room.project)
+    given = json.loads(thread.result()["output"])
+    room.slow()
+    assert not thread.call("peer_send", task_id=given["version"], text="check the appendix")["error"]
+    room.go()
+    thread.wait(peer("in", "completed"), timeout=30)
+    eventually(lambda: not room.workers())
+    latest = json.loads(thread.call("peer_list", task_id=given["task_id"])["output"])
+    assert latest["number"] == 1 and len(latest["instructions"]) == 2
+    assert [r["status"] for r in latest["attempts"]] == ["continued", "completed"]
+    assert latest["attempts"][0]["denials"] == ["Bash(git push)"]
+    assert all(r["cost"] == 0.25 for r in latest["attempts"])
+    assert thread.call("peer_task_update", task_id=given["task_id"], state="accepted", text="guess")["error"]
+    assert thread.call("peer_send", task_id=given["version"], text="different")["error"]
+    assert not room.workers() and len(room.calls()) == 2
+    assert not thread.call("peer_task_update", task_id=latest["version"], state="accepted", text="read both")["error"]
