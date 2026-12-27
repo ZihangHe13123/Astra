@@ -470,7 +470,8 @@ def test_worker_scoped_rule_only_follows_trusted_local_paths(tmp_path):
 
 
 @pytest.mark.parametrize("trusted", [True, False])
-def test_worker_patch_discovers_guidance_only_for_successful_file_tools(tmp_path, monkeypatch, trusted):
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_worker_patch_discovers_guidance_only_for_successful_file_tools(tmp_path, monkeypatch, trusted, ending):
     from agent.runtime.tools.files import register_file_tools
     from test_delegate_conversation_resume import Harness, RecordingLLM as WorkerLLM
 
@@ -480,8 +481,8 @@ def test_worker_patch_discovers_guidance_only_for_successful_file_tools(tmp_path
     area = root / ".github"
     area.mkdir()
     (area / "AGENTS.md").write_text("Regional instructions", encoding="utf-8")
-    (area / "Old.py").write_text("before\n", encoding="utf-8")
-    (area / "Retired.py").write_text("retired\n", encoding="utf-8")
+    (area / "Old.py").write_bytes(b"before" + ending)
+    (area / "Retired.py").write_bytes(b"retired" + ending)
     rules = root / ".agents" / "rules"
     rules.mkdir(parents=True)
     for i, stem in enumerate(("Build", "Old", "Retired", "build")):
@@ -515,7 +516,7 @@ def test_worker_patch_discovers_guidance_only_for_successful_file_tools(tmp_path
         try:
             await harness.idle(spawned["agent"]["id"], calls=6)
             assert (area / "Build.py").read_bytes() == b"app\n"
-            assert (area / "Old.py").read_bytes() == b"after\n"
+            assert (area / "Old.py").read_bytes() == b"after" + ending
             assert not (area / "Retired.py").exists()
             messages = llm.requests[-1]
             results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
